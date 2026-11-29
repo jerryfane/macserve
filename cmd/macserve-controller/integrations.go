@@ -133,7 +133,13 @@ func (s *integrations) beforeDispatch(ctx context.Context, job model.Job) error 
 	if s.poller == nil {
 		return errors.New("GitHub dispatch policy is unavailable")
 	}
-	return s.poller.BeforeDispatch(ctx, job)
+	err = s.poller.BeforeDispatch(ctx, job)
+	if errors.Is(err, githubpull.ErrIneligible) {
+		// A head superseded (or no longer eligible) since admission is
+		// cancelled for GitHub, as the poller's own supersession is (#223).
+		return controller.DispatchCancel{Cause: model.CancelReason{Source: model.CancelGitHub, Detail: err.Error()}}
+	}
+	return err
 }
 
 func (s *integrations) pruneReceipts(ctx context.Context) error {

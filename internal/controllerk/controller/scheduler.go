@@ -386,11 +386,19 @@ func (c *Controller) prepare(ctx context.Context, a *execution) {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				state, reason = model.TimedOut, "dispatch admission revalidation deadline exceeded"
 			}
+			var refusal DispatchCancel
+			cancelled := state == model.Cancelled && errors.As(err, &refusal)
 			a.cancel()
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.holds(a) {
-				if err := c.options.Store.FailPreparation(context.Background(), a.job.ID, a.job.LeaseToken, state, true, reason, c.options.Now()); err == nil {
+				now := c.options.Now()
+				if cancelled {
+					err = c.options.Store.CancelPreparation(context.Background(), a.job.ID, a.job.LeaseToken, reason, refusal.Cause, now)
+				} else {
+					err = c.options.Store.FailPreparation(context.Background(), a.job.ID, a.job.LeaseToken, state, true, reason, now)
+				}
+				if err == nil {
 					c.release(a)
 				}
 			}

@@ -24,6 +24,13 @@ var (
 	ErrReceiptRefused = errors.New("receipt refused")
 )
 
+// DispatchCancel is a BeforeDispatch refusal that cancels the job for Cause,
+// recorded as its cancel reason: a GitHub head superseded or no longer
+// eligible since admission. Any other refusal cancels it without one.
+type DispatchCancel struct{ Cause model.CancelReason }
+
+func (d DispatchCancel) Error() string { return "dispatch cancelled: " + d.Cause.Detail }
+
 type SourceProvider interface {
 	Prepare(context.Context, model.Job) (source.Descriptor, error)
 	Remove(string) error

@@ -91,17 +91,30 @@ func (s *Store) FenceEpoch(ctx context.Context, epoch string) error {
 // Fail atomically ends uncertain or controller-side preparation work. Uncertain
 // cleanup fences its epoch before releasing the job's lane.
 func (s *Store) Fail(ctx context.Context, id, lease string, state model.State, cleanupOK bool, reason string, now time.Time) error {
-	return s.fail(ctx, id, lease, state, cleanupOK, true, reason, now)
+	return s.fail(ctx, id, lease, state, cleanupOK, true, reason, nil, now)
 }
 
 // FailPreparation fences an uncertain preparation epoch without claiming the
 // worker left live processes: it has not received this lease. Independent source
 // cleanup debt keeps admission closed until the controller confirms removal.
 func (s *Store) FailPreparation(ctx context.Context, id, lease string, state model.State, cleanupOK bool, reason string, now time.Time) error {
-	return s.fail(ctx, id, lease, state, cleanupOK, false, reason, now)
+	return s.fail(ctx, id, lease, state, cleanupOK, false, reason, nil, now)
 }
 
-func (s *Store) fail(ctx context.Context, id, lease string, state model.State, cleanupOK, workerUncertain bool, reason string, now time.Time) error {
+// CancelPreparation ends a lease whose preparation created nothing as
+// cancelled for cause, recorded as the job's cancel reason unless an earlier
+// cancellation request recorded one first.
+func (s *Store) CancelPreparation(ctx context.Context, id, lease, reason string, cause model.CancelReason, now time.Time) error {
+	recorded, err := cancelReasonBytes(cause, now)
+	if err != nil {
+		return err
+	}
+	return s.fail(ctx, id, lease, model.Cancelled, true, false, reason, recorded, now)
+}
+
+// fail ends the job in state; a non-nil cancelReason is recorded unless the
+// job already carries one.
+func (s *Store) fail(ctx context.Context, id, lease string, state model.State, cleanupOK, workerUncertain bool, reason string, cancelReason []byte, now time.Time) error {
 	if !model.Finalizing.CanTransition(state) || state == model.Succeeded || !validReason(reason) || !validTime(now) {
 		return ErrInvalid
 	}
@@ -130,7 +143,7 @@ func (s *Store) fail(ctx context.Context, id, lease string, state model.State, c
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,cleanup_ok=?,reason=?,updated_at=?,finished_at=? WHERE id=?", state, cleanupOK, reason, now.UnixNano(), now.UnixNano(), id)
+	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,cleanup_ok=?,reason=?,cancel_reason=COALESCE(cancel_reason,?),updated_at=?,finished_at=? WHERE id=?", state, cleanupOK, reason, cancelReason, now.UnixNano(), now.UnixNano(), id)
 	if err != nil {
 		return err
 	}
