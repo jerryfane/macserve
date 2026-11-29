@@ -10,17 +10,16 @@ import (
 )
 
 func TestDispatchRefusalDoesNotPrepareSourceOrLeaveCleanupDebt(t *testing.T) {
-	for _, deadline := range []bool{false, true} {
-		name := "ineligible"
-		if deadline {
-			name = "deadline"
-		}
+	for _, name := range []string{"ineligible", "deadline", "superseded"} {
 		t.Run(name, func(t *testing.T) {
 			f := newRuntime(t)
 			f.source.started = make(chan struct{})
 			f.controller.options.BeforeDispatch = func(context.Context, model.Job) error {
-				if deadline {
+				switch name {
+				case "deadline":
 					return context.DeadlineExceeded
+				case "superseded":
+					return DispatchCancel{Cause: model.CancelReason{Source: model.CancelGitHub, Detail: "GitHub head is superseded"}}
 				}
 				return errors.New("permanent policy rejection")
 			}
@@ -40,11 +39,20 @@ func TestDispatchRefusalDoesNotPrepareSourceOrLeaveCleanupDebt(t *testing.T) {
 			}
 			finished, err := f.db.Get(ctx, job.ID)
 			want := model.Cancelled
-			if deadline {
+			if name == "deadline" {
 				want = model.TimedOut
 			}
 			if err != nil || finished.State != want || !finished.CleanupOK {
 				t.Fatalf("wrong dispatch refusal outcome: %+v %v", finished, err)
+			}
+			// Only a supersession names its cause; it is GitHub's, as the
+			// poller's own supersession of a queued job is (#223).
+			if name == "superseded" {
+				if finished.CancelReason == nil || finished.CancelReason.Source != model.CancelGitHub || finished.CancelReason.At.IsZero() {
+					t.Fatalf("superseded dispatch has no GitHub cancel reason: %+v", finished.CancelReason)
+				}
+			} else if finished.CancelReason != nil {
+				t.Fatalf("refusal recorded a cancel reason: %+v", finished.CancelReason)
 			}
 			pending, err := f.db.PendingSourceCleanup(ctx)
 			if err != nil || len(pending) != 0 {
