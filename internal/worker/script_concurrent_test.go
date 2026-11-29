@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jerryfane/macserve/internal/model"
 )
@@ -152,6 +153,55 @@ func gatedDevices(devices []string, jobs ...string) *deviceSet {
 	return set
 }
 
+func (d *deviceSet) closeGate(jobID string) {
+	d.mu.Lock()
+	gate, ok := d.gates[jobID]
+	if ok {
+		delete(d.gates, jobID)
+	}
+	d.mu.Unlock()
+	if ok && gate != nil {
+		close(gate)
+	}
+}
+
+func (d *deviceSet) closeAllGates() {
+	d.mu.Lock()
+	gates := make([]chan struct{}, 0, len(d.gates))
+	for id, gate := range d.gates {
+		if gate != nil {
+			gates = append(gates, gate)
+		}
+		delete(d.gates, id)
+	}
+	d.mu.Unlock()
+	for _, gate := range gates {
+		close(gate)
+	}
+}
+
+// waitScriptStart waits for jobID's recipe to reach its gate, failing fast if
+// its Execute returns early or a bounded deadline expires, and releases all
+// remaining gates on failure so sibling goroutines exit cleanly.
+func waitScriptStart(t *testing.T, set *deviceSet, jobID string, out <-chan laneOutcome) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case got := <-set.started:
+		if got != jobID {
+			set.closeAllGates()
+			t.Fatalf("started %s, want %s", got, jobID)
+		}
+	case res := <-out:
+		set.closeAllGates()
+		t.Fatalf("job %s exited before starting recipe: %+v %v", jobID, res.result, res.err)
+	case <-timer.C:
+		set.closeAllGates()
+		t.Fatalf("timed out waiting for job %s to start recipe", jobID)
+	}
+}
+
 // A script job whose template opts in to concurrency runs beside a UI-test
 // job: the simulator its script creates is attributed to it (its processes
 // through the lane tracker, the device in its manifest) and shut down and
@@ -162,9 +212,10 @@ func TestConcurrentScriptRunsBesideTestAndDeletesItsDevices(t *testing.T) {
 	set := gatedDevices([]string{baselineUDID}, "job-a")
 	runner.fakeRunner.hook = set.hook
 	engine := laneEngine(t, runner, 3)
+	t.Cleanup(set.closeAllGates)
 	source, data := sourceFixture(t)
 	a := runLane(engine, fixtureLaneJob(t, "job-a", model.SimulatorUITest), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-a", a)
 	runner.take()
 
 	script := concurrentScriptJob(t, "job-1")
@@ -200,7 +251,7 @@ func TestConcurrentScriptRunsBesideTestAndDeletesItsDevices(t *testing.T) {
 		t.Fatalf("script manifest kept: %v", err)
 	}
 
-	close(set.gates["job-a"])
+	set.closeGate("job-a")
 	if out := <-a; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("sibling job: %+v %v", out.result, out.err)
 	}
@@ -233,11 +284,12 @@ func TestConcurrentScriptAdmitsSecondButRefusesThird(t *testing.T) {
 	}
 	runner.fakeRunner.hook = set.hook
 	engine := laneEngine(t, runner, 4)
+	t.Cleanup(set.closeAllGates)
 	source, data := checkoutFixture(t, scriptCheckout)
 	script1 := runLane(engine, concurrentScriptJob(t, "job-1"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-1", script1)
 	script2 := runLane(engine, concurrentScriptJob(t, "job-2"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-2", script2)
 	if _, err := engine.Execute(context.Background(), concurrentScriptJob(t, "job-3"), source, bytes.NewReader(data), nil, nil); !errors.Is(err, ErrBusy) {
 		t.Fatalf("third concurrent script started: %v", err)
 	}
@@ -250,11 +302,11 @@ func TestConcurrentScriptAdmitsSecondButRefusesThird(t *testing.T) {
 	if result, err := engine.Execute(context.Background(), fixtureLaneJob(t, "job-b", model.Build), buildSource, bytes.NewReader(buildData), nil, nil); err != nil || !result.CleanupOK {
 		t.Fatalf("build beside two concurrent scripts: %+v %v", result, err)
 	}
-	close(set.gates["job-1"])
+	set.closeGate("job-1")
 	if out := <-script1; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("concurrent script 1: %+v %v", out.result, out.err)
 	}
-	close(set.gates["job-2"])
+	set.closeGate("job-2")
 	if out := <-script2; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("concurrent script 2: %+v %v", out.result, out.err)
 	}
@@ -327,6 +379,11 @@ func TestInterruptedCreateLeavesScriptDevicesToTheScript(t *testing.T) {
 		t.Fatalf("device in the script's start inventory: %v", err)
 	}
 	set.devices = []string{scriptUDID}
+	set.names = map[string]string{scriptUDID: "macserve-job-a"}
+	if err := engine.verifyDeviceCreation(context.Background(), &pending); !errors.Is(err, ErrContamination) || !strings.Contains(err.Error(), scriptUDID) {
+		t.Fatalf("device named for the interrupted job judged owned by script: %v", err)
+	}
+	set.names = nil
 	if err := engine.verifyDeviceCreation(context.Background(), &pending); err != nil {
 		t.Fatalf("script's device judged unrecorded: %v", err)
 	}
@@ -393,17 +450,18 @@ func TestTwoConcurrentScriptsDeleteOnlyOwnNamedDevices(t *testing.T) {
 	}
 	runner.fakeRunner.hook = set.hook
 	engine := laneEngine(t, runner, 3)
+	t.Cleanup(set.closeAllGates)
 	source, data := checkoutFixture(t, scriptCheckout)
 
 	s1 := runLane(engine, concurrentScriptJob(t, "job-1"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-1", s1)
 	s2 := runLane(engine, concurrentScriptJob(t, "job-2"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-2", s2)
 	// Both scripts are running; simulate job-2 already having created its
 	// named device while job-1 finishes first.
 	set.add(script2Extra, "tandem-duo-job-2-1700000000")
 
-	close(set.gates["job-1"])
+	set.closeGate("job-1")
 	if out := <-s1; out.err != nil || out.result.State != model.Succeeded || !out.result.CleanupOK {
 		t.Fatalf("script 1: %+v %v", out.result, out.err)
 	}
@@ -417,7 +475,7 @@ func TestTwoConcurrentScriptsDeleteOnlyOwnNamedDevices(t *testing.T) {
 	set.mu.Lock()
 	set.scriptCreate["job-2"] = nil
 	set.mu.Unlock()
-	close(set.gates["job-2"])
+	set.closeGate("job-2")
 	if out := <-s2; out.err != nil || out.result.State != model.Succeeded || !out.result.CleanupOK {
 		t.Fatalf("script 2: %+v %v", out.result, out.err)
 	}
@@ -443,17 +501,18 @@ func TestUnnamedLeftoverDeletedOnlyByLastScript(t *testing.T) {
 	}
 	runner.fakeRunner.hook = set.hook
 	engine := laneEngine(t, runner, 3)
+	t.Cleanup(set.closeAllGates)
 	source, data := checkoutFixture(t, scriptCheckout)
 
 	s1 := runLane(engine, concurrentScriptJob(t, "job-1"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-1", s1)
 	s2 := runLane(engine, concurrentScriptJob(t, "job-2"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-2", s2)
 
 	// Unnamed device appears after both scripts have started.
 	set.add(unnamedUDID, "iPhone 16")
 
-	close(set.gates["job-1"])
+	set.closeGate("job-1")
 	if out := <-s1; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("script 1: %+v %v", out.result, out.err)
 	}
@@ -462,7 +521,7 @@ func TestUnnamedLeftoverDeletedOnlyByLastScript(t *testing.T) {
 		t.Fatalf("devices after first script = %v, want %v (unnamed must stay for last script)", got, wantAfter1)
 	}
 
-	close(set.gates["job-2"])
+	set.closeGate("job-2")
 	if out := <-s2; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("script 2: %+v %v", out.result, out.err)
 	}
@@ -551,12 +610,13 @@ func TestTwoConcurrentScriptsRefreshDevicesByNameForAttribution(t *testing.T) {
 	set.scriptCreate = map[string][]listedDevice{"job-1": nil, "job-2": nil}
 	runner.fakeRunner.hook = set.hook
 	engine := laneEngine(t, runner, 3)
+	t.Cleanup(set.closeAllGates)
 	source, data := checkoutFixture(t, scriptCheckout)
 
 	s1 := runLane(engine, concurrentScriptJob(t, "job-1"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-1", s1)
 	s2 := runLane(engine, concurrentScriptJob(t, "job-2"), source, data)
-	<-set.started
+	waitScriptStart(t, set, "job-2", s2)
 	runner.take()
 
 	set.add(script1Extra, "ipad-job-1")
@@ -583,12 +643,284 @@ func TestTwoConcurrentScriptsRefreshDevicesByNameForAttribution(t *testing.T) {
 		}
 	}
 
-	close(set.gates["job-1"])
+	set.closeGate("job-1")
 	if out := <-s1; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("script 1: %+v %v", out.result, out.err)
 	}
-	close(set.gates["job-2"])
+	set.closeGate("job-2")
 	if out := <-s2; out.err != nil || !out.result.CleanupOK {
 		t.Fatalf("script 2: %+v %v", out.result, out.err)
+	}
+}
+
+// P2-1 regression: a previously recorded script device whose current name
+// contains another job's ID (even alongside its own) must not be deleted;
+// stopWriters fails closed with ErrContamination and keeps the unresolved
+// manifest on disk.
+func TestRecordedScriptDeviceNamedWithPeerIDNotDeleted(t *testing.T) {
+	runner := &fakeRunner{}
+	set := &deviceSet{
+		devices: []string{scriptUDID},
+		names:   map[string]string{scriptUDID: "ipad-job-1-job-2"},
+	}
+	runner.hook = set.hook
+	engine := engineFixture(t, runner)
+	writeManifest(t, engine, "job-2", `{"job_id":"job-2","developer_dir":"/Applications/Xcode.app/Contents/Developer","devices_before":null}`)
+	m := manifest{
+		JobID:         "job-1",
+		DeveloperDir:  "/Applications/Xcode.app/Contents/Developer",
+		ScriptDevices: []string{scriptUDID},
+	}
+	if err := engine.saveManifest(m); err != nil {
+		t.Fatal(err)
+	}
+	err := engine.stopWriters(context.Background(), &m, "job-1")
+	if !errors.Is(err, ErrContamination) {
+		t.Fatalf("stopWriters with peer-conflicting recorded script device = %v, want ErrContamination", err)
+	}
+	if slices.Contains(set.deleted, scriptUDID) || !slices.Contains(set.list(), scriptUDID) {
+		t.Fatalf("conflicting recorded script device was deleted: devices=%v deleted=%v", set.list(), set.deleted)
+	}
+	if !slices.Contains(m.ScriptDevices, scriptUDID) {
+		t.Fatalf("conflicting device dropped from manifest: %v", m.ScriptDevices)
+	}
+	if cleanupErr := engine.cleanup(context.Background(), &m); !errors.Is(cleanupErr, ErrRecovery) {
+		t.Fatalf("cleanup on unresolved manifest = %v, want ErrRecovery", cleanupErr)
+	}
+	data, readErr := engine.root.ReadFile("manifests/job-1.json")
+	if readErr != nil || !strings.Contains(string(data), scriptUDID) {
+		t.Fatalf("unresolved manifest not kept: %s %v", data, readErr)
+	}
+}
+
+// P2-2 regression: two simultaneous finalizers must never both skip an unnamed
+// leftover and both retire their pending ownership; the finalizer that runs
+// second under deviceMu sees the first already retired and deletes the
+// leftover.
+func TestSimultaneousFinalizersDoNotDropUnnamedLeftover(t *testing.T) {
+	const (
+		unnamedUDID = "F5000000-0000-0000-0000-000000000005"
+		lateUDID    = "E5000000-0000-0000-0000-000000000005"
+	)
+	set := &deviceSet{
+		devices: []string{baselineUDID, unnamedUDID},
+		names:   map[string]string{unnamedUDID: "iPhone 16"},
+	}
+	job1StoppingLate := make(chan struct{})
+	job2Done := make(chan struct{})
+	var lateOnce sync.Once
+	base := &fakeRunner{}
+	var qMu sync.Mutex
+	quiesced := 0
+	job1EnteredQuiesce := make(chan struct{})
+	base.quiesce = func(ctx context.Context) error {
+		qMu.Lock()
+		quiesced++
+		n := quiesced
+		qMu.Unlock()
+		if n == 1 {
+			// First caller (job-1): inject a late named device so job-1's
+			// post-quiesce stopScriptDevices runs simctl shutdown lateUDID
+			// before job-1 finishes stopWriters.
+			set.add(lateUDID, "ipad-job-1")
+			close(job1EnteredQuiesce)
+			return nil
+		}
+		// Second caller (job-2): wait until job-1 has already completed its
+		// post-quiesce adoptScriptDevices and entered simctl shutdown lateUDID.
+		select {
+		case <-job1StoppingLate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return nil
+	}
+	base.hook = func(ctx context.Context, c Command, out, stderr io.Writer) (bool, ProcessResult, error) {
+		if strings.Join(c.Args, " ") == "simctl shutdown "+lateUDID {
+			// job-1 has released deviceMu from its final adoption; let job-2
+			// run its final adoption now while job-1 is still inside
+			// stopScriptDevices (before job-1 would have retired pending on the
+			// buggy code).
+			lateOnce.Do(func() { close(job1StoppingLate) })
+			select {
+			case <-job2Done:
+			case <-ctx.Done():
+			}
+		}
+		return set.hook(ctx, c, out, stderr)
+	}
+	engine := engineFixture(t, base)
+	m1 := manifest{
+		JobID:                "job-1",
+		DeveloperDir:         "/Applications/Xcode.app/Contents/Developer",
+		ScriptDevicesPending: true,
+		ScriptDevicesBefore:  []string{baselineUDID},
+	}
+	m2 := manifest{
+		JobID:                "job-2",
+		DeveloperDir:         "/Applications/Xcode.app/Contents/Developer",
+		ScriptDevicesPending: true,
+		ScriptDevicesBefore:  []string{baselineUDID},
+	}
+	if err := engine.saveManifest(m1); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.saveManifest(m2); err != nil {
+		t.Fatal(err)
+	}
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		err1Ch <- engine.stopWriters(context.Background(), &m1, "job-1")
+	}()
+	select {
+	case <-job1EnteredQuiesce:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job-1 to reach quiesce")
+	}
+
+	err2Ch := make(chan error, 1)
+	go func() {
+		defer close(job2Done)
+		err2Ch <- engine.stopWriters(context.Background(), &m2, "job-2")
+	}()
+
+	var err1, err2 error
+	select {
+	case err2 = <-err2Ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job-2 stopWriters")
+	}
+	select {
+	case err1 = <-err1Ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job-1 stopWriters")
+	}
+	if err1 != nil || err2 != nil {
+		t.Fatalf("stopWriters errors: job-1=%v job-2=%v", err1, err2)
+	}
+	if got := set.list(); !slices.Equal(got, []string{baselineUDID}) {
+		t.Fatalf("unnamed leftover dropped by simultaneous finalizers: remaining devices=%v, deleted=%v", got, set.deleted)
+	}
+	if !slices.Contains(set.deleted, unnamedUDID) {
+		t.Fatalf("unnamed leftover %s was not deleted: deleted=%v", unnamedUDID, set.deleted)
+	}
+}
+
+type finalizingSink struct {
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (s *finalizingSink) Log(string, string) error { return nil }
+func (s *finalizingSink) Stage(state model.State) error {
+	if state == model.Finalizing {
+		s.once.Do(func() { close(s.entered) })
+	}
+	return nil
+}
+
+// P2-3 regression: a named device booted just before a concurrent script
+// returns must still be discovered and attributed by census refreshes while
+// the ending script's finalization waits on deviceMu held by another lane's
+// simulator creation.
+func TestFinalizingScriptNamedDeviceAttributedWhileBlockedOnDeviceMu(t *testing.T) {
+	const (
+		script1Own    = "A1000000-0000-0000-0000-000000000001"
+		script2Own    = "A2000000-0000-0000-0000-000000000002"
+		uiOwn         = "A3000000-0000-0000-0000-000000000003"
+		lateNamedUDID = "C9000000-0000-0000-0000-000000000009"
+	)
+	runner := newLaneFake()
+	set := gatedDevices([]string{baselineUDID}, "job-1", "job-2")
+	set.ownUDIDs = map[string]string{
+		"job-1": script1Own,
+		"job-2": script2Own,
+		"job-u": uiOwn,
+	}
+	// job-1 creates lateNamedUDID right after its gate closes, immediately
+	// before its script command returns.
+	set.scriptCreate = map[string][]listedDevice{
+		"job-1": {{UDID: lateNamedUDID, Name: "ipad-job-1"}},
+		"job-2": nil,
+	}
+	createEntered := make(chan struct{})
+	createRelease := make(chan struct{})
+	var createOnce, releaseOnce sync.Once
+	releaseCreate := func() { releaseOnce.Do(func() { close(createRelease) }) }
+	runner.fakeRunner.hook = func(ctx context.Context, c Command, out, stderr io.Writer) (bool, ProcessResult, error) {
+		if c.JobID == "job-u" && strings.HasPrefix(strings.Join(c.Args, " "), "simctl create macserve-") {
+			createOnce.Do(func() { close(createEntered) })
+			select {
+			case <-createRelease:
+			case <-ctx.Done():
+			}
+		}
+		return set.hook(ctx, c, out, stderr)
+	}
+	engine := laneEngine(t, runner, 3)
+	// Disable periodic watch ticks so only census refreshDevices drives discovery.
+	engine.pause = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+	t.Cleanup(func() {
+		releaseCreate()
+		set.closeAllGates()
+	})
+	scriptSource, scriptData := checkoutFixture(t, scriptCheckout)
+	uiSource, uiData := sourceFixture(t)
+
+	sink1 := &finalizingSink{entered: make(chan struct{})}
+	s1 := make(chan laneOutcome, 1)
+	go func() {
+		res, err := engine.Execute(context.Background(), concurrentScriptJob(t, "job-1"), scriptSource, bytes.NewReader(scriptData), nil, sink1)
+		s1 <- laneOutcome{res, err}
+	}()
+	waitScriptStart(t, set, "job-1", s1)
+
+	s2 := runLane(engine, concurrentScriptJob(t, "job-2"), scriptSource, scriptData)
+	waitScriptStart(t, set, "job-2", s2)
+
+	// Start a third lane whose simctl create holds engine.deviceMu.
+	u := runLane(engine, fixtureLaneJob(t, "job-u", model.SimulatorUITest), uiSource, uiData)
+	select {
+	case <-createEntered:
+	case out := <-u:
+		t.Fatalf("job-u exited before holding deviceMu: %+v %v", out.result, out.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job-u to hold deviceMu")
+	}
+	runner.take()
+
+	// Release job-1: its script creates lateNamedUDID and returns, then enters
+	// Finalizing and blocks on deviceMu inside adoptScriptDevices.
+	set.closeGate("job-1")
+	select {
+	case <-sink1.entered:
+	case out := <-s1:
+		t.Fatalf("job-1 exited unexpectedly while deviceMu was held: %+v %v", out.result, out.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job-1 to enter Finalizing")
+	}
+
+	// A census runs while job-1 waits on deviceMu: refreshDevices must still
+	// attribute lateNamedUDID to job-1 so LaneReady does not drain.
+	engine.refreshDevices(context.Background())
+	events := runner.take()
+	if !contains(events, "device job-1 "+lateNamedUDID) {
+		t.Fatalf("named device booted before script return was not attributed during finalization: %v", events)
+	}
+
+	releaseCreate()
+	if out := <-s1; out.err != nil || !out.result.CleanupOK {
+		t.Fatalf("script 1: %+v %v", out.result, out.err)
+	}
+	set.closeGate("job-2")
+	if out := <-s2; out.err != nil || !out.result.CleanupOK {
+		t.Fatalf("script 2: %+v %v", out.result, out.err)
+	}
+	if out := <-u; out.err != nil || !out.result.CleanupOK {
+		t.Fatalf("ui job: %+v %v", out.result, out.err)
+	}
+	if got := set.list(); !slices.Equal(got, []string{baselineUDID}) {
+		t.Fatalf("devices after all jobs = %v, want [%s]", got, baselineUDID)
 	}
 }

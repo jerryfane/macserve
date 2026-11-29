@@ -316,6 +316,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// Stop simulators and all escaped/orphan job-UID writers before running
 		// the pinned extractor. A second UID barrier follows that subprocess.
 		quietErr := e.stopWriters(finalCtx, &x.manifest, job.ID)
+		if watchErr := e.stopDeviceWatch(finalCtx, job.ID, false); watchErr != nil {
+			quietErr = errors.Join(quietErr, e.quarantine(watchErr))
+		}
 		returned = errors.Join(returned, quietErr)
 		var evidenceErr error
 		if quietErr == nil && x.root != nil {
@@ -574,12 +577,15 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if job.Profile.Concurrent() {
 		// The simulators the script creates are this job's (see
 		// beginScriptDevices and watchScriptDevices); stopWriters deletes
-		// them with its own.
+		// them with its own. The watch stays registered until
+		// adoptScriptDevices takes over under deviceMu (so censuses still
+		// discover named devices while finalization waits on deviceMu), and
+		// uses context.Background so job cancellation does not drop it early.
 		if err := e.beginScriptDevices(ctx, &x.manifest); err != nil {
 			return result, err
 		}
-		// The watch is x.manifest's only writer until stopWatch returns.
-		stopWatch = e.watchScriptDevices(ctx, &x.manifest)
+		// The watch is x.manifest's only writer until adoptScriptDevices stops it.
+		e.watchScriptDevices(context.Background(), &x.manifest)
 	}
 	if job.Profile.ParallelTestingWorkers() > 0 {
 		// The clones xcodebuild makes of the job's simulator are this job's
