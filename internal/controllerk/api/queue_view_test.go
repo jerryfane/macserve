@@ -11,6 +11,7 @@ import (
 
 	"github.com/jerryfane/macserve/internal/controllerconfig"
 	"github.com/jerryfane/macserve/internal/controllerk/controller"
+	"github.com/jerryfane/macserve/internal/controllerk/store"
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
@@ -345,5 +346,54 @@ func TestListShowsJobsOfWildcardGrantedRepositories(t *testing.T) {
 	}
 	if got := getList(t, f.handler, testToken, "").ids(); !slices.Equal(got, []string{foreign.ID}) {
 		t.Fatalf("exact list: %v", got)
+	}
+}
+
+// queueWait mirrors Store.Claim's concurrent script limit: a second concurrent
+// script is next in line beside one active script, while a third reports the
+// concurrent script limit without holding up a job behind it.
+func TestWaitingConcurrentScriptLimit(t *testing.T) {
+	scriptJob := func(id string) model.Job {
+		return model.Job{
+			ID:      id,
+			Request: model.Request{Kind: model.SimulatorScript},
+			Profile: model.Profile{Kind: model.SimulatorScript, MemoryLimitMiB: 32 << 10, Template: &model.Template{Concurrent: true}},
+		}
+	}
+	uiJob := model.Job{
+		ID:      "j_ui",
+		Request: model.Request{Kind: model.SimulatorUITest},
+		Profile: model.Profile{Kind: model.SimulatorUITest, MemoryLimitMiB: 32 << 10},
+	}
+	status := controller.Status{WorkerReady: true, MaxConcurrentJobs: 4, Gate: health.GateState{Ready: true, FreeBytes: 1 << 40}}
+
+	// With 1 active script, the 2nd script is next in line.
+	q1 := &queueWait{
+		status: status,
+		view: store.QueueView{
+			Active: []model.Job{scriptJob("j_s1")},
+			Queued: []model.Job{scriptJob("j_s2"), uiJob},
+		},
+	}
+	if got := q1.reason(0); got != waitNext {
+		t.Fatalf("2nd script beside 1 active: reason = %q, want %q", got, waitNext)
+	}
+	if got := q1.reason(1); got != waitBehind {
+		t.Fatalf("ui behind 2nd script: reason = %q, want %q", got, waitBehind)
+	}
+
+	// With 2 active scripts, the 3rd script hits the limit and does not hold the UI job behind it.
+	q2 := &queueWait{
+		status: status,
+		view: store.QueueView{
+			Active: []model.Job{scriptJob("j_s1"), scriptJob("j_s2")},
+			Queued: []model.Job{scriptJob("j_s3"), uiJob},
+		},
+	}
+	if got := q2.reason(0); got != waitConcurrentScript {
+		t.Fatalf("3rd script beside 2 active: reason = %q, want %q", got, waitConcurrentScript)
+	}
+	if got := q2.reason(1); got != waitNext {
+		t.Fatalf("ui behind 3rd script: reason = %q, want %q", got, waitNext)
 	}
 }

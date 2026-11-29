@@ -339,6 +339,51 @@ func TestLaneAdopterClaimsUncreatedDevices(t *testing.T) {
 	}
 }
 
+// With two concurrent scripts running (both adopting), devices attached to
+// each script by UDID (via watchScriptDevices) attribute their launchd_sim
+// and children to the owning script, while an unattached (unnamed) device
+// stays unlabelled (fail closed).
+func TestLaneTwoScriptsAttributeAttachedDevicesByUDID(t *testing.T) {
+	const broker, uid = 100, 600
+	now := time.Now().Unix()
+	udid1 := "C1000000-0000-0000-0000-000000000001"
+	udid2 := "C2000000-0000-0000-0000-000000000002"
+	unnamed := "C3000000-0000-0000-0000-000000000003"
+	sim := func(udid string) processDescription {
+		return processDescription{executable: "launchd_sim", args: "launchd_sim /Users/u/Library/Developer/CoreSimulator/Devices/" + udid + "/data/var/run/launchd_bootstrap.plist"}
+	}
+	exe := map[int]processDescription{
+		400: sim(udid1),
+		401: {executable: "/usr/bin/helper"},
+		500: sim(udid2),
+		501: {executable: "/Users/u/Library/Developer/CoreSimulator/Devices/" + udid2 + "/data/Containers/Bundle/Application/X/App.app/App"},
+		600: sim(unnamed),
+	}
+	key := func(pid int) processInstance { return processInstance{pid, strconv.FormatInt(now, 10) + ":0"} }
+	tracker := trackerFor(broker, uid, exe)
+	tracker.begin("script-1", time.Unix(now-100, 0))
+	tracker.begin("script-2", time.Unix(now-100, 0))
+	tracker.adoptDevices("script-1", time.Unix(now-50, 0))
+	tracker.adoptDevices("script-2", time.Unix(now-50, 0))
+	tracker.addDevice("script-1", udid1)
+	tracker.addDevice("script-2", udid2)
+	tracker.update([]processSample{
+		laneSample(400, 1, uid, now),
+		laneSample(401, 400, uid, now),
+		laneSample(500, 1, uid, now),
+		laneSample(501, 1, uid, now),
+		laneSample(600, 1, uid, now),
+	})
+	for pid, want := range map[int]string{400: "script-1", 401: "script-1", 500: "script-2", 501: "script-2"} {
+		if got := tracker.labels[key(pid)]; got != want {
+			t.Fatalf("process %d labelled %q, want %q", pid, got, want)
+		}
+	}
+	if label, ok := tracker.labels[key(600)]; ok {
+		t.Fatalf("unattached device process labelled %q while two scripts run", label)
+	}
+}
+
 // A parallel-testing clone of a job's simulator lives in XCTest's device set
 // (~/Library/Developer/XCTestDevices/<UDID>/): once the job records it, the
 // clone's launchd_sim, and so its children, are the job's. The one adopting

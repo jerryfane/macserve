@@ -61,9 +61,10 @@ import (
 //
 // simulator_script and ios_archive jobs run only alone (model.Job.Exclusive),
 // except a simulator_script job whose template opts in to concurrency
-// (model.Profile.Concurrent). Such a job runs beside others, but beside no
-// other such job: the simulators its script creates are attributed to it as
-// the one script that may create them (beginScriptDevices).
+// (model.Profile.Concurrent). Up to model.MaxConcurrentScripts such jobs may
+// run beside other jobs and each other: devices a script creates are
+// attributed to it by job ID in the device name (watchScriptDevices,
+// adoptScriptDevices), with single-script adoption kept when one script runs.
 
 type laneEntry struct {
 	start     time.Time
@@ -118,12 +119,14 @@ func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error
 				e.mu.Unlock()
 				return false, fmt.Errorf("%w: %s", ErrDrain, reason)
 			}
-			exclusive, scripts := job.Exclusive(), false
+			exclusive, scripts := job.Exclusive(), 0
 			for _, other := range e.running {
 				exclusive = exclusive || other.exclusive
-				scripts = scripts || other.script && job.Profile.Concurrent()
+				if other.script {
+					scripts++
+				}
 			}
-			if len(e.running) >= e.lanes() || len(e.running) != 0 && exclusive || scripts {
+			if len(e.running) >= e.lanes() || len(e.running) != 0 && exclusive || job.Profile.Concurrent() && scripts >= model.MaxConcurrentScripts {
 				e.mu.Unlock()
 				return false, ErrBusy
 			}

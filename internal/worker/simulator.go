@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/model"
@@ -242,23 +243,23 @@ func environment(workspace, developer, account string) []string {
 func (e *Engine) stopWriters(ctx context.Context, m *manifest, jobID string) error {
 	ctx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
 	defer cancel()
-	var simulatorErr error
+	var simulatorErr, watchErr error
 	if err := e.verifyDeviceCreation(ctx, m); err != nil {
 		return err
 	}
-	if err := e.adoptScriptDevices(ctx, m); err != nil {
-		return err
+	if err := e.adoptScriptDevicesPhase(ctx, m, false, &watchErr); err != nil {
+		return errors.Join(watchErr, err)
 	}
 	if err := e.adoptTestClones(ctx, m); err != nil {
-		return err
+		return errors.Join(watchErr, err)
 	}
 	if m.DeviceUDID != "" {
 		if err := e.reconcileDevice(ctx, m); err != nil {
-			return err
+			return errors.Join(watchErr, err)
 		}
 		simulatorErr = e.stopDevice(ctx, m)
 	}
-	simulatorErr = errors.Join(simulatorErr, e.stopScriptDevices(ctx, m), e.stopTestClones(ctx, m))
+	simulatorErr = errors.Join(watchErr, simulatorErr, e.stopScriptDevices(ctx, m), e.stopTestClones(ctx, m))
 	quietErr := e.accountQuiesce(ctx, jobID)
 	if quietErr != nil {
 		return errors.Join(ErrRecovery, simulatorErr, quietErr)
@@ -266,7 +267,7 @@ func (e *Engine) stopWriters(ctx context.Context, m *manifest, jobID string) err
 	if simulatorErr != nil || !m.ScriptDevicesPending && !m.TestClonesPending {
 		return simulatorErr
 	}
-	if err := e.adoptScriptDevices(ctx, m); err != nil {
+	if err := e.adoptScriptDevicesPhase(ctx, m, true, nil); err != nil {
 		return err
 	}
 	if err := e.adoptTestClones(ctx, m); err != nil {
@@ -275,9 +276,11 @@ func (e *Engine) stopWriters(ctx context.Context, m *manifest, jobID string) err
 	if err := errors.Join(e.stopScriptDevices(ctx, m), e.stopTestClones(ctx, m)); err != nil {
 		return err
 	}
-	m.ScriptDevicesPending, m.ScriptDevicesBefore = false, nil
-	m.TestClonesPending, m.TestClonesBefore = false, nil
-	return e.saveManifest(*m)
+	if m.TestClonesPending {
+		m.TestClonesPending, m.TestClonesBefore = false, nil
+		return e.saveManifest(*m)
+	}
+	return nil
 }
 
 func (e *Engine) stopDevice(ctx context.Context, m *manifest) error {
@@ -347,49 +350,208 @@ func (e *Engine) beginScriptDevices(ctx context.Context, m *manifest) error {
 	return nil
 }
 
+// deviceNamesJob reports whether a simulator's name carries jobID (such as
+// macserve-<jobID>, herdrup's ipad-<jobID>, or tandem's
+// tandem-duo-<jobID>-<epoch>).
+func deviceNamesJob(name, jobID string) bool {
+	return jobID != "" && strings.Contains(name, jobID)
+}
+
+// scriptDeviceClass classifies a listed simulator with respect to a single
+// script manifest (owner) and all other manifests (others). Both
+// selectScriptDevices and verifyDeviceCreation share this classification so
+// adoption and interrupted-create verification follow one ownership rule.
+type scriptDeviceClass int
+
+const (
+	scriptDeviceUnknown  scriptDeviceClass = iota // baseline, recorded elsewhere, peer-named, or owner not pending
+	scriptDeviceOwned                             // owned by this script now (named for it, or unambiguous unnamed)
+	scriptDeviceDeferred                          // unnamed device absent from this script's baseline, deferred while another pending script could also have created it
+)
+
+type scriptDeviceClassifier struct {
+	owner              *manifest
+	before             map[string]bool
+	recorded           map[string]bool
+	otherJobIDs        []string
+	otherScriptBefores []map[string]bool
+}
+
+func newScriptDeviceClassifier(owner *manifest, others []manifest) scriptDeviceClassifier {
+	before := make(map[string]bool, len(owner.ScriptDevicesBefore))
+	for _, id := range owner.ScriptDevicesBefore {
+		before[strings.ToUpper(id)] = true
+	}
+	recorded := map[string]bool{}
+	otherJobIDs := make([]string, 0, len(others))
+	var otherScriptBefores []map[string]bool
+	for _, other := range others {
+		if other.JobID != "" {
+			otherJobIDs = append(otherJobIDs, other.JobID)
+		}
+		if other.DeviceUDID != "" {
+			recorded[strings.ToUpper(other.DeviceUDID)] = true
+		}
+		for _, id := range other.ScriptDevices {
+			recorded[strings.ToUpper(id)] = true
+		}
+		if other.ScriptDevicesPending {
+			start := make(map[string]bool, len(other.ScriptDevicesBefore))
+			for _, id := range other.ScriptDevicesBefore {
+				start[strings.ToUpper(id)] = true
+			}
+			otherScriptBefores = append(otherScriptBefores, start)
+		}
+	}
+	return scriptDeviceClassifier{
+		owner:              owner,
+		before:             before,
+		recorded:           recorded,
+		otherJobIDs:        otherJobIDs,
+		otherScriptBefores: otherScriptBefores,
+	}
+}
+
+func (c scriptDeviceClassifier) classify(d listedDevice, allowUnnamed bool) scriptDeviceClass {
+	if !c.owner.ScriptDevicesPending {
+		return scriptDeviceUnknown
+	}
+	key := strings.ToUpper(d.UDID)
+	if c.before[key] || c.recorded[key] || key == strings.ToUpper(c.owner.DeviceUDID) || slices.ContainsFunc(c.owner.ScriptDevices, func(own string) bool { return strings.EqualFold(own, d.UDID) }) {
+		return scriptDeviceUnknown
+	}
+	if slices.ContainsFunc(c.otherJobIDs, func(otherID string) bool { return deviceNamesJob(d.Name, otherID) }) {
+		return scriptDeviceUnknown
+	}
+	if deviceNamesJob(d.Name, c.owner.JobID) {
+		return scriptDeviceOwned
+	}
+	ambiguous := slices.ContainsFunc(c.otherScriptBefores, func(otherBefore map[string]bool) bool {
+		return !otherBefore[key]
+	})
+	if !allowUnnamed || ambiguous {
+		return scriptDeviceDeferred
+	}
+	return scriptDeviceOwned
+}
+
+// selectScriptDevices chooses which listed devices belong to m's script:
+//   - never a device in m.ScriptDevicesBefore, m's own DeviceUDID, already in
+//     m.ScriptDevices, or recorded by another manifest;
+//   - never a device whose name contains another manifest's job ID;
+//   - always a device whose name contains m.JobID;
+//   - otherwise (a device naming no job), only when allowUnnamed is true and
+//     every other manifest with ScriptDevicesPending already had the device in
+//     its ScriptDevicesBefore (in particular, whenever no other script job is
+//     active/pending, so the last script to finish cleans up unnamed leftovers).
+func selectScriptDevices(m *manifest, devices []listedDevice, others []manifest, allowUnnamed bool) []string {
+	c := newScriptDeviceClassifier(m, others)
+	var owned []string
+	for _, d := range devices {
+		if c.classify(d, allowUnnamed) == scriptDeviceOwned {
+			owned = append(owned, d.UDID)
+		}
+	}
+	return owned
+}
+
+// ownScriptDevices adds each of ids not yet m's to m's ScriptDevices, and in
+// lane mode gives it to the job for the lane attribution. It reports whether
+// m changed.
+func (e *Engine) ownScriptDevices(m *manifest, ids []string) (changed bool) {
+	for _, id := range ids {
+		if slices.ContainsFunc(m.ScriptDevices, func(own string) bool { return strings.EqualFold(own, id) }) {
+			continue
+		}
+		m.ScriptDevices, changed = append(m.ScriptDevices, id), true
+		if lanes := e.laneRunner(); lanes != nil && e.laneMode() {
+			lanes.AttachDevice(m.JobID, id)
+		}
+	}
+	return changed
+}
+
 // adoptScriptDevices adopts from a recorded script start
-// (beginScriptDevices): every simulator listed now that was not in the
-// inventory the script started from, is not m's own and that no other
-// manifest records becomes one of m's ScriptDevices. Only one concurrent
-// script job runs at a time (the store claims one, enter admits one), and
-// every engine creation is recorded in its manifest before deviceMu, held
-// here, is released: such a device is one the script created. The start
-// stays recorded (stopWriters releases it). It also applies after a restart
-// (Recover).
+// (beginScriptDevices): every simulator owned by m's script
+// (selectScriptDevices with allowUnnamed=true) becomes one of m's
+// ScriptDevices. Every engine creation is recorded in its manifest before
+// deviceMu, held here, is released. When watchErr is non-nil, any running
+// watchScriptDevices for m.JobID is handed off under deviceMu with a final
+// discovery pass before stopping, so censuses keep attributing named devices
+// while we wait on deviceMu and m retains a single writer. When retire is
+// true (the post-quiesce final adoption), ScriptDevicesPending is cleared and
+// saved under the same deviceMu hold as the selection so two simultaneous
+// finalizers cannot both see the other pending and drop an unnamed leftover;
+// deviceMu is still released before stopScriptDevices runs simctl delete. It
+// also applies after a restart (Recover).
 func (e *Engine) adoptScriptDevices(ctx context.Context, m *manifest) error {
+	return e.adoptScriptDevicesPhase(ctx, m, false, nil)
+}
+
+func (e *Engine) adoptScriptDevicesPhase(ctx context.Context, m *manifest, retire bool, watchErr *error) error {
 	if !m.ScriptDevicesPending {
 		return nil
 	}
 	e.deviceMu.Lock()
 	defer e.deviceMu.Unlock()
-	ids, err := e.deviceInventory(ctx, m)
+	if watchErr != nil {
+		*watchErr = e.stopDeviceWatch(ctx, m.JobID, true)
+	}
+	devices, err := e.listDevices(ctx, m, "", true)
 	if err != nil {
 		return err
 	}
-	recorded, err := e.recordedDevices(m.JobID)
+	others, err := e.otherManifests(m.JobID)
 	if err != nil {
 		return err
 	}
-	before := make(map[string]bool, len(m.ScriptDevicesBefore))
-	for _, id := range m.ScriptDevicesBefore {
-		before[strings.ToUpper(id)] = true
-	}
-	for _, id := range ids {
-		key := strings.ToUpper(id)
-		if before[key] || recorded[key] || key == strings.ToUpper(m.DeviceUDID) || slices.ContainsFunc(m.ScriptDevices, func(own string) bool { return strings.EqualFold(own, id) }) {
-			continue
-		}
-		m.ScriptDevices = append(m.ScriptDevices, id)
-		if lanes := e.laneRunner(); lanes != nil && e.laneMode() {
-			lanes.AttachDevice(m.JobID, id)
-		}
+	e.ownScriptDevices(m, selectScriptDevices(m, devices, others, true))
+	if retire {
+		m.ScriptDevicesPending, m.ScriptDevicesBefore = false, nil
 	}
 	return e.saveManifest(*m)
 }
 
+// scriptDeviceWatchInterval is how often a concurrent script job looks for
+// new simulators named with its job ID (watchScriptDevices).
+const scriptDeviceWatchInterval = 5 * time.Second
+
+// watchScriptDevices runs while a concurrent script job's script runs. Every
+// scriptDeviceWatchInterval, and whenever a lane census is about to judge the
+// job account (refreshDevices), it lists the default device set and claims
+// every newly listed device whose name contains m.JobID (and no other job's
+// ID) via ownScriptDevices, saving m: in lane mode the device's processes are
+// attributed to the job by UDID even when two concurrent scripts run, and a
+// restart recovers those UDIDs. Unnamed devices are never claimed while
+// running (with one script AdoptDevices covers them; with two they stay
+// unattributed until the last script finishes). It is m's only writer until
+// stop returns (handed off under deviceMu in adoptScriptDevices).
+func (e *Engine) watchScriptDevices(ctx context.Context, m *manifest) (stop func() error) {
+	return e.watchDevices(ctx, m.JobID, scriptDeviceWatchInterval, func() error {
+		devices, err := e.listDevices(ctx, m, "", false)
+		if err != nil {
+			if safetyFailure(err) {
+				return err
+			}
+			return nil
+		}
+		others, err := e.otherManifests(m.JobID)
+		if err != nil {
+			return nil
+		}
+		if e.ownScriptDevices(m, selectScriptDevices(m, devices, others, false)) {
+			return e.saveManifest(*m)
+		}
+		return nil
+	})
+}
+
 // stopScriptDevices shuts down and deletes every simulator m's script
 // created that is still listed and proves them all absent; m keeps only
-// those that remain, which is contamination.
+// those that remain, which is contamination. Before deleting any recorded
+// device, it re-checks current names and peer manifests so a device that
+// conflicts with another job's ownership is left untouched and the manifest
+// stays unresolved (fail closed).
 func (e *Engine) stopScriptDevices(ctx context.Context, m *manifest) error {
 	if len(m.ScriptDevices) == 0 {
 		return nil
@@ -397,23 +559,54 @@ func (e *Engine) stopScriptDevices(ctx context.Context, m *manifest) error {
 	if slices.ContainsFunc(m.ScriptDevices, func(id string) bool { return !udidPattern.MatchString(id) }) {
 		return ErrRecovery
 	}
-	ids, err := e.deviceInventory(ctx, m)
+	devices, err := e.listDevices(ctx, m, "", true)
 	if err != nil {
 		return err
 	}
+	others, err := e.otherManifests(m.JobID)
+	if err != nil {
+		return err
+	}
+	byUDID := make(map[string]listedDevice, len(devices))
+	for _, d := range devices {
+		byUDID[strings.ToUpper(d.UDID)] = d
+	}
+	peerRecorded := map[string]bool{}
+	otherJobIDs := make([]string, 0, len(others))
+	for _, other := range others {
+		if other.JobID != "" {
+			otherJobIDs = append(otherJobIDs, other.JobID)
+		}
+		if other.DeviceUDID != "" {
+			peerRecorded[strings.ToUpper(other.DeviceUDID)] = true
+		}
+		for _, id := range other.ScriptDevices {
+			peerRecorded[strings.ToUpper(id)] = true
+		}
+	}
 	var failures []error
 	for _, udid := range m.ScriptDevices {
-		if slices.Contains(ids, udid) {
-			failures = append(failures, e.removeDevice(ctx, m, "", udid))
+		key := strings.ToUpper(udid)
+		d, listed := byUDID[key]
+		if !listed {
+			continue
 		}
+		if peerRecorded[key] || slices.ContainsFunc(otherJobIDs, func(otherID string) bool { return deviceNamesJob(d.Name, otherID) }) {
+			failures = append(failures, fmt.Errorf("%w: script simulator %s conflicts with another job's ownership", ErrContamination, udid))
+			continue
+		}
+		failures = append(failures, e.removeDevice(ctx, m, "", udid))
 	}
 	if err := errors.Join(failures...); err != nil {
 		return err
 	}
-	if ids, err = e.deviceInventory(ctx, m); err != nil {
+	ids, err := e.deviceInventory(ctx, m)
+	if err != nil {
 		return err
 	}
-	m.ScriptDevices = slices.DeleteFunc(m.ScriptDevices, func(id string) bool { return !slices.Contains(ids, id) })
+	m.ScriptDevices = slices.DeleteFunc(m.ScriptDevices, func(id string) bool {
+		return !slices.ContainsFunc(ids, func(listed string) bool { return strings.EqualFold(listed, id) })
+	})
 	if len(m.ScriptDevices) == 0 {
 		m.ScriptDevices = nil
 	}
@@ -530,11 +723,13 @@ func (e *Engine) ownTestClones(m *manifest, clones []string) (changed bool) {
 	return changed
 }
 
-// cloneWatch is a running watchTestClones: refresh asks it for a discovery
-// pass now (refreshTestClones), and done closes when it ends.
-type cloneWatch struct {
+// deviceWatch is a running watchTestClones or watchScriptDevices: refresh
+// asks it for a discovery pass now (refreshDevices), done closes when it
+// ends, and stop ends it idempotently (stopDeviceWatch).
+type deviceWatch struct {
 	refresh chan chan struct{}
 	done    chan struct{}
+	stop    func() error
 }
 
 // errListingCleanup marks a simulator listing whose process cleanup was not
@@ -548,9 +743,101 @@ func safetyFailure(err error) bool {
 	return errors.Is(err, ErrCleanup) || errors.Is(err, ErrContamination) || errors.Is(err, ErrRecovery) || errors.Is(err, errListingCleanup)
 }
 
+// watchDevices runs pass every interval and whenever refreshDevices asks,
+// registering the watch under jobID until stop returns. A pass in flight runs
+// to completion without being cancelled by stop (see watchTestClones, #196).
+func (e *Engine) watchDevices(ctx context.Context, jobID string, interval time.Duration, pass func() error) (stop func() error) {
+	watching, cancel := context.WithCancel(ctx)
+	w := &deviceWatch{refresh: make(chan chan struct{}), done: make(chan struct{})}
+	tick := make(chan struct{})
+	go func() {
+		for e.pause(watching, interval) == nil {
+			select {
+			case tick <- struct{}{}:
+			case <-watching.Done():
+				return
+			}
+		}
+	}()
+	var failure error
+	run := func() {
+		if err := pass(); err != nil {
+			failure = errors.Join(failure, err)
+		}
+	}
+	go func() {
+		defer close(w.done)
+		for {
+			select {
+			case <-watching.Done():
+				return
+			case <-tick:
+				if watching.Err() == nil {
+					run()
+				}
+			case reply := <-w.refresh:
+				if watching.Err() == nil {
+					run()
+				}
+				close(reply)
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	var stopErr error
+	stop = func() error {
+		stopOnce.Do(func() {
+			e.mu.Lock()
+			if e.deviceWatches[jobID] == w {
+				delete(e.deviceWatches, jobID)
+			}
+			e.mu.Unlock()
+			cancel()
+			<-w.done
+			stopErr = failure
+		})
+		return stopErr
+	}
+	w.stop = stop
+	e.mu.Lock()
+	if e.deviceWatches == nil {
+		e.deviceWatches = map[string]*deviceWatch{}
+	}
+	e.deviceWatches[jobID] = w
+	e.mu.Unlock()
+	return stop
+}
+
+// stopDeviceWatch stops jobID's registered device watch, if any. When
+// finalPass is true, it requests one synchronous discovery pass before
+// unregistering and stopping the watch so any device booted just before
+// finalization is attributed to the lane tracker with no gap.
+func (e *Engine) stopDeviceWatch(ctx context.Context, jobID string, finalPass bool) error {
+	e.mu.Lock()
+	w := e.deviceWatches[jobID]
+	e.mu.Unlock()
+	if w == nil {
+		return nil
+	}
+	if finalPass {
+		reply := make(chan struct{})
+		select {
+		case w.refresh <- reply:
+			select {
+			case <-reply:
+			case <-w.done:
+			case <-ctx.Done():
+			}
+		case <-w.done:
+		case <-ctx.Done():
+		}
+	}
+	return w.stop()
+}
+
 // watchTestClones runs while a parallel-testing job's test run runs. Every
 // testCloneWatchInterval, and whenever a lane census is about to judge the
-// job account (refreshTestClones), it lists the clones xcodebuild made of
+// job account (refreshDevices), it lists the clones xcodebuild made of
 // the job's simulator (testClones) and makes each one the job's at once
 // (ownTestClones), saving m: a restart recovers and deletes exactly those
 // UDIDs, and in lane mode the clones' processes are the job's (its memory
@@ -568,75 +855,29 @@ func safetyFailure(err error) bool {
 // the herdrup smoke run whose clone listing quarantined the worker on 18
 // Nov 13:43Z.
 func (e *Engine) watchTestClones(ctx context.Context, m *manifest) (stop func() error) {
-	watching, cancel := context.WithCancel(ctx)
-	w := &cloneWatch{refresh: make(chan chan struct{}), done: make(chan struct{})}
-	e.mu.Lock()
-	if e.cloneWatches == nil {
-		e.cloneWatches = map[string]*cloneWatch{}
-	}
-	e.cloneWatches[m.JobID] = w
-	e.mu.Unlock()
-	tick := make(chan struct{})
-	go func() {
-		for e.pause(watching, testCloneWatchInterval) == nil {
-			select {
-			case tick <- struct{}{}:
-			case <-watching.Done():
-				return
-			}
-		}
-	}()
-	var failure error
-	pass := func() {
+	return e.watchDevices(ctx, m.JobID, testCloneWatchInterval, func() error {
 		clones, err := e.testClones(ctx, m, false)
 		if err != nil {
 			if safetyFailure(err) {
-				failure = errors.Join(failure, err)
+				return err
 			}
-			return
+			return nil
 		}
 		if e.ownTestClones(m, clones) {
-			if err := e.saveManifest(*m); err != nil {
-				failure = errors.Join(failure, err)
-			}
+			return e.saveManifest(*m)
 		}
-	}
-	go func() {
-		defer close(w.done)
-		for {
-			select {
-			case <-watching.Done():
-				return
-			case <-tick:
-				if watching.Err() == nil {
-					pass()
-				}
-			case reply := <-w.refresh:
-				if watching.Err() == nil {
-					pass()
-				}
-				close(reply)
-			}
-		}
-	}()
-	return func() error {
-		e.mu.Lock()
-		delete(e.cloneWatches, m.JobID)
-		e.mu.Unlock()
-		cancel()
-		<-w.done
-		return failure
-	}
+		return nil
+	})
 }
 
-// refreshTestClones has every running parallel-testing job's watch
-// (watchTestClones) make the clones listed now its job's before it returns:
-// a lane census that follows sees their processes labelled, however recently
-// they booted. It waits for each watch's pass, or for ctx.
-func (e *Engine) refreshTestClones(ctx context.Context) {
+// refreshDevices has every running parallel-testing or concurrent script job's
+// watch (watchTestClones, watchScriptDevices) claim the devices listed now
+// before it returns: a lane census that follows sees their processes labelled,
+// however recently they booted. It waits for each watch's pass, or for ctx.
+func (e *Engine) refreshDevices(ctx context.Context) {
 	e.mu.Lock()
-	watches := make([]*cloneWatch, 0, len(e.cloneWatches))
-	for _, w := range e.cloneWatches {
+	watches := make([]*deviceWatch, 0, len(e.deviceWatches))
+	for _, w := range e.deviceWatches {
 		watches = append(watches, w)
 	}
 	e.mu.Unlock()
@@ -856,38 +1097,65 @@ func (e *Engine) reconcileDevice(ctx context.Context, m *manifest) error {
 // verifyDeviceCreation resolves an interrupted creation: every device now
 // listed must be in the pre-create snapshot, recorded by another job's
 // manifest (a sibling's own device, created after this one's creation
-// ended) or one a concurrent script job's cleanup adopts (absent from its
-// recorded start inventory); anything else is an unrecorded device. It runs
-// under deviceMu, so no sibling creation is in flight.
+// ended) or classified as owned/deferred by another pending concurrent script
+// job under the same ownership rules as selectScriptDevices; anything else is
+// an unrecorded device. It runs under deviceMu, so no sibling creation is in
+// flight.
 func (e *Engine) verifyDeviceCreation(ctx context.Context, m *manifest) error {
 	if !m.DeviceCreatePending {
 		return nil
 	}
 	e.deviceMu.Lock()
 	defer e.deviceMu.Unlock()
-	ids, err := e.deviceInventory(ctx, m)
+	devices, err := e.listDevices(ctx, m, "", true)
 	if err != nil {
 		return err
 	}
-	recorded, err := e.recordedDevices(m.JobID)
+	others, err := e.otherManifests(m.JobID)
 	if err != nil {
 		return err
 	}
-	scripts, err := e.scriptStarts(m.JobID)
-	if err != nil {
-		return err
-	}
-	if m.DevicesBefore == nil && len(ids) != 0 {
+	if m.DevicesBefore == nil && len(devices) != 0 {
 		return errors.New("interrupted legacy create lacks a protected baseline inventory")
 	}
 	before := make(map[string]bool, len(m.DevicesBefore))
 	for _, id := range m.DevicesBefore {
-		before[id] = true
+		before[strings.ToUpper(id)] = true
 	}
-	for _, id := range ids {
-		adopted := slices.ContainsFunc(scripts, func(start map[string]bool) bool { return !start[strings.ToUpper(id)] })
-		if !before[id] && !recorded[strings.ToUpper(id)] && !adopted {
-			return fmt.Errorf("%w: unrecorded simulator after interrupted creation: %s; worker-reset required", ErrContamination, id)
+	recorded := map[string]bool{}
+	for _, other := range others {
+		if other.DeviceUDID != "" {
+			recorded[strings.ToUpper(other.DeviceUDID)] = true
+		}
+		for _, id := range other.ScriptDevices {
+			recorded[strings.ToUpper(id)] = true
+		}
+	}
+	var scriptClassifiers []scriptDeviceClassifier
+	for i := range others {
+		if !others[i].ScriptDevicesPending {
+			continue
+		}
+		peers := make([]manifest, 0, len(others))
+		peers = append(peers, *m)
+		for j := range others {
+			if j != i {
+				peers = append(peers, others[j])
+			}
+		}
+		scriptClassifiers = append(scriptClassifiers, newScriptDeviceClassifier(&others[i], peers))
+	}
+	for _, d := range devices {
+		key := strings.ToUpper(d.UDID)
+		if before[key] || recorded[key] {
+			continue
+		}
+		adopted := slices.ContainsFunc(scriptClassifiers, func(c scriptDeviceClassifier) bool {
+			class := c.classify(d, true)
+			return class == scriptDeviceOwned || class == scriptDeviceDeferred
+		})
+		if !adopted {
+			return fmt.Errorf("%w: unrecorded simulator after interrupted creation: %s; worker-reset required", ErrContamination, d.UDID)
 		}
 	}
 	m.DeviceCreatePending = false
@@ -967,28 +1235,6 @@ func (e *Engine) recordedDevices(except string) (map[string]bool, error) {
 		}
 	}
 	return recorded, nil
-}
-
-// scriptStarts is the start inventory (UDIDs, upper case) of every other
-// job's recorded script start that its cleanup has not yet adopted from
-// (beginScriptDevices): a device absent from one is that script's to adopt.
-func (e *Engine) scriptStarts(except string) ([]map[string]bool, error) {
-	others, err := e.otherManifests(except)
-	if err != nil {
-		return nil, err
-	}
-	var starts []map[string]bool
-	for _, other := range others {
-		if !other.ScriptDevicesPending {
-			continue
-		}
-		start := make(map[string]bool, len(other.ScriptDevicesBefore))
-		for _, id := range other.ScriptDevicesBefore {
-			start[strings.ToUpper(id)] = true
-		}
-		starts = append(starts, start)
-	}
-	return starts, nil
 }
 
 // otherManifests reads every resource manifest but except's.

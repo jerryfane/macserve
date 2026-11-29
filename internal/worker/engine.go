@@ -84,9 +84,10 @@ type Engine struct {
 	// bootsFrom is when the latest simulator boot or parallel-testing test
 	// run start of any lane happened (spaceSimulatorBoots).
 	bootsFrom time.Time
-	// cloneWatches are the running parallel-testing jobs' clone watches
-	// (watchTestClones), by job ID.
-	cloneWatches map[string]*cloneWatch
+	// deviceWatches are the running parallel-testing jobs' clone watches
+	// (watchTestClones) and concurrent script jobs' device watches
+	// (watchScriptDevices), by job ID.
+	deviceWatches map[string]*deviceWatch
 	// deviceMu serializes simulator creation and the verification of an
 	// interrupted creation across lanes, so at most one creation is ever
 	// unrecorded.
@@ -147,9 +148,10 @@ type manifest struct {
 	DeviceCreatePending bool     `json:"device_create_pending,omitempty"`
 	DevicesBefore       []string `json:"devices_before"`
 	// A concurrent script job's run records the simulator inventory it
-	// started from (ScriptDevicesPending, ScriptDevicesBefore); its cleanup
-	// adopts every device added since that no other manifest records as
-	// ScriptDevices, and then deletes them (see beginScriptDevices).
+	// started from (ScriptDevicesPending, ScriptDevicesBefore); its watch
+	// and cleanup adopt devices owned by the job into ScriptDevices, and
+	// cleanup deletes them (see beginScriptDevices, watchScriptDevices,
+	// adoptScriptDevices).
 	ScriptDevicesPending bool     `json:"script_devices_pending,omitempty"`
 	ScriptDevicesBefore  []string `json:"script_devices_before,omitempty"`
 	ScriptDevices        []string `json:"script_devices,omitempty"`
@@ -289,9 +291,9 @@ func New(options Options) (*Engine, error) {
 	}
 	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), mounts: mounttable.Read, pause: contextPause}
 	if lanes, ok := options.Runner.(laneRunner); ok {
-		// Every lane census first has the running parallel-testing jobs
-		// claim their clones (refreshTestClones).
-		lanes.SetCensusRefresh(e.refreshTestClones)
+		// Every lane census first has the running parallel-testing and
+		// concurrent script jobs claim their devices (refreshDevices).
+		lanes.SetCensusRefresh(e.refreshDevices)
 	}
 	return e, nil
 }

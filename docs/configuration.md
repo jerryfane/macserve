@@ -68,8 +68,9 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   scheduler's order: `service unavailable` (the controller status could not be read), `service quarantined`,
   `service paused`, `worker unavailable` (no live worker asking for work), `worker idle check` (a completion waits for
   the worker's idle check, which holds every start), `host not ready` (see `blocked_by`), `all lanes busy`,
-  `disk budget` (no disk reservation for one more lane), `an exclusive job is running`, `a concurrent script job is
-  running` (for a concurrent `simulator_script` job, which waits without holding the jobs behind it), `an exclusive
+  `disk budget` (no disk reservation for one more lane), `an exclusive job is running`, `concurrent script limit
+  reached` (for a concurrent `simulator_script` job when two are already active, which waits without holding the jobs
+  behind it), `an exclusive
   job is next`, `simulator start stagger` (the next job uses a simulator while another simulator job is starting),
   `memory budget` (the next job would exceed the 192 GiB concurrent cap), `next in line` (this job is claimed on the
   worker's next request), or `jobs ahead are starting` (a lane is free and the job ahead of it is claimed first).
@@ -173,7 +174,7 @@ set: a template without it keeps its digest, and adding it requires requalificat
 runs beside other jobs in the one job account, so its script must keep to this contract:
 
 - touch only `MACSERVE_SIMULATOR_ID` and the simulators it creates itself with `xcrun simctl create` (in the default
-  device set), and delete those it creates before it exits;
+  device set), name every simulator it creates with `$MACSERVE_JOB_ID`, and delete those it creates before it exits;
 - never act on all simulators or on CoreSimulator itself: no `simctl shutdown all`, `simctl erase all`,
   `simctl delete all|unavailable`, killing or restarting `CoreSimulatorService`, `simdiskimaged` or `launchd_sim`, and
   no `simctl runtime` changes; no `pkill`/`killall` by name;
@@ -181,14 +182,14 @@ runs beside other jobs in the one job account, so its script must keep to this c
   only in XCTest's own clone set.
 
 The worker enforces what it can attribute. Just before the script starts it records the simulator inventory in the
-job's manifest, and while the script runs the processes of every simulator no running job created (each booted
-device's `launchd_sim` and its children, started since) are the script job's: they count against its memory budget,
-and are its processes, not unattributed residue. At the end, before its own simulator, every device listed then that
-was not in that inventory, is not another job's recorded device and is not its own becomes the job's: it is shut
-down and deleted with the job's own simulator, and again for any device created before the job's processes were
-stopped, once they are; one that survives deletion is contamination (quarantine). A
-worker restart recovers them from the manifest the same way. Only one such job runs at a time, so a new device is
-never ambiguous. The worker cannot see a script act on another job's simulator or on CoreSimulator: such a violation
+job's manifest and watches for new devices whose name contains `MACSERVE_JOB_ID`: their UDIDs are attached to the job
+so their processes (`launchd_sim` and children) count against its memory budget and are attributed to it even while two
+concurrent scripts run (when only one script runs, unnamed devices are still attributed to it). At the end, before its
+own simulator, every device owned by the job (named with its job ID, never naming another job's ID; an unnamed leftover
+only when no other concurrent script is active) is shut down and deleted with the job's own simulator, and again for
+any device created before the job's processes were stopped, once they are; one that survives deletion is contamination
+(quarantine). A worker restart recovers them from the manifest the same way. Up to two concurrent script jobs may run
+at once. The worker cannot see a script act on another job's simulator or on CoreSimulator: such a violation
 shows up only as the other job's failure, and the residue rules of *Concurrent jobs in one job account* in
 [architecture.md](architecture.md) still apply to anything it leaves.
 
@@ -639,8 +640,8 @@ exactly as before. Each claimed job gets a `lane` (1-based, shown in the job vie
 jobs in one lane, store schema version 7). The fair per-repository order still chooses the next job. `simulator_script`
 and `ios_archive` run alone: such a job at the head of the queue waits for every running job to finish, and nothing
 starts beside it. A `simulator_script` job of a template with `"concurrent": true` (see the script contract above) is
-the exception: it is claimed like a test job, beside other jobs and they beside it, but beside no other such job; while
-one runs, the next waits without holding up the jobs behind it, which are claimed in the fair order. A lane beyond the
+the exception: it is claimed like a test job, beside other jobs and they beside it, up to two such jobs at once; while
+two run, the next waits without holding up the jobs behind it, which are claimed in the fair order. A lane beyond the
 first is claimed only when the disk reservation above holds for one more job, and
 only while the summed `memory_limit_mib` of the active jobs and the next one stays within 192 GiB (a job alone is never
 refused by this cap; six default 32 GiB budgets fit, and the `host_memory_pressure` blocker remains the runtime guard).

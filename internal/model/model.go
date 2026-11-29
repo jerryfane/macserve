@@ -57,6 +57,10 @@ func (k Kind) Exclusive() bool {
 // and the controller; 1 is the single-job service.
 const MaxConcurrentJobs = 6
 
+// MaxConcurrentScripts bounds how many concurrent simulator_script jobs
+// (Profile.Concurrent) may run at once.
+const MaxConcurrentScripts = 2
+
 // MaxTimeoutSeconds is the largest job timeout a recipe of kind k may allow.
 func (k Kind) MaxTimeoutSeconds() int {
 	switch k {
@@ -339,9 +343,9 @@ type Template struct {
 	MemoryLimitMiB        int         `json:"memory_limit_mib"`
 	Flutter               *FlutterPin `json:"flutter,omitempty"`
 	// Concurrent lets a simulator_script template's jobs run beside other
-	// jobs, as test jobs do, instead of alone (Job.Exclusive). Only script
-	// templates may set it. It is omitted when false, so a template without
-	// it keeps its digest.
+	// jobs, as test jobs do, instead of alone (Job.Exclusive), up to
+	// MaxConcurrentScripts at once. Only script templates may set it. It is
+	// omitted when false, so a template without it keeps its digest.
 	Concurrent bool `json:"concurrent,omitempty"`
 	// ParallelTesting opts a simulator_ui_test template's jobs in to
 	// xcodebuild parallel testing on clones of the job's simulator. It is
