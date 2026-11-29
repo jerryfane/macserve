@@ -521,19 +521,25 @@ is saved as `pending-<job>.json` until acknowledged (a pre-lane `pending.json` i
 
 **Concurrent scripts.** `simulator_script` and `ios_archive` jobs run alone (`model.Job.Exclusive`), except a script
 job of a template with `"concurrent": true` (`model.Profile.Concurrent`), which the controller claims and the engine
-admits beside other jobs but beside no other such job. Its script runs arbitrary repository shell, and the simulators
-it creates with `simctl` are booted by CoreSimulator, not by the script, so lineage alone would leave them
-unattributed. Just before the script starts the engine records the device inventory in the job's manifest (under the
-creation lock, so no engine creation is in flight) and makes the job the tracker's one *adopter*: a `launchd_sim` (or a
-process executing from a device directory) of a device no running job created, started since, seeds the script job's
-label. At finalization, again under the creation lock, every device then listed that was not in the recorded
-inventory, is not recorded by another manifest and is not the job's own becomes one of the job's `script_devices`
-(also attached to the tracker); they are shut down, deleted and proven absent with its own simulator, before the lane
-quiesce. After that quiesce has stopped the job's processes, a second inventory adopts and deletes any device one of
-them created in between, and only then is the recorded inventory released; a survivor is contamination, and a
-failure keeps the inventory for recovery. Recovery after a restart does the same from the manifest. Anything else the
-script leaves follows the residue, hold and idle-verdict rules above. The engine cannot detect a script acting on a
-sibling's simulator or on CoreSimulator; the contract in [configuration.md](configuration.md) forbids it.
+admits beside other jobs and up to `model.MaxConcurrentScripts` (2) such jobs at once. Its script runs arbitrary
+repository shell, and the simulators it creates with `simctl` are booted by CoreSimulator, not by the script, so
+lineage alone would leave them unattributed. Just before the script starts the engine records the device inventory in
+the job's manifest (under the creation lock, so no engine creation is in flight), registers the job as a tracker
+*adopter* (which covers unnamed devices only when a single script runs), and starts a device watch
+(`watchScriptDevices`). Every 5 s and before every lane census (`refreshDevices`), the watch lists devices and claims
+any newly listed simulator whose name contains the job's `MACSERVE_JOB_ID` (and no other job's ID), persisting it in
+`script_devices` and attaching its UDID to the lane tracker so its `launchd_sim` and children are attributed to that
+job even when two scripts run concurrently; an unnamed booted device stays unattributed when two scripts run (fail
+closed). At finalization, again under the creation lock, `adoptScriptDevices` adopts any remaining devices owned by the
+job (those named with its job ID, never those naming another job's ID; an unnamed device only when no other pending
+script could also have created it, so the last script to finish cleans up unnamed leftovers); they are shut down,
+deleted and proven absent with its own simulator, before the lane quiesce. After that quiesce has stopped the job's
+processes, a second inventory adopts and deletes any device one of them created in between, and only then is the
+recorded inventory released; a survivor is contamination, and a failure keeps the inventory for recovery. Recovery after
+a restart does the same from each manifest in turn (the last pending script manifest cleans up any unnamed leftovers).
+Anything else the script leaves follows the residue, hold and idle-verdict rules above. The engine cannot detect a
+script acting on a sibling's simulator or on CoreSimulator; the contract in [configuration.md](configuration.md) forbids
+it.
 
 **Retried UI tests.** A `simulator_ui_test` job of a template with `retry_failed_tests`
 (`model.Profile.RetryIterations`) adds `-retry-tests-on-failure -test-iterations 2` to its commands whose xcodebuild

@@ -24,7 +24,7 @@ const (
 	waitLanes            = "all lanes busy"
 	waitExclusiveRunning = "an exclusive job is running"
 	waitDisk             = "disk budget"
-	waitConcurrentScript = "a concurrent script job is running"
+	waitConcurrentScript = "concurrent script limit reached"
 	waitExclusiveNext    = "an exclusive job is next"
 	waitStagger          = "simulator start stagger"
 	waitMemory           = "memory budget"
@@ -126,14 +126,20 @@ func (q *queueWait) reason(index int) string {
 	case slices.ContainsFunc(active, model.Job.Exclusive):
 		return waitExclusiveRunning
 	}
-	// While a concurrent script job runs, Claim passes over the others,
-	// which do not hold the jobs behind them.
-	concurrent := slices.ContainsFunc(active, func(a model.Job) bool { return a.Profile.Concurrent() })
+	// While model.MaxConcurrentScripts concurrent script jobs run, Claim
+	// passes over the others, which do not hold the jobs behind them.
+	concurrentScripts := 0
+	for _, a := range active {
+		if a.Profile.Concurrent() {
+			concurrentScripts++
+		}
+	}
+	skipConcurrent := concurrentScripts >= model.MaxConcurrentScripts
 	job := q.view.Queued[index]
-	if concurrent && job.Profile.Concurrent() {
+	if skipConcurrent && job.Profile.Concurrent() {
 		return waitConcurrentScript
 	}
-	head := q.view.Queued[slices.IndexFunc(q.view.Queued, func(queued model.Job) bool { return !concurrent || !queued.Profile.Concurrent() })]
+	head := q.view.Queued[slices.IndexFunc(q.view.Queued, func(queued model.Job) bool { return !skipConcurrent || !queued.Profile.Concurrent() })]
 	// A held head holds every job behind it.
 	switch {
 	case head.Exclusive() && len(active) > 0:

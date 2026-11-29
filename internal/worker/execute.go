@@ -570,14 +570,17 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			return result, err
 		}
 	}
+	stopWatch := func() error { return nil }
 	if job.Profile.Concurrent() {
 		// The simulators the script creates are this job's (see
-		// beginScriptDevices); stopWriters deletes them with its own.
+		// beginScriptDevices and watchScriptDevices); stopWriters deletes
+		// them with its own.
 		if err := e.beginScriptDevices(ctx, &x.manifest); err != nil {
 			return result, err
 		}
+		// The watch is x.manifest's only writer until stopWatch returns.
+		stopWatch = e.watchScriptDevices(ctx, &x.manifest)
 	}
-	stopWatch := func() error { return nil }
 	if job.Profile.ParallelTestingWorkers() > 0 {
 		// The clones xcodebuild makes of the job's simulator are this job's
 		// (see beginTestClones and watchTestClones); stopWriters deletes

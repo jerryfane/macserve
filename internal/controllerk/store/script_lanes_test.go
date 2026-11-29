@@ -68,30 +68,36 @@ func TestClaimRunsConcurrentScriptBesideTests(t *testing.T) {
 	}
 }
 
-// While a concurrent script job runs, the next one waits, and the jobs
-// behind it are claimed meanwhile; it is claimed when the first ends.
+// Up to model.MaxConcurrentScripts (2) concurrent script jobs run at once;
+// once that limit is reached, the next one waits while jobs behind it are
+// claimed meanwhile, and it is claimed when one of the running scripts ends.
 func TestClaimQueuedConcurrentScriptDoesNotBlockJobsBehindIt(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newStore(t, Options{})
 	ui := templateAdmission(t, model.SimulatorUITest, false)
 	script := templateAdmission(t, model.SimulatorScript, true)
 	first := enqueueAdmission(t, s, "script-1", script, testNow)
-	waiting := enqueueAdmission(t, s, "script-2", script, testNow.Add(time.Second))
-	behind := enqueueAdmission(t, s, "ui", ui, testNow.Add(2*time.Second))
-	running := claimLanes(t, s, "epoch", testNow.Add(3*time.Second), 4)
-	if running.ID != first.ID {
-		t.Fatalf("claimed %s, want %s", running.ID, first.ID)
+	second := enqueueAdmission(t, s, "script-2", script, testNow.Add(time.Second))
+	waiting := enqueueAdmission(t, s, "script-3", script, testNow.Add(2*time.Second))
+	behind := enqueueAdmission(t, s, "ui", ui, testNow.Add(3*time.Second))
+	running1 := claimLanes(t, s, "epoch", testNow.Add(4*time.Second), 4)
+	if running1.ID != first.ID {
+		t.Fatalf("claimed %s, want %s", running1.ID, first.ID)
 	}
-	if got := claimLanes(t, s, "epoch", testNow.Add(4*time.Second), 4); got.ID != behind.ID {
+	running2 := claimLanes(t, s, "epoch", testNow.Add(5*time.Second), 4)
+	if running2.ID != second.ID {
+		t.Fatalf("second concurrent script not claimed: got %s, want %s", running2.ID, second.ID)
+	}
+	if got := claimLanes(t, s, "epoch", testNow.Add(6*time.Second), 4); got.ID != behind.ID {
 		t.Fatalf("claimed %s, want the job behind the waiting script %s", got.ID, behind.ID)
 	}
-	_, err := s.Claim(ctx, "epoch", testNow.Add(5*time.Second), 4, false)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 4, false)
 	requireError(t, err, ErrNoJob)
 	if got := getJob(t, s, waiting.ID); got.State != model.Queued {
-		t.Fatalf("second concurrent script claimed beside the first: %s", got.State)
+		t.Fatalf("third concurrent script claimed beside two active scripts: %s", got.State)
 	}
-	finishJob(t, s, running, model.Succeeded, true, testNow.Add(6*time.Second))
-	if got := claimLanes(t, s, "epoch", testNow.Add(7*time.Second), 4); got.ID != waiting.ID {
+	finishJob(t, s, running1, model.Succeeded, true, testNow.Add(8*time.Second))
+	if got := claimLanes(t, s, "epoch", testNow.Add(9*time.Second), 4); got.ID != waiting.ID {
 		t.Fatalf("claimed %s, want %s", got.ID, waiting.ID)
 	}
 }

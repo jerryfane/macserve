@@ -156,7 +156,8 @@ func tierOrder(fair []model.Job, classes map[string]claimClass, exhausted map[st
 
 // claimable is the first job of order a claim may take, passing over
 // concurrent simulator_script jobs (model.Profile.Concurrent) when
-// skipConcurrent is set, for a claim while one such job is active.
+// skipConcurrent is set, for a claim while model.MaxConcurrentScripts such
+// jobs are active.
 func claimable(order []model.Job, skipConcurrent bool) (model.Job, bool) {
 	for _, job := range order {
 		if !skipConcurrent || !job.Profile.Concurrent() {

@@ -23,13 +23,13 @@ import (
 //   - seeds: every command root the broker starts for the job (its direct
 //     child, which keeps its PID through launchctl asuser, _job-exec and the
 //     tool's exec); every launchd_sim whose arguments name a device directory
-//     .../CoreSimulator/Devices/<UDID>/ of a UDID the job created, or
-//     .../XCTestDevices/<UDID>/ of a parallel-testing clone of its simulator
-//     (watchTestClones); every
+//     .../CoreSimulator/Devices/<UDID>/ of a UDID the job created or claimed
+//     (AttachDevice, watchScriptDevices), or .../XCTestDevices/<UDID>/ of a
+//     parallel-testing clone of its simulator (watchTestClones); every
 //     process whose executable lies under the job's workspace or one of its
-//     device directories; for the one job adopting devices (a concurrent
-//     script job's script, AdoptDevices), every such launchd_sim or process
-//     started since of a device no running job created;
+//     device directories; when only one concurrent script job is adopting
+//     devices (AdoptDevices), every such launchd_sim or process started since
+//     of a device no running job created;
 //   - propagation: a process first seen with a labelled parent instance
 //     (same PID, started no later than the child) inherits its label;
 //   - labels are sticky for the instance's lifetime: a daemon reparented to
@@ -529,7 +529,7 @@ type laneRunner interface {
 	LaneAdmission(ctx context.Context) error
 	// SetCensusRefresh sets what every census of Residue and LaneAdmission
 	// runs after it samples the processes and before it judges them: the
-	// engine's refresh of device ownership (Engine.refreshTestClones), so
+	// engine's refresh of device ownership (Engine.refreshDevices), so
 	// a device created up to that sample is its job's when judged.
 	SetCensusRefresh(refresh func(context.Context))
 }
