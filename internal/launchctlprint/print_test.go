@@ -289,3 +289,98 @@ func TestInlineBalancedArgumentCannotChangeNesting(t *testing.T) {
 		t.Fatal("inline container accepted outside arguments")
 	}
 }
+
+// Root-run `launchctl print gui/6202/com.apple.networkserviceproxy` on the
+// Studio (macOS 27.0, 30 Nov). Its event triggers hold data and
+// file-descriptor values that launchctl prints as nothing, without their
+// newline: `"file-descriptor" => <tabs>"type" => 3`, `"key-material" =>
+// <tabs>}`. Before #227 the parse failed, appleLaunch refused the agent, and
+// every simulator job that made launchd start it drained the lanes.
+func TestParseEmptyDataValues(t *testing.T) {
+	text := capture(t, "macos27-gui-networkserviceproxy.txt")
+	got, err := Parse(text)
+	want := Snapshot{
+		Target: "gui/6202/com.apple.networkserviceproxy", State: "running", PID: 48089,
+		Path: "/System/Library/LaunchAgents/com.apple.networkserviceproxy-osx.plist", Type: "LaunchAgent",
+		Program:     "/usr/libexec/networkserviceproxy",
+		Environment: map[string]string{"OSLogRateLimit": "64", "MallocSpaceEfficient": "1", "XPC_SERVICE_NAME": "com.apple.networkserviceproxy"},
+		Inherited:   map[string]string{"SSH_AUTH_SOCK": "/var/run/com.apple.launchd.rCkuCIkWSU/Listeners"},
+	}
+	if err != nil || got.Target != want.Target || got.State != want.State || got.PID != want.PID || got.Path != want.Path || got.Type != want.Type || got.Program != want.Program || got.Arguments != nil || !maps.Equal(got.Environment, want.Environment) || !maps.Equal(got.Inherited, want.Inherited) {
+		t.Fatalf("Parse = %+v, %v", got, err)
+	}
+	joined := "\t\t\t\t\t\t\"file-descriptor\" => \t\t\t\t\t\t\"type\" => 3\n"
+	if !strings.Contains(text, joined) {
+		t.Fatal("fixture lacks a joined empty value")
+	}
+	for name, edited := range map[string]string{
+		// The rest of the line is nested like the line itself, and a
+		// closer there still has to balance.
+		"remainder cannot close the service": strings.Replace(text, joined, "\t\t\t\t\t\t\"file-descriptor\" => \t}\n}\n", 1),
+		"remainder cannot open unbalanced":   strings.Replace(text, joined, "\t\t\t\t\t\t\"file-descriptor\" => \t\"x\" => {\n", 1),
+		"joined value in inherited env":      strings.Replace(text, "\t\tSSH_AUTH_SOCK => /var", "\t\tX => \t\tSSH_AUTH_SOCK => /var", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := Parse(edited); err == nil {
+				t.Fatalf("ambiguous snapshot accepted: %+v", got)
+			}
+		})
+	}
+	// A root field in the rest of the line is not root authority.
+	nested := strings.Replace(text, joined, "\t\t\t\t\t\t\"file-descriptor\" => \t\t\t\t\t\tpid = 1\n", 1)
+	if got, err := Parse(nested); err != nil || got.PID != 48089 {
+		t.Fatalf("nested remainder changed root authority: %+v, %v", got, err)
+	}
+}
+
+// A seeded pass over the capture with lines joined after an empty arrow
+// value, deleted or duplicated: the parse never panics, and a snapshot it
+// accepts names the same service and PID, with each root field and each
+// inherited environment entry either the capture's or absent.
+func TestParseEmptyDataValuesProperty(t *testing.T) {
+	base, err := Parse(capture(t, "macos27-gui-networkserviceproxy.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(capture(t, "macos27-gui-networkserviceproxy.txt"), "\n")
+	lines = lines[:len(lines)-1]
+	seed := uint64(227)
+	next := func(n int) int {
+		seed = seed*6364136223846793005 + 1442695040888963407
+		return int(seed>>33) % n
+	}
+	accepted := 0
+	for range 400 {
+		edited := slices.Clone(lines)
+		for range 1 + next(3) {
+			i := 1 + next(len(edited)-2)
+			switch next(3) {
+			case 0: // join line i to the next after an empty arrow value
+				if key, _, ok := strings.Cut(edited[i], " => "); ok {
+					edited[i] = key + " => " + edited[i+1]
+					edited = slices.Delete(edited, i+1, i+2)
+				}
+			case 1:
+				edited = slices.Delete(edited, i, i+1)
+			case 2:
+				edited = slices.Insert(edited, i, edited[i])
+			}
+		}
+		got, err := Parse(strings.Join(edited, ""))
+		if err != nil {
+			continue
+		}
+		accepted++
+		inherited := true
+		for k, v := range got.Inherited {
+			inherited = inherited && base.Inherited[k] == v
+		}
+		if got.Target != base.Target || got.PID != base.PID || got.State != base.State || !inherited ||
+			got.Path != base.Path && got.Path != "" || got.Type != base.Type && got.Type != "" || got.Program != base.Program && got.Program != "" {
+			t.Fatalf("edited capture changed authority: %+v", got)
+		}
+	}
+	if accepted == 0 {
+		t.Fatal("no edited capture parsed: the pass checked nothing")
+	}
+}
