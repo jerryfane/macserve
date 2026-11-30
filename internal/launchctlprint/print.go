@@ -336,6 +336,22 @@ func walk(text string, root func(key, value string, arrow bool) (string, error),
 		if !valid || depth == 1 && !property {
 			return "", errInvalid
 		}
+		// launchctl prints a nested data or file-descriptor value (an event
+		// trigger descriptor's "file-descriptor", "key-material" or
+		// "aux-data" entries) as nothing at all and omits its newline, so the
+		// next entry or closer follows on the same line after its own tab
+		// indentation (#227: networkserviceproxy on macOS 27.0). A value is
+		// otherwise never printed starting with a tab. Such a value is empty
+		// and the rest of the line is the next line, at the same nesting. Not
+		// at the root or directly inside a collected section, whose values
+		// are authority: there the line still fails.
+		if arrow && depth > 1 && strings.HasPrefix(value, "\t") {
+			if depth == 2 && section != "" {
+				return "", errInvalid
+			}
+			text = value + "\n" + text
+			value = ""
+		}
 		if depth == 2 && section != "" {
 			if err := item(section, body, key, value, arrow, property); err != nil {
 				return "", err

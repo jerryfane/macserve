@@ -1,0 +1,336 @@
+gui/6202/com.apple.networkserviceproxy = {
+	active count = 10
+	path = /System/Library/LaunchAgents/com.apple.networkserviceproxy-osx.plist
+	type = LaunchAgent
+	state = running
+
+	program = /usr/libexec/networkserviceproxy
+	inherited environment = {
+		SSH_AUTH_SOCK => /var/run/com.apple.launchd.rCkuCIkWSU/Listeners
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		MallocSpaceEfficient => 1
+		XPC_SERVICE_NAME => com.apple.networkserviceproxy
+	}
+
+	domain = gui/6202 [100002]
+	asid = 100002
+	minimum runtime = 10
+	base minimum runtime = 10
+	exit timeout = 5
+	runs = 34
+	pid = 48089
+	immediate reason = xpc event
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last terminating signal = Killed: 9
+
+	event triggers = {
+		new-handles => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.networkserviceproxy.file-descriptor-maintainer
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"aux-data" => {
+					"NSPServerAuxilaryData" => 					"NSPProxyAgentManagerAuxilaryData" => 				}
+				"handles-array" => [
+					0 = {
+						"file-descriptor" => 						"session-name" => "nsp_privacy_proxy_policy_session"
+						"type" => 1
+						"launch-owner-when-readable" => false
+					}
+					1 = {
+						"file-descriptor" => 						"session-name" => "nsp_privacy_proxy_policy_control_session"
+						"type" => 1
+						"launch-owner-when-readable" => false
+					}
+					2 = {
+						"file-descriptor" => 						"type" => 3
+						"launch-owner-when-readable" => true
+						"control-unit" => 1
+						"key-material" => 					}
+					3 = {
+						"file-descriptor" => 						"type" => 4
+						"launch-owner-when-readable" => true
+					}
+				]
+			}
+		}
+		MessageResponse => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.networkserviceproxy
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"SubscriptionCheckDate" => -1
+				"ODoHRestoreDate" => -1
+				"TokenAggregationDate" => -1
+				"TokenIssuanceRestrictedUntilDate" => -1
+				"ProxyRestoreDate" => -1
+				"odohAuthRestoreDate" => -1
+				"SubscriptionCheckOnNetworkChange" => -1
+			}
+		}
+		com.apple.networkserviceproxy.metadata-refresh-22h => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.xpc.activity
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Repeating" => true
+				"_SequenceNumber" => 2
+				"GracePeriod" => 3600
+				"RequireInexpensiveNetworkConnectivity" => false
+				"Delay" => 79200
+				"RequireNetworkConnectivity" => true
+				"AllowBattery" => true
+			}
+		}
+		ApplicationDatabaseUpdated => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching.trusted
+			monitor = com.apple.distnoted.xpc.daemon
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.DatabaseSeedingComplete"
+			}
+		}
+		ApplicationUninstalled => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching.trusted
+			monitor = com.apple.distnoted.xpc.daemon
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.applicationUnregistered"
+			}
+		}
+		ApplicationInstalled => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching.trusted
+			monitor = com.apple.distnoted.xpc.daemon
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.applicationRegistered"
+			}
+		}
+		ApplicationDatabaseUpdated => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.DatabaseSeedingComplete"
+			}
+		}
+		ApplicationUninstalled => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.applicationUnregistered"
+			}
+		}
+		ApplicationInstalled => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.distnoted.matching
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Name" => "com.apple.LaunchServices.applicationRegistered"
+			}
+		}
+		SendMessage => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.networkserviceproxy
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"MessageID" => 0
+			}
+		}
+		com.apple.networkserviceproxy.reset => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.notifyd.matching
+			monitor = com.apple.notifyd
+			descriptor = {
+				"Notification" => "com.apple.networkserviceproxy.reset"
+			}
+		}
+		com.apple.trial.NamespaceUpdate.NETWORK_SERVICE_PROXY_CONFIG_UPDATE => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.notifyd.matching
+			monitor = com.apple.notifyd
+			descriptor = {
+				"Notification" => "com.apple.trial.NamespaceUpdate.NETWORK_SERVICE_PROXY_CONFIG_UPDATE"
+			}
+		}
+		com.apple.networkextension.app-paths-changed => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.notifyd.matching
+			monitor = com.apple.notifyd
+			descriptor = {
+				"Notification" => "com.apple.networkextension.app-paths-changed"
+			}
+		}
+		com.apple.CloudSubscriptionFeature.Changed => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.notifyd.matching
+			monitor = com.apple.notifyd
+			descriptor = {
+				"Notification" => "com.apple.CloudSubscriptionFeature.Changed"
+			}
+		}
+		com.apple.networkserviceproxy.metadata-refresh-12h => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.xpc.activity
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Interval" => 43200
+				"PowerNap" => true
+				"RequireInexpensiveNetworkConnectivity" => true
+				"AllowBattery" => false
+				"Priority" => "Utility"
+			}
+		}
+		com.apple.networkserviceproxy.publish-daily-stats => {
+			keepalive = 0
+			service = com.apple.networkserviceproxy
+			stream = com.apple.xpc.activity
+			monitor = com.apple.UserEventAgent-Aqua
+			descriptor = {
+				"Interval" => 86400
+				"GracePeriod" => 3600
+				"RequireInexpensiveNetworkConnectivity" => false
+				"AllowBattery" => true
+				"RequireNetworkConnectivity" => false
+			}
+		}
+	}
+
+	endpoints = {
+		"com.apple.networkserviceproxy.fetch-token" = {
+			port = 0x9a11b
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.networkserviceproxy" = {
+			port = 0x99c03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	event channels = {
+		"com.apple.locationd-events" = {
+			port = 0xd2a33
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.distnoted.matching.trusted" = {
+			port = 0x99b03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.networkserviceproxy.file-descriptor-maintainer" = {
+			port = 0x99e03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.distnoted.matching" = {
+			port = 0x99a03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.networkserviceproxy" = {
+			port = 0x99903
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.notifyd.matching" = {
+			port = 0x90a03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.xpc.activity" = {
+			port = 0x99803
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 1560
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.networkserviceproxy
+	}
+
+	jetsam coalition = {
+		ID = 1561
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.networkserviceproxy
+	}
+
+	spawn type = adaptive (6)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+	job state = running
+	sanitizer flags = 0x0
+
+	properties = supports transactions | supports pressured exit | system service | exponential throttling | tle system
+}
