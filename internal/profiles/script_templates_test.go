@@ -1,6 +1,7 @@
 package profiles_test
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -148,6 +149,12 @@ func TestParseRepoConfigScriptGrammar(t *testing.T) {
 	}
 	parseConfig(t, run("run.sh"))
 	parseConfig(t, run("a-b/c_d/e.f.sh"))
+	for _, value := range []string{"false", "true"} {
+		data := section(`{"shards":{"a":{"run":"x.sh","prebuild":` + value + `}}}`)
+		if got := member(t, parseConfig(t, data), "script"); got != `{"shards":{"a":{"run":"x.sh","prebuild":`+value+`}}}` {
+			t.Fatalf("prebuild %s section: %s", value, got)
+		}
+	}
 	many := make([]string, 17)
 	for i := range many {
 		many[i] = `"s` + string(rune('a'+i)) + `":{"run":"x.sh"}`
@@ -180,6 +187,12 @@ func TestParseRepoConfigScriptGrammar(t *testing.T) {
 		"duplicate run":          section(`{"shards":{"a":{"run":"x.sh","run":"y.sh"}}}`),
 		"duplicate shard":        section(`{"shards":{"a":{"run":"x.sh"},"a":{"run":"y.sh"}}}`),
 		"selector list":          section(`{"shards":{"a":["T/C"]}}`),
+		"prebuild string":        section(`{"shards":{"a":{"run":"x.sh","prebuild":"false"}}}`),
+		"prebuild number":        section(`{"shards":{"a":{"run":"x.sh","prebuild":0}}}`),
+		"prebuild null":          section(`{"shards":{"a":{"run":"x.sh","prebuild":null}}}`),
+		"prebuild object":        section(`{"shards":{"a":{"run":"x.sh","prebuild":{}}}}`),
+		"case-folded prebuild":   section(`{"shards":{"a":{"run":"x.sh","Prebuild":false}}}`),
+		"duplicate prebuild":     section(`{"shards":{"a":{"run":"x.sh","prebuild":false,"prebuild":true}}}`),
 		"null section":           section(`null`),
 	}
 	for name, data := range refused {
@@ -249,6 +262,63 @@ func TestDeriveScriptArgvGolden(t *testing.T) {
 	without, err2 := profiles.Derive(b.Profile, edit(t, parseConfig(t, duoConfig), func(m map[string]any) { delete(m, "script") }))
 	if err1 != nil || err2 != nil || !reflect.DeepEqual(withScript, without) {
 		t.Fatalf("build derivation saw the script section: %+v %v %v", withScript, err1, err2)
+	}
+}
+
+func TestScriptPrebuildOptOut(t *testing.T) {
+	r := templatesFile(t, scriptTemplate)
+	a, err := r.Resolve(scriptRequest(t, "duo-screenshots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPrebuild := func(value string) string {
+		return strings.Replace(duoConfig, `"run":"Tools/ci/duo-screenshots.sh"`, `"run":"Tools/ci/duo-screenshots.sh","prebuild":`+value, 1)
+	}
+	base, err := profiles.Derive(a.Profile, parseConfig(t, duoConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Absent and true derive the same recipe as before the field existed, and
+	// an absent field re-encodes exactly as before (so recipe evidence and its
+	// digest inputs are unchanged).
+	explicit, err := profiles.Derive(a.Profile, parseConfig(t, withPrebuild("true")))
+	if err != nil || !reflect.DeepEqual(explicit, base) {
+		t.Fatalf("prebuild:true changed the recipe: %+v %v", explicit, err)
+	}
+	encoded, err := json.Marshal(parseConfig(t, duoConfig).Script)
+	if err != nil || string(encoded) != `{"shards":{"duo-screenshots":{"run":"Tools/ci/duo-screenshots.sh"}}}` {
+		t.Fatalf("absent prebuild re-encoded as %s %v", encoded, err)
+	}
+	// false drops only the trailing simulator build; xcodegen and package
+	// resolution stay.
+	config := parseConfig(t, withPrebuild("false"))
+	off, err := profiles.Derive(a.Profile, config)
+	if err != nil || !reflect.DeepEqual(off.Prepare, base.Prepare[:len(base.Prepare)-1]) || !reflect.DeepEqual(off.Run, base.Run) || !reflect.DeepEqual(off.Artifacts, base.Artifacts) {
+		t.Fatalf("prebuild:false derived %+v %v", off, err)
+	}
+	for _, c := range off.Prepare {
+		if c.Args[len(c.Args)-1] == "build" {
+			t.Fatalf("prebuild:false kept the build: %q", off.Prepare)
+		}
+	}
+	// The receipt re-derivation round-trips through JSON and verifies.
+	recipe := model.RepoRecipe{ConfigSHA256: strings.Repeat("0", 64), Config: config, WorkDir: off.WorkDir, Prepare: off.Prepare, Run: off.Run, Shard: "duo-screenshots"}
+	data, err := json.Marshal(recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reported model.RepoRecipe
+	if err := json.Unmarshal(data, &reported); err != nil {
+		t.Fatal(err)
+	}
+	effective, err := profiles.Effective(a.Profile, &reported)
+	if err != nil || !reflect.DeepEqual(effective, off) {
+		t.Fatalf("effective %+v %v", effective, err)
+	}
+	// A recipe claiming the opt-out while its config keeps the build is refused.
+	reported.Config = parseConfig(t, duoConfig)
+	if _, err := profiles.Effective(a.Profile, &reported); err == nil {
+		t.Fatal("recipe without the build verified against a prebuilding config")
 	}
 }
 

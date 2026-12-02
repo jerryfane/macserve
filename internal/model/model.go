@@ -438,9 +438,11 @@ type ScriptShards struct {
 }
 
 // ScriptShard names a script by its path relative to the work directory; the
-// worker runs it with /bin/bash.
+// worker runs it with /bin/bash. Prebuild false skips the template's Debug
+// simulator build before the script; absent or true keeps it.
 type ScriptShard struct {
-	Run string `json:"run"`
+	Run      string `json:"run"`
+	Prebuild *bool  `json:"prebuild,omitempty"`
 }
 
 // RepoRecipe is the worker's evidence of what a template job ran: the digest of
