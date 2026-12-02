@@ -587,3 +587,103 @@ func TestLaneAdmissionBesideExitedAuditedAgentLeavesSharedAgents(t *testing.T) {
 		})
 	}
 }
+
+// The fifth SELF ingestor extension of the 2026-11-30 and 2026-12-02 bursts
+// (#227).
+const transcriptIngest = selfIngestors + "IFTranscriptSELFIngestor.appex/Contents/MacOS/IFTranscriptSELFIngestor"
+
+// idleBurstHost is a crash host with no job running whose audited agents
+// 51-55 exited without a relaunch (the 2026-11-30 burst ended most of the
+// Studio's baseline), so its census is unresolved. A process ignores
+// SIGTERM, as the SELF ingestors do, and ends on SIGKILL; signals records
+// every signal by PID.
+func idleBurstHost() (h *crashHost, signals map[int][]syscall.Signal) {
+	h = newCrashHost()
+	sealAgents(h)
+	h.agents.sip[transcriptIngest] = true
+	for pid := 51; pid <= 55; pid++ {
+		h.runner.scope.baseline.Processes = append(h.runner.scope.baseline.Processes, ProcessIdentity{PID: pid, Start: fmt.Sprintf("%d:0", time.Now().Unix()-900)})
+	}
+	signals = map[int][]syscall.Signal{}
+	h.runner.scope.signal = func(_ context.Context, p processSample, sig syscall.Signal) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		signals[p.pid] = append(signals[p.pid], sig)
+		if sig == syscall.SIGKILL {
+			delete(h.live, p.pid)
+		}
+		return nil
+	}
+	return h, signals
+}
+
+// Studio, v0.1.77, 2026-12-02 11:48:20Z: a host-wide burst of Apple agents
+// started the five SELF ingestor extensions (PIDs 16162-16166, parent 1, no
+// launchd record the census verifies) in the job's GUI session half an hour
+// after the last job ended, beside audited agents that had exited without a
+// relaunch. The idle Recover refused them as an unverified relaunch at every
+// poll until a person SIGKILLed them. It now terminates them (SIGTERM is
+// ignored, SIGKILL ends them), checks admission again and admits (#227).
+func TestIdleRecoverQuiescesSELFIngestorsBesideExitedAuditedAgents(t *testing.T) {
+	h, signals := idleBurstHost()
+	ingestors := []string{reportIngestor, biomeIngestor, gmsIngestor, transcriptIngest, telemetryIngest}
+	now := time.Now()
+	for i, exe := range ingestors {
+		h.add(16162+i, 1, now, exe, true)
+	}
+	engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := engine.Recover(ctx); err != nil {
+		t.Fatalf("idle Recover refused the SELF ingestors: %v", err)
+	}
+	for i := range ingestors {
+		if pid := 16162 + i; h.running(pid) || !slices.Contains(signals[pid], syscall.SIGKILL) {
+			t.Fatalf("ingestor %d: running %t, signals %v", pid, h.running(pid), signals[pid])
+		}
+	}
+	if !h.running(50) || len(signals[50]) != 0 {
+		t.Fatalf("audited agent signalled: %v", signals[50])
+	}
+	noQuarantine(t, engine)
+}
+
+// Anything else unattributed beside exited audited agents still refuses the
+// idle admission as an unverified relaunch, and nothing is signalled: an
+// unknown Apple agent, a SELF ingestor copy outside /System, an ingestor
+// outside SIP, one the job forked itself, and an ingestor beside an unknown
+// agent (#227).
+func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
+	const imTransfer = "/System/Library/PrivateFrameworks/IMTransferServices.framework/IMTransferAgent.app/Contents/MacOS/IMTransferAgent"
+	const libraryGMS = "/Library/ExtensionKit/Extensions/GMSSELFIngestor.appex/Contents/MacOS/GMSSELFIngestor"
+	for name, add := range map[string]func(h *crashHost, now time.Time){
+		"unknown":    func(h *crashHost, now time.Time) { h.add(100, 1, now, imTransfer, true) },
+		"look-alike": func(h *crashHost, now time.Time) { h.add(100, 1, now, libraryGMS, true) },
+		"outside SIP": func(h *crashHost, now time.Time) {
+			h.agents.sip[gmsIngestor] = false
+			h.add(100, 1, now, gmsIngestor, true)
+		},
+		"forked": func(h *crashHost, now time.Time) { h.add(100, 300, now, gmsIngestor, true) },
+		"beside unknown": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, gmsIngestor, true)
+			h.add(101, 1, now, imTransfer, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, signals := idleBurstHost()
+			h.agents.sip[imTransfer] = true
+			h.agents.sip[libraryGMS] = true
+			add(h, time.Now())
+			engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := engine.Recover(ctx); !errors.Is(err, errRelaunchUnverified) || hasContamination(err) {
+				t.Fatalf("idle Recover: %v, want an unverified relaunch", err)
+			}
+			if len(signals) != 0 || !h.running(100) {
+				t.Fatalf("idle Recover signalled %v", signals)
+			}
+			noQuarantine(t, engine)
+		})
+	}
+}

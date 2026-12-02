@@ -420,7 +420,7 @@ starts them again on demand), and nothing joins a tolerated set.
 *Shared agents* (same file, v0.1.61, #155) are Apple per-user agents that launchd starts beside running jobs and that
 may serve any of them: Spotlight's `mdworker` (`CoreServices.framework/…/Metadata.framework/Versions/A/Support/mdworker`,
 indexing files any job wrote), the Lighthouse SELF ingestor extensions (`/System/Library/ExtensionKit/Extensions/{GMS,
-IFTelemetry,Biome,AppleIntelligenceReporting}SELFIngestor.appex`, on-demand telemetry XPC services) and WebKit's
+IFTelemetry,Biome,AppleIntelligenceReporting,IFTranscript}SELFIngestor.appex`, on-demand telemetry XPC services) and WebKit's
 `com.apple.WebKit.GPU`, `.WebContent` and `.Networking` XPC services, which a web view in a job's GUI session starts.
 The kernel names the WebKit services by their path in the sealed OS cryptex
 (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/…`; the
@@ -440,6 +440,16 @@ list is a system setting.
 A crash agent no running job covers (older than every running job, or started after the lane quiesce of every job that
 began before it), a shared agent older than the busy period, a copy outside SIP, one the job forked itself, any other
 path (the App cryptex's included), and every other unattributed process still drain and hold as above.
+
+*Idle agents* (same file, #227) are crash and shared agents that launchd starts while no job runs. On 2026-11-30 and
+2026-12-02 a host-wide burst of Apple agents started the five SELF ingestor extensions in the job's GUI session (and the
+owner's) after the last job had ended. No window or busy period covers them, and an idle `Recover` that follows no
+drain only takes the admission, which never signals; beside audited agents that had exited without a relaunch the
+admission refused them as an unverified relaunch, which neither quarantines nor drains, so every poll refused again
+until a person SIGKILLed them (they ignore SIGTERM). Now an idle `Recover` whose admission refuses as an unverified
+relaunch with every unattributed process an idle agent (a crash agent's kernel facts with a crash or shared agent's
+path, no start window) applies the full quiesce, which terminates them, and takes the admission once more. They are
+signalled, never tolerated; if any unattributed process is anything else, nothing is signalled and the refusal stands.
 
 A lane admission that finds an audited GUI process exited beside an unattributed process it cannot verify as its
 launchd relaunch is inconclusive, never contamination (#206). The broker still drains: no job starts beside the running

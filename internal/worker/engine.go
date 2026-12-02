@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -422,8 +423,10 @@ func (e *Engine) registryNames() ([]string, error) {
 // Recover retries recorded resources, then verifies admission before a new
 // claim. It runs only while no job runs. After a job ended beside others,
 // or while draining, it first quiesces the whole job account, as a job's
-// final cleanup does with one lane: a survivor is contamination. Passing
-// admission ends a drain.
+// final cleanup does with one lane: a survivor is contamination. Otherwise,
+// an admission that refuses only idle agents as an unverified relaunch
+// (crash_agents.go, #227) quiesces the account the same way and checks
+// admission once more. Passing admission ends a drain.
 func (e *Engine) Recover(ctx context.Context) error {
 	e.mu.Lock()
 	if e.closed {
@@ -447,22 +450,39 @@ func (e *Engine) Recover(ctx context.Context) error {
 		return err
 	}
 	if idle {
-		quietCtx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
-		err := e.options.Runner.Quiesce(quietCtx)
-		cancel()
-		if err != nil {
-			return e.quarantine(err)
+		if err := e.quiesceAccount(ctx); err != nil {
+			return err
 		}
 	}
 	if err := e.recoverOwned(ctx, false); err != nil {
 		return err
 	}
 	if err := e.admission(ctx); err != nil {
-		return err
+		if idle || !idleAgentsRefused(err) {
+			return err
+		}
+		log.Printf("worker idle admission refused only Apple idle agents; quiescing the job account and checking admission again: %v", err)
+		if err := e.quiesceAccount(ctx); err != nil {
+			return fmt.Errorf("idle quiesce of Apple idle agents: %w", err)
+		}
+		if err := e.admission(ctx); err != nil {
+			return fmt.Errorf("admission after the idle quiesce of Apple idle agents: %w", err)
+		}
 	}
 	e.mu.Lock()
 	e.drain, e.idlePending = "", false
 	e.mu.Unlock()
+	return nil
+}
+
+// quiesceAccount is Recover's full quiesce of the job account: a survivor
+// is contamination.
+func (e *Engine) quiesceAccount(ctx context.Context) error {
+	quietCtx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
+	defer cancel()
+	if err := e.options.Runner.Quiesce(quietCtx); err != nil {
+		return e.quarantine(err)
+	}
 	return nil
 }
 

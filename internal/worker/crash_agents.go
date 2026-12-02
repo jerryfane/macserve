@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"errors"
+	"maps"
 	"slices"
 )
 
@@ -88,6 +90,8 @@ var crashAgentExecutables = map[string]bool{
 //     within 270 ms of each other at 16:39:00Z on 2026-11-15 as XPC services
 //     of the job UID and deferred j_ce4ce15b, j_c5e942db and j_bc451b92
 //     (16:40-16:50Z). Which job's activity requested them is not knowable.
+//     IFTranscriptSELFIngestor started with the four on 2026-11-30 and
+//     2026-12-02 (#227).
 //
 // A shared agent has a crash agent's kernel facts (appleAgent) with an
 // executable that is exactly one of sharedAgentExecutables, and a start in
@@ -125,6 +129,63 @@ var sharedAgentExecutables = map[string]bool{
 	"/System/Library/ExtensionKit/Extensions/IFTelemetrySELFIngestor.appex/Contents/MacOS/IFTelemetrySELFIngestor":                                             true,
 	"/System/Library/ExtensionKit/Extensions/BiomeSELFIngestor.appex/Contents/MacOS/BiomeSELFIngestor":                                                         true,
 	"/System/Library/ExtensionKit/Extensions/AppleIntelligenceReportingSELFIngestor.appex/Contents/MacOS/AppleIntelligenceReportingSELFIngestor":               true,
+	"/System/Library/ExtensionKit/Extensions/IFTranscriptSELFIngestor.appex/Contents/MacOS/IFTranscriptSELFIngestor":                                           true,
+}
+
+// Idle agents (#227). Crash and shared agents also start while no job runs.
+// On 2026-11-30 (18:16Z) and 2026-12-02 (11:48:20Z, half an hour after the
+// last job ended) a host-wide burst of Apple agents started the five SELF
+// ingestor extensions in the job's GUI session, and in the owner's. No job's
+// window or busy period covers them, and the idle Recover quiesces the
+// account only after a job ended beside others or while draining; otherwise
+// it takes only the admission, which observes without signalling. Audited
+// GUI processes that an earlier burst ended without a relaunch (most of the
+// baseline since 2026-11-30) left the census unresolved, so the admission
+// refused the extensions as a possible unverified relaunch: inconclusive,
+// with no quarantine and no drain, so nothing ever quiesced them and every
+// poll's Recover refused again until a person SIGKILLed them (they ignore
+// SIGTERM): 11 hours on 2026-11-30, 49 minutes on 2026-12-02.
+//
+// An idle agent is a census residual process with a crash agent's kernel
+// facts (appleAgent) and an executable that is exactly one of
+// crashAgentExecutables or sharedAgentExecutables; no start window applies,
+// since no job runs. An idle Recover whose admission refuses as an
+// unverified relaunch with every unattributed process an idle agent applies
+// the full quiesce it applies after a drain, which terminates them like any
+// residual process (SIGTERM, then SIGKILL), and takes the admission once
+// more, which needs its two clean snapshots as always (Engine.Recover).
+// Signalled, never tolerated: nothing joins a tolerated set, and an agent
+// launchd starts again is refused again. If any unattributed process is
+// anything else (another path, a copy outside SIP, a non-platform binary,
+// one launchd did not start), nothing is signalled and the refusal stands,
+// as before. Contamination (every audited process present or verifiably
+// relaunched) quarantines as before.
+var idleAgentExecutables = func() map[string]bool {
+	executables := maps.Clone(crashAgentExecutables)
+	maps.Copy(executables, sharedAgentExecutables)
+	return executables
+}()
+
+// idleAgentsOnly reports whether residual is not empty and each of its
+// processes is an idle agent (see above). Without kernel facts (no agents
+// seam) or a loaded baseline there are none.
+func (s *processScope) idleAgentsOnly(residual []processSample) bool {
+	if s.agents == nil || s.baseline.Launchd == nil || len(residual) == 0 {
+		return false
+	}
+	for _, p := range residual {
+		if !s.appleAgent(p, idleAgentExecutables) {
+			return false
+		}
+	}
+	return true
+}
+
+// idleAgentsRefused reports whether err is an admission's unverified
+// relaunch whose unattributed processes are all idle agents.
+func idleAgentsRefused(err error) bool {
+	var refused *relaunchUnverified
+	return errors.As(err, &refused) && refused.idleAgents
 }
 
 // crashAgents returns the crash agents (see above) among samples, which the
@@ -156,14 +217,14 @@ func (r *nativeRunner) appleAgents(samples []processSample, labelled map[process
 	}
 	var out []processSample
 	for _, p := range samples {
-		if p.uid != r.scope.uid || p.zombie || p.parent != 1 || p.pid <= 1 || labelled[processInstance{p.pid, p.start}] {
+		if labelled[processInstance{p.pid, p.start}] {
 			continue
 		}
 		started, ok := startTime(p.start)
 		if !ok || !slices.ContainsFunc(windows, func(w crashWindow) bool { return w.covers(started) }) {
 			continue
 		}
-		if r.appleAgent(p, executables) {
+		if r.scope.appleAgent(p, executables) {
 			out = append(out, p)
 		}
 	}
@@ -173,10 +234,13 @@ func (r *nativeRunner) appleAgents(samples []processSample, labelled map[process
 // appleAgent reports whether the kernel's facts for p's instance prove a
 // launchd-started Apple process of the job account running exactly one of
 // executables, SIP-restricted.
-func (r *nativeRunner) appleAgent(p processSample, executables map[string]bool) bool {
-	facts, err := r.scope.agents.kernel(p.pid)
-	if err != nil || facts.start != p.start || facts.uid != r.scope.uid || facts.ppid != 1 || !facts.platform || !executables[facts.executable] {
+func (s *processScope) appleAgent(p processSample, executables map[string]bool) bool {
+	if p.uid != s.uid || p.zombie || p.parent != 1 || p.pid <= 1 {
 		return false
 	}
-	return r.scope.agents.restricted(facts.executable) == nil
+	facts, err := s.agents.kernel(p.pid)
+	if err != nil || facts.start != p.start || facts.uid != s.uid || facts.ppid != 1 || !facts.platform || !executables[facts.executable] {
+		return false
+	}
+	return s.agents.restricted(facts.executable) == nil
 }
