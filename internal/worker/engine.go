@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -422,8 +423,14 @@ func (e *Engine) registryNames() ([]string, error) {
 // Recover retries recorded resources, then verifies admission before a new
 // claim. It runs only while no job runs. After a job ended beside others,
 // or while draining, it first quiesces the whole job account, as a job's
-// final cleanup does with one lane: a survivor is contamination. Passing
-// admission ends a drain.
+// final cleanup does with one lane: a survivor is contamination. Otherwise,
+// an admission that refuses as an unverified relaunch runs the runner's
+// cleanup of Apple idle agents (QuiesceIdleAgents, crash_agents.go, #227),
+// which judges its own fresh snapshots, signals verified idle agents alone
+// and refuses, signalling nothing of that snapshot, when anything else is
+// unattributed; once it settles, admission is checked once more, and a
+// refused cleanup keeps the admission's refusal. Passing admission ends a
+// drain.
 func (e *Engine) Recover(ctx context.Context) error {
 	e.mu.Lock()
 	if e.closed {
@@ -447,22 +454,40 @@ func (e *Engine) Recover(ctx context.Context) error {
 		return err
 	}
 	if idle {
-		quietCtx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
-		err := e.options.Runner.Quiesce(quietCtx)
-		cancel()
-		if err != nil {
-			return e.quarantine(err)
+		if err := e.boundedQuiesce(ctx, e.options.Runner.Quiesce); err != nil {
+			return err
 		}
 	}
 	if err := e.recoverOwned(ctx, false); err != nil {
 		return err
 	}
 	if err := e.admission(ctx); err != nil {
-		return err
+		cleaner, ok := e.options.Runner.(interface{ QuiesceIdleAgents(context.Context) error })
+		if idle || !ok || !errors.Is(err, errRelaunchUnverified) {
+			return err
+		}
+		if cleanupErr := e.boundedQuiesce(ctx, cleaner.QuiesceIdleAgents); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("idle cleanup of Apple idle agents: %w", cleanupErr))
+		}
+		log.Printf("worker idle admission refused as an unverified relaunch; the cleanup of Apple idle agents settled, checking admission again: %v", err)
+		if err := e.admission(ctx); err != nil {
+			return fmt.Errorf("admission after the idle cleanup of Apple idle agents: %w", err)
+		}
 	}
 	e.mu.Lock()
 	e.drain, e.idlePending = "", false
 	e.mu.Unlock()
+	return nil
+}
+
+// boundedQuiesce runs one of Recover's quiesces within CleanupTimeout;
+// contamination it reports quarantines (see quarantine).
+func (e *Engine) boundedQuiesce(ctx context.Context, quiesce func(context.Context) error) error {
+	quietCtx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
+	defer cancel()
+	if err := quiesce(quietCtx); err != nil {
+		return e.quarantine(err)
+	}
 	return nil
 }
 

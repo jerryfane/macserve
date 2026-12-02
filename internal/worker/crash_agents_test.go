@@ -26,12 +26,14 @@ const (
 
 // crashHost is a native runner over an in-memory job-account process table
 // whose kernel facts come from fakeAgents; a signal ends the process.
+// forkedBy is read by launchdLineage when an idle test installs it.
 type crashHost struct {
 	runner    *nativeRunner
 	agents    *fakeAgents
 	mu        sync.Mutex
 	live      map[int]processSample
 	signalled []int
+	forkedBy  map[int]int
 }
 
 const crashUID = 600
@@ -586,4 +588,248 @@ func TestLaneAdmissionBesideExitedAuditedAgentLeavesSharedAgents(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The fifth SELF ingestor extension of the 2026-11-30 and 2026-12-02 bursts
+// (#227).
+const transcriptIngest = selfIngestors + "IFTranscriptSELFIngestor.appex/Contents/MacOS/IFTranscriptSELFIngestor"
+
+// idleBurstHost is a crash host with no job running whose audited agents
+// 51-55 exited without a relaunch (the 2026-11-30 burst ended most of the
+// Studio's baseline), so its census is unresolved. A process ignores
+// SIGTERM, as the SELF ingestors do, and ends on SIGKILL; signals records
+// every signal by PID. Its kernel lineage (launchdLineage) has launchd fork
+// every process whose PPID is 1, unless h.forkedBy names its parent at fork.
+func idleBurstHost() (h *crashHost, signals map[int][]syscall.Signal) {
+	h = newCrashHost()
+	sealAgents(h)
+	h.agents.sip[transcriptIngest] = true
+	for pid := 51; pid <= 55; pid++ {
+		h.runner.scope.baseline.Processes = append(h.runner.scope.baseline.Processes, ProcessIdentity{PID: pid, Start: fmt.Sprintf("%d:0", time.Now().Unix()-900)})
+	}
+	h.forkedBy = map[int]int{}
+	launchdLineage(h.runner.scope, h.agents, h.forkedBy)
+	signals = map[int][]syscall.Signal{}
+	h.runner.scope.signal = func(_ context.Context, p processSample, sig syscall.Signal) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		signals[p.pid] = append(signals[p.pid], sig)
+		if sig == syscall.SIGKILL {
+			delete(h.live, p.pid)
+		}
+		return nil
+	}
+	return h, signals
+}
+
+// launchdLineage gives scope the kernel lineage of agents' processes:
+// launchd (PID 1, start "1:0") has unique ID 1 and every other process
+// 1000+PID, and a process's parent at fork is its PPID in agents unless
+// forkedBy names another: the job process that forked it, which exited, so
+// that the kernel now lists PPID 1 (darwin p_puniqueid, processLineage).
+func launchdLineage(scope *processScope, agents *fakeAgents, forkedBy map[int]int) {
+	agents.procs[1] = agentProcess{start: "1:0", executable: "/sbin/launchd", platform: true}
+	unique := func(pid int) uint64 {
+		if pid == 1 {
+			return 1
+		}
+		return 1000 + uint64(pid)
+	}
+	scope.lineage = func(pid int, start string) (uint64, uint64, error) {
+		p, ok := agents.procs[pid]
+		if !ok || p.start != start {
+			return 0, 0, syscall.ESRCH
+		}
+		parent, forked := forkedBy[pid]
+		if !forked {
+			parent = p.ppid
+		}
+		return unique(pid), unique(parent), nil
+	}
+}
+
+// Studio, v0.1.77, 2026-12-02 11:48:20Z: a host-wide burst of Apple agents
+// started the five SELF ingestor extensions (PIDs 16162-16166, parent 1, no
+// launchd record the census verifies) in the job's GUI session half an hour
+// after the last job ended, beside audited agents that had exited without a
+// relaunch. The idle Recover refused them as an unverified relaunch at every
+// poll until a person SIGKILLed them. Its cleanup of idle agents now
+// terminates them (launchd forked them; SIGTERM is ignored, SIGKILL ends
+// them), checks admission again and admits (#227).
+func TestIdleRecoverQuiescesSELFIngestorsBesideExitedAuditedAgents(t *testing.T) {
+	h, signals := idleBurstHost()
+	ingestors := []string{reportIngestor, biomeIngestor, gmsIngestor, transcriptIngest, telemetryIngest}
+	now := time.Now()
+	for i, exe := range ingestors {
+		h.add(16162+i, 1, now, exe, true)
+	}
+	engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := engine.Recover(ctx); err != nil {
+		t.Fatalf("idle Recover refused the SELF ingestors: %v", err)
+	}
+	for i := range ingestors {
+		if pid := 16162 + i; h.running(pid) || !slices.Contains(signals[pid], syscall.SIGKILL) {
+			t.Fatalf("ingestor %d: running %t, signals %v", pid, h.running(pid), signals[pid])
+		}
+	}
+	if !h.running(50) || len(signals[50]) != 0 {
+		t.Fatalf("audited agent signalled: %v", signals[50])
+	}
+	noQuarantine(t, engine)
+}
+
+// Anything else unattributed beside exited audited agents still refuses the
+// idle admission as an unverified relaunch, and nothing is signalled: an
+// unknown Apple agent, a SELF ingestor copy outside /System, an ingestor
+// outside SIP, one the job forked itself, one the job forked whose parent
+// exited so that its PPID is now 1 (#230 review F2), an ingestor without
+// kernel lineage (off darwin), and an ingestor beside an unknown agent
+// (#227).
+func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
+	const imTransfer = "/System/Library/PrivateFrameworks/IMTransferServices.framework/IMTransferAgent.app/Contents/MacOS/IMTransferAgent"
+	const libraryGMS = "/Library/ExtensionKit/Extensions/GMSSELFIngestor.appex/Contents/MacOS/GMSSELFIngestor"
+	for name, add := range map[string]func(h *crashHost, now time.Time){
+		"unknown":    func(h *crashHost, now time.Time) { h.add(100, 1, now, imTransfer, true) },
+		"look-alike": func(h *crashHost, now time.Time) { h.add(100, 1, now, libraryGMS, true) },
+		"outside SIP": func(h *crashHost, now time.Time) {
+			h.agents.sip[gmsIngestor] = false
+			h.add(100, 1, now, gmsIngestor, true)
+		},
+		"forked": func(h *crashHost, now time.Time) { h.add(100, 300, now, gmsIngestor, true) },
+		"reparented fork": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, gmsIngestor, true)
+			h.forkedBy[100] = 300
+		},
+		"no kernel lineage": func(h *crashHost, now time.Time) {
+			h.runner.scope.lineage = nil
+			h.add(100, 1, now, gmsIngestor, true)
+		},
+		"beside unknown": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, gmsIngestor, true)
+			h.add(101, 1, now, imTransfer, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, signals := idleBurstHost()
+			h.agents.sip[imTransfer] = true
+			h.agents.sip[libraryGMS] = true
+			add(h, time.Now())
+			engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := engine.Recover(ctx); !errors.Is(err, errRelaunchUnverified) || !errors.Is(err, errIdleAgentsRefused) || hasContamination(err) {
+				t.Fatalf("idle Recover: %v, want an unverified relaunch and a refused cleanup", err)
+			}
+			if len(signals) != 0 || !h.running(100) {
+				t.Fatalf("idle Recover signalled %v", signals)
+			}
+			noQuarantine(t, engine)
+		})
+	}
+}
+
+// #230 review F1, probe 1: the admission's snapshot authorizes nothing. An
+// unrelated process (not a platform binary) that appears after the
+// admission refused only SELF ingestors, before the cleanup's first census
+// or between two of its snapshots, ends the cleanup with the refusal
+// standing; it is never signalled, and before the first census nothing is.
+// The first version SIGKILLed it in its full quiesce and admitted (#227).
+func TestIdleRecoverRefusesUnrelatedProcessThatAppearsDuringTheCleanup(t *testing.T) {
+	const escaped = "/Users/job/Library/Caches/escaped"
+	// The admission refuses at its first snapshot (sample call 1); the
+	// cleanup's snapshots follow.
+	for name, appear := range map[string]int{"before the cleanup's census": 2, "between cleanup snapshots": 3} {
+		t.Run(name, func(t *testing.T) {
+			h, signals := idleBurstHost()
+			now := time.Now()
+			h.add(16162, 1, now, gmsIngestor, true)
+			h.add(16163, 1, now, biomeIngestor, true)
+			sample, calls := h.runner.scope.sample, 0
+			h.runner.scope.sample = func(ctx context.Context) ([]processSample, error) {
+				if calls++; calls == appear {
+					h.add(200, 1, time.Now(), escaped, false)
+				}
+				return sample(ctx)
+			}
+			engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := engine.Recover(ctx); !errors.Is(err, errRelaunchUnverified) || !errors.Is(err, errIdleAgentsRefused) || hasContamination(err) {
+				t.Fatalf("idle Recover: %v, want an unverified relaunch and a refused cleanup", err)
+			}
+			if calls < appear || !h.running(200) || len(signals[200]) != 0 {
+				t.Fatalf("late process: appeared %t, running %t, signals %v", calls >= appear, h.running(200), signals[200])
+			}
+			if appear == 2 && len(signals) != 0 {
+				t.Fatalf("cleanup refused at its first census but signalled %v", signals)
+			}
+			noQuarantine(t, engine)
+		})
+	}
+}
+
+// #230 review F1, probe 2: the cleanup signals idle agents alone. The
+// Apple-defined launches the census tolerates beside them (heard, and the
+// cloud pairing agent), which refused nothing, are never signalled, though
+// the drain's full quiesce signals them; Problem Reporter and a SELF
+// ingestor beside an audited agent gone without a relaunch are SIGKILLed,
+// and the idle Recover admits (#227).
+func TestIdleRecoverLeavesToleratedLaunchesAlone(t *testing.T) {
+	scope, agents, rows := appleWorld()
+	scope.baseline.Processes = append(scope.baseline.Processes, ProcessIdentity{PID: 51, Start: "5:0"})
+	agents.sip[problemReporter], agents.sip[gmsIngestor] = true, true
+	for pid, exe := range map[int]string{700: problemReporter, 701: gmsIngestor} {
+		agents.procs[pid] = agentProcess{start: "60:0", uid: testJobUID, ppid: 1, executable: exe, platform: true}
+		rows = append(rows, processSample{pid: pid, group: pid, parent: 1, uid: testJobUID, start: "60:0"})
+	}
+	launchdLineage(scope, agents, nil)
+	var mu sync.Mutex
+	live := map[int]processSample{}
+	for _, p := range rows {
+		live[p.pid] = p
+	}
+	signals := map[int][]syscall.Signal{}
+	scope.sample = func(context.Context) ([]processSample, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]processSample, 0, len(live))
+		for _, p := range live {
+			out = append(out, p)
+		}
+		return out, nil
+	}
+	scope.signal = func(_ context.Context, p processSample, sig syscall.Signal) error {
+		mu.Lock()
+		defer mu.Unlock()
+		signals[p.pid] = append(signals[p.pid], sig)
+		if sig == syscall.SIGKILL {
+			delete(live, p.pid)
+		}
+		return nil
+	}
+	c, err := scope.census(context.Background(), rows)
+	if err != nil || !c.unresolved || !slices.Equal(pids(c.tolerated), []int{400, 401}) {
+		t.Fatalf("fixture: tolerated %v unresolved %v (%v), want heard and the pairing agent tolerated beside an exited audited agent", pids(c.tolerated), c.unresolved, err)
+	}
+	engine := engineFixture(t, &scopeRunner{scope: scope})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := engine.Recover(ctx); err != nil {
+		t.Fatalf("idle Recover: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, pid := range []int{100, 400, 401} {
+		if _, ok := live[pid]; !ok || len(signals[pid]) != 0 {
+			t.Fatalf("%d: running %t, signals %v; only idle agents may be signalled", pid, ok, signals[pid])
+		}
+	}
+	for _, pid := range []int{700, 701} {
+		if _, ok := live[pid]; ok || !slices.Contains(signals[pid], syscall.SIGKILL) {
+			t.Fatalf("idle agent %d: running %t, signals %v", pid, ok, signals[pid])
+		}
+	}
+	noQuarantine(t, engine)
 }

@@ -55,6 +55,11 @@ type processScope struct {
 	// agents verifies launchd relaunches of absent audited processes. Nil
 	// accepts none: every unaudited job-UID process is then residual.
 	agents agentInspector
+	// lineage reads an instance's kernel unique ID and its parent's at fork
+	// (darwin p_puniqueid, processLineage); only the idle Recover's cleanup
+	// of idle agents uses it, and nil (off darwin) proves no process an idle
+	// agent (crash_agents.go).
+	lineage func(pid int, start string) (unique, parent uint64, err error)
 	// adopt is set only while worker-reset runs (see adoption).
 	adopt    *adoption
 	signal   func(context.Context, processSample, syscall.Signal) error
@@ -515,7 +520,7 @@ func nativeRunnerFor(options Options) *nativeRunner {
 	runner.persistencePath = options.PersistencePath
 	runner.persistence = nativePersistenceInspector(options)
 	runner.console = func() error { return hostguard.CheckConsole(options.OwnerUID) }
-	runner.scope = &processScope{uid: runner.uid, sample: identityProcesses, agents: nativeAgents{}, interval: 50 * time.Millisecond, grace: 500 * time.Millisecond, childWait: toleratedChildWait}
+	runner.scope = &processScope{uid: runner.uid, sample: identityProcesses, agents: nativeAgents{}, lineage: processLineage, interval: 50 * time.Millisecond, grace: 500 * time.Millisecond, childWait: toleratedChildWait}
 	runner.scope.signal = func(ctx context.Context, p processSample, sig syscall.Signal) error {
 		return signalWithRetry(ctx, func(ctx context.Context) error {
 			// The kernel checks the job UID, not root, at the signal operation itself.

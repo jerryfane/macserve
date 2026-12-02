@@ -683,9 +683,12 @@ An audited agent that exited on its own, with nothing unattributed beside it, do
 that state too. Nor does the macOS crash dialog (`Problem Reporter`) or its `SetStoreUpdateService` and
 `SpeechSynthesisServerXPC` XPC services while a running job that began before they started has yet to run its lane
 cleanup, which terminates them, nor Spotlight's `mdworker`, the Lighthouse SELF ingestor extensions (`GMSSELFIngestor`
-and its three siblings) or WebKit's GPU, WebContent and Networking XPC services started while jobs have run without a
+and its four siblings) or WebKit's GPU, WebContent and Networking XPC services started while jobs have run without a
 break (v0.1.61, #155): they may serve any running job, so they stay until the next idle full quiesce stops them
-(docs/architecture.md, Cleanup). A lease the controller prepared for the next lane and could not deliver because the worker stopped
+(docs/architecture.md, Cleanup). When these agents start while no job runs (and launchd, by kernel lineage, started
+them) and the idle admission refuses them as an unverified relaunch, the idle check terminates them alone, never a
+tolerated launch, and checks admission again; anything else unattributed in any of its snapshots keeps the refusal and
+is never signalled (#227). A lease the controller prepared for the next lane and could not deliver because the worker stopped
 asking returns to the queue after one minute without a work request (beside a delivered lease of the same epoch): its
 source is removed, its lane, lease and deadline are released, its reason reads `returned to queue: the worker stopped
 asking for another lane before delivery`, and it keeps its place in the fair order. It waits as `queued`, at no cost to
