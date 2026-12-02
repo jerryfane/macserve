@@ -123,12 +123,7 @@ func groupRefusal(foreign, baseline []processSample) error {
 // so the controller's log of a lane admission's refusal, names the relaunching
 // agent. Until #206 the error named no process, and the agent whose relaunch
 // drained two lane admissions on 20 Nov could not be identified.
-type relaunchUnverified struct {
-	detail string
-	// idleAgents: every unattributed process is an idle agent
-	// (crash_agents.go), which an idle Recover quiesces.
-	idleAgents bool
-}
+type relaunchUnverified struct{ detail string }
 
 func (e *relaunchUnverified) Error() string {
 	return errRelaunchUnverified.Error() + " (" + e.detail + ")"
@@ -141,10 +136,9 @@ func (e *relaunchUnverified) Unwrap() error { return errRelaunchUnverified }
 const relaunchDetailBytes = 2048
 
 // relaunchUnverified returns errRelaunchUnverified for census c, naming its
-// exited audited processes and its residual ones, and whether those are all
-// idle agents.
+// exited audited processes and its residual ones.
 func (s *processScope) relaunchUnverified(c processCensus) error {
-	return &relaunchUnverified{detail: clip("exited audited: "+goneList(c.gone)+"; unattributed: "+s.candidateList(c.residual), relaunchDetailBytes), idleAgents: s.idleAgentsOnly(c.residual)}
+	return &relaunchUnverified{detail: clip("exited audited: "+goneList(c.gone)+"; unattributed: "+s.candidateList(c.residual), relaunchDetailBytes)}
 }
 
 // candidateList names unattributed processes by their kernel identity, at

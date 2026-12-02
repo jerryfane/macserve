@@ -157,7 +157,8 @@ func TestAdmissionResamplesWhenRefusedProcessVanishes(t *testing.T) {
 }
 
 // scopeRunner runs jobs through fakeRunner but inspects admission and
-// quiesce with a real process census over the fake host.
+// quiesces (the full one and the idle cleanup of idle agents) with a real
+// process census over the fake host.
 type scopeRunner struct {
 	fakeRunner
 	scope *processScope
@@ -165,6 +166,9 @@ type scopeRunner struct {
 
 func (r *scopeRunner) Admission(ctx context.Context) error { return r.scope.observeQuiet(ctx) }
 func (r *scopeRunner) Quiesce(ctx context.Context) error   { return r.scope.quiesce(ctx) }
+func (r *scopeRunner) QuiesceIdleAgents(ctx context.Context) error {
+	return r.scope.quiesceIdleAgents(ctx)
+}
 
 // The tool-evidence path end to end: a durable quarantine left by v0.1.13
 // refuses until worker-reset clears it; launchd then starts cloudphotod and

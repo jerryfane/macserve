@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"context"
 	"errors"
-	"maps"
+	"fmt"
 	"slices"
+	"time"
 )
 
 // Crash agents (v0.1.56, #146). When a process of the job account crashes
@@ -147,45 +149,150 @@ var sharedAgentExecutables = map[string]bool{
 // SIGTERM): 11 hours on 2026-11-30, 49 minutes on 2026-12-02.
 //
 // An idle agent is a census residual process with a crash agent's kernel
-// facts (appleAgent) and an executable that is exactly one of
-// crashAgentExecutables or sharedAgentExecutables; no start window applies,
-// since no job runs. An idle Recover whose admission refuses as an
-// unverified relaunch with every unattributed process an idle agent applies
-// the full quiesce it applies after a drain, which terminates them like any
-// residual process (SIGTERM, then SIGKILL), and takes the admission once
-// more, which needs its two clean snapshots as always (Engine.Recover).
-// Signalled, never tolerated: nothing joins a tolerated set, and an agent
-// launchd starts again is refused again. If any unattributed process is
-// anything else (another path, a copy outside SIP, a non-platform binary,
-// one launchd did not start), nothing is signalled and the refusal stands,
-// as before. Contamination (every audited process present or verifiably
-// relaunched) quarantines as before.
-var idleAgentExecutables = func() map[string]bool {
-	executables := maps.Clone(crashAgentExecutables)
-	maps.Copy(executables, sharedAgentExecutables)
-	return executables
-}()
+// facts (platformAgent: the job UID, PPID 1, a valid platform binary), an
+// executable that is exactly one of crashAgentExecutables or
+// sharedAgentExecutables and is SIP-restricted, and a kernel lineage that
+// proves launchd forked it: its parent's unique ID at fork (darwin
+// p_puniqueid, processLineage), which survives reparenting, is launchd's
+// (idleAgent). The PPID alone proves nothing here: a process the job forked
+// becomes launchd's child once its parent exits, and the first version of
+// #227 would have SIGKILLed such a copy of a genuine allowlisted binary
+// (#230 review F2). No start window applies, since no job runs. Without
+// kernel lineage (off darwin, or a failed read), kernel facts or a loaded
+// baseline there is none.
+//
+// An idle Recover whose admission refuses as an unverified relaunch runs
+// QuiesceIdleAgents, a quiesce of idle agents alone, and after it settles
+// takes the admission once more, which needs its two clean snapshots as
+// always (Engine.Recover). The admission's snapshot authorizes nothing:
+// each of the cleanup's own snapshots is a fresh census, and if one holds
+// any residual process that is not an idle agent, or no audited process is
+// gone without a verified relaunch (the refusal it exists for), the cleanup
+// stops with errIdleAgentsRefused without signalling that snapshot, and the
+// admission's refusal stands, as before. Otherwise it signals those idle
+// agents alone, each re-verified for its exact instance (PID and start)
+// right before its signal, by quiesce's escalation (SIGTERM, then SIGKILL;
+// survivors and the settle bound end it inconclusive, since its census is
+// unresolved). It never signals a tolerated launch, which only the drain's
+// full quiesce does. The first version applied that full quiesce once the
+// admission's snapshot held only idle agents: its own later snapshots
+// SIGKILLed an unrelated process that appeared meanwhile and signalled
+// tolerated Apple launches that had refused nothing, and Recover admitted
+// (#230 review F1). Signalled, never tolerated: nothing joins a tolerated
+// set, and an agent launchd starts again is refused and cleaned up again.
+// Contamination (every audited process present or verifiably relaunched)
+// quarantines from the admission as before.
+//
+// errIdleAgentsRefused is that refusal: inconclusive, never contamination.
+var errIdleAgentsRefused = errors.New("idle agent cleanup refused; the refused snapshot was not signalled")
 
-// idleAgentsOnly reports whether residual is not empty and each of its
-// processes is an idle agent (see above). Without kernel facts (no agents
-// seam) or a loaded baseline there are none.
-func (s *processScope) idleAgentsOnly(residual []processSample) bool {
-	if s.agents == nil || s.baseline.Launchd == nil || len(residual) == 0 {
-		return false
+// QuiesceIdleAgents is the idle Recover's quiesce of idle agents alone (see
+// above) over the protected baseline.
+func (r *nativeRunner) QuiesceIdleAgents(ctx context.Context) error {
+	if r.scope == nil {
+		return errors.New("protected job process scope is required")
 	}
-	for _, p := range residual {
-		if !s.appleAgent(p, idleAgentExecutables) {
-			return false
-		}
+	if err := r.loadBaseline(); err != nil {
+		return err
 	}
-	return true
+	return r.scope.quiesceIdleAgents(ctx)
 }
 
-// idleAgentsRefused reports whether err is an admission's unverified
-// relaunch whose unattributed processes are all idle agents.
-func idleAgentsRefused(err error) bool {
-	var refused *relaunchUnverified
-	return errors.As(err, &refused) && refused.idleAgents
+// quiesceIdleAgents terminates idle agents (see above) by quiesce's
+// escalation while every residual process of each fresh census is an idle
+// agent beside an audited process gone without a verified relaunch, and
+// ends after two empty snapshots, as quiesce does. It never signals a
+// tolerated launch, and a snapshot holding anything else ends it
+// (errIdleAgentsRefused) before any signal of that snapshot.
+func (s *processScope) quiesceIdleAgents(ctx context.Context) error {
+	launchd, err := s.launchdUnique()
+	if err != nil {
+		return fmt.Errorf("%w: launchd's kernel lineage is unavailable: %w", errIdleAgentsRefused, err)
+	}
+	e := newEscalation(time.Now(), s.grace)
+	empty := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(ErrCleanup, err)
+		}
+		sampled := time.Now()
+		samples, err := s.sample(ctx)
+		if err != nil {
+			return errors.Join(ErrCleanup, err)
+		}
+		c, err := s.census(ctx, samples)
+		if err != nil {
+			return errors.Join(ErrCleanup, err)
+		}
+		if len(c.residual) == 0 {
+			// A snapshot whose only refused processes vanished before
+			// verification is not settled.
+			if empty && len(c.vanished) == 0 {
+				return nil
+			}
+			empty = len(c.vanished) == 0
+		} else {
+			if !c.unresolved || slices.ContainsFunc(c.residual, func(p processSample) bool { return !s.idleAgent(p, launchd) }) {
+				return fmt.Errorf("%w: not every unattributed process is a verified idle agent beside an audited process gone without a verified relaunch (unattributed: %s)", errIdleAgentsRefused, clip(s.candidateList(c.residual), relaunchDetailBytes))
+			}
+			if e.settled(sampled) || slices.ContainsFunc(c.residual, func(p processSample) bool { return e.survivor(p, sampled) }) {
+				return errors.Join(ErrCleanup, s.relaunchUnverified(c))
+			}
+			empty = false
+			for _, p := range c.residual {
+				// Verified again for its own instance right before its
+				// signal: one that no longer is (it exited, or its PID
+				// now names another process) is not signalled, and the
+				// next snapshot judges whatever is listed then.
+				if !s.idleAgent(p, launchd) {
+					continue
+				}
+				if err := e.send(ctx, s.signal, p); err != nil {
+					return errors.Join(ErrCleanup, err)
+				}
+			}
+		}
+		timer := time.NewTimer(s.interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(ErrCleanup, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// launchdUnique returns launchd's kernel unique ID, read for the PID 1
+// instance the kernel lists now; unique IDs are never reused within a boot.
+// It fails without kernel lineage, kernel facts or a loaded baseline, and
+// then no process is an idle agent.
+func (s *processScope) launchdUnique() (uint64, error) {
+	if s.lineage == nil || s.agents == nil || s.baseline.Launchd == nil {
+		return 0, errors.New("kernel lineage, kernel facts or a loaded baseline unavailable")
+	}
+	facts, err := s.agents.kernel(1)
+	if err != nil {
+		return 0, err
+	}
+	unique, _, err := s.lineage(1, facts.start)
+	return unique, err
+}
+
+// idleAgent reports whether residual process p is an idle agent (see
+// above): kernel facts for p's instance that prove a platform binary of the
+// job account under launchd (platformAgent) running exactly one of
+// crashAgentExecutables or sharedAgentExecutables, SIP-restricted, and a
+// parent at fork whose unique ID is launchd's.
+func (s *processScope) idleAgent(p processSample, launchd uint64) bool {
+	if s.lineage == nil {
+		return false
+	}
+	exe, ok := s.platformAgent(p)
+	if !ok || !crashAgentExecutables[exe] && !sharedAgentExecutables[exe] || s.agents.restricted(exe) != nil {
+		return false
+	}
+	_, parent, err := s.lineage(p.pid, p.start)
+	return err == nil && parent == launchd
 }
 
 // crashAgents returns the crash agents (see above) among samples, which the
@@ -235,12 +342,20 @@ func (r *nativeRunner) appleAgents(samples []processSample, labelled map[process
 // launchd-started Apple process of the job account running exactly one of
 // executables, SIP-restricted.
 func (s *processScope) appleAgent(p processSample, executables map[string]bool) bool {
+	exe, ok := s.platformAgent(p)
+	return ok && executables[exe] && s.agents.restricted(exe) == nil
+}
+
+// platformAgent returns the executable the kernel names for p's instance
+// when its facts prove a valid platform binary of the job account whose
+// current parent is launchd (PPID 1).
+func (s *processScope) platformAgent(p processSample) (string, bool) {
 	if p.uid != s.uid || p.zombie || p.parent != 1 || p.pid <= 1 {
-		return false
+		return "", false
 	}
 	facts, err := s.agents.kernel(p.pid)
-	if err != nil || facts.start != p.start || facts.uid != s.uid || facts.ppid != 1 || !facts.platform || !executables[facts.executable] {
-		return false
+	if err != nil || facts.start != p.start || facts.uid != s.uid || facts.ppid != 1 || !facts.platform {
+		return "", false
 	}
-	return s.agents.restricted(facts.executable) == nil
+	return facts.executable, true
 }
