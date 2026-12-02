@@ -47,7 +47,7 @@ var (
 	// object keys strictJSON admits per depth of a section (nil admits any
 	// key, such as a shard name).
 	testSectionKeys    = [][]string{{"shards"}}
-	scriptSectionKeys  = [][]string{{"shards"}, nil, {"run"}}
+	scriptSectionKeys  = [][]string{{"shards"}, nil, {"run", "prebuild"}}
 	flutterSectionKeys = [][]string{{"app_dir", "prepare_ruby"}}
 )
 
@@ -439,7 +439,9 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		if script.Run == "" {
 			return model.Profile{}, repoConfigError("script.shards has no shard %q", snapshot.Shard)
 		}
-		p.Prepare = append(p.Prepare, xcodebuild("-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "build"))
+		if script.Prebuild == nil || *script.Prebuild {
+			p.Prepare = append(p.Prepare, xcodebuild("-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "build"))
+		}
 		p.Run = model.Command{Executable: "/bin/bash", Args: []string{ScriptCheckoutPrefix + path.Join(c.WorkDir, script.Run)}}
 		p.Artifacts = []model.ArtifactRule{{Path: ScriptOutputDir, Required: true}}
 	default:

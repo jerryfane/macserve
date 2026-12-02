@@ -147,9 +147,10 @@ request with the same `Idempotency-Key` returns the existing job; a different re
 Job kinds are `build`, `unit_test`, `simulator_ui_test`, `simulator_script` and `ios_archive`; the last two run only
 from an org template. A `simulator_script` request names a `shard` of the repository's `.macserve.json` `script` section,
 `{"script": {"shards": {"duo-screenshots": {"run": "Tools/ci/duo-screenshots.sh"}}}}`, where `run` is a relative path
-(no absolute path, `..`, empty or `.` component) resolved against `work_dir`; an omitted simulator is the
+(no absolute path, `..`, empty or `.` component) resolved against `work_dir` and the optional boolean
+`prebuild` (default `true`) controls the build below; an omitted simulator is the
 template's first pin. The worker builds the scheme for that simulator
-(`xcrun xcodebuild … -destination id=${SIMULATOR_ID} -derivedDataPath ${DERIVED_DATA} build`) and then runs
+(`xcrun xcodebuild … -destination id=${SIMULATOR_ID} -derivedDataPath ${DERIVED_DATA} build`), skipped when the shard sets `"prebuild": false`, and then runs
 `/bin/bash <work_dir>/<run>` in `work_dir` (the script must be a regular checkout file reached without a
 symlink, checked just before launch) with `PATH` unchanged and exactly these additions:
 
