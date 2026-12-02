@@ -149,6 +149,12 @@ func TestParseRepoConfigScriptGrammar(t *testing.T) {
 	}
 	parseConfig(t, run("run.sh"))
 	parseConfig(t, run("a-b/c_d/e.f.sh"))
+	for _, value := range []string{"false", "true"} {
+		data := section(`{"shards":{"a":{"run":"x.sh","prebuild":` + value + `}}}`)
+		if got := member(t, parseConfig(t, data), "script"); got != `{"shards":{"a":{"run":"x.sh","prebuild":`+value+`}}}` {
+			t.Fatalf("prebuild %s section: %s", value, got)
+		}
+	}
 	many := make([]string, 17)
 	for i := range many {
 		many[i] = `"s` + string(rune('a'+i)) + `":{"run":"x.sh"}`
