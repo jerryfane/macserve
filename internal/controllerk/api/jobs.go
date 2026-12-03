@@ -257,6 +257,12 @@ func (h *handler) job(w http.ResponseWriter, r *http.Request, p controllerconfig
 	}
 }
 
+// features names optional API behaviours a client must see advertised before
+// relying on them. admin_pause_if_generation: PUT and DELETE /v1/admin/pause
+// honor if_generation. A controller without it rejects the PUT field (strict
+// decoder) but ignores the DELETE query, so the resume would be unconditional.
+var features = []string{"admin_pause_if_generation"}
+
 func (h *handler) capabilities(w http.ResponseWriter, r *http.Request, p controllerconfig.Principal) {
 	status, err := h.Status(r.Context())
 	if err != nil {
@@ -308,7 +314,7 @@ func (h *handler) capabilities(w http.ResponseWriter, r *http.Request, p control
 	if status.Service.Quarantined {
 		blocked = append(blocked, "quarantined")
 	}
-	body := map[string]any{"api_version": "v1", "service_version": h.ServiceVersion, "repositories": p.Repositories, "profiles": items, "worker_ready": status.WorkerReady, "gui_ready": status.WorkerReady && status.Gate.Ready, "quiescent": status.Quiescent, "blocked_by": blocked, "paused": status.Service.Paused, "max_concurrent_jobs": status.MaxConcurrentJobs, "lanes_busy": active, "queued": queued}
+	body := map[string]any{"api_version": "v1", "service_version": h.ServiceVersion, "features": features, "repositories": p.Repositories, "profiles": items, "worker_ready": status.WorkerReady, "gui_ready": status.WorkerReady && status.Gate.Ready, "quiescent": status.Quiescent, "blocked_by": blocked, "paused": status.Service.Paused, "max_concurrent_jobs": status.MaxConcurrentJobs, "lanes_busy": active, "queued": queued}
 	if templates != nil {
 		body["templates"] = templates
 	}
