@@ -178,7 +178,7 @@ func TestHeartbeatDeliversCancelCommittedBeforeStall(t *testing.T) {
 			case "client":
 				_, err = f.db.Cancel(ctx, lease.Job.ID, "client cancel", model.CancelReason{Source: model.CancelClient, Principal: "owner"}, f.now)
 			case "pause":
-				_, err = f.db.Pause(ctx, "maintenance", "cancel_active", "admin", f.now)
+				_, err = f.db.Pause(ctx, "maintenance", "cancel_active", "admin", nil, f.now)
 			case "github":
 				err = f.db.BlockGitHub(ctx, run, "GitHub head superseded", f.now)
 			}

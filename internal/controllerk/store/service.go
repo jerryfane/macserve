@@ -3,10 +3,45 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/model"
 )
+
+// PausePreconditionError: an if_generation precondition of Pause or Resume did
+// not hold. Nothing changed; Current is the service state the check saw.
+type PausePreconditionError struct {
+	Expected int64
+	Current  model.ServiceState
+}
+
+func (e *PausePreconditionError) Error() string {
+	return fmt.Sprintf("service generation is %d, not %d", e.Current.Generation, e.Expected)
+}
+
+// checkGeneration reads the service state inside tx (begun IMMEDIATE, so it
+// already holds the write lock) and refuses when ifGeneration is set and
+// differs. Every write of service_state bumps generation, including writes
+// unrelated to the pause (quarantine, quiescence acknowledgement, source
+// cleanup intent of each job), so a refusal can be spurious: callers re-read
+// GET /v1/admin/state and decide again.
+func checkGeneration(ctx context.Context, tx *sql.Tx, ifGeneration *int64) error {
+	if ifGeneration == nil {
+		return nil
+	}
+	if *ifGeneration < 0 {
+		return ErrInvalid
+	}
+	current, err := scanService(tx.QueryRowContext(ctx, "SELECT "+serviceColumns+" FROM service_state WHERE singleton=1"))
+	if err != nil {
+		return err
+	}
+	if current.Generation != *ifGeneration {
+		return &PausePreconditionError{Expected: *ifGeneration, Current: current}
+	}
+	return nil
+}
 
 const serviceColumns = "paused,pause_reason,pause_mode,generation,(quarantined OR " + sourceCleanupPending + "),CASE WHEN " + sourceCleanupPending + " THEN CASE WHEN quarantined=1 THEN quarantine_reason || '; controller source cleanup pending' ELSE 'controller source cleanup pending' END ELSE quarantine_reason END"
 
@@ -21,8 +56,10 @@ func (s *Store) ServiceState(ctx context.Context) (model.ServiceState, error) {
 }
 
 // Pause stops dispatch; mode cancel_active also cancels every active job, each
-// cancel reason naming principal, the administrator who paused.
-func (s *Store) Pause(ctx context.Context, reason, mode, principal string, now time.Time) (model.ServiceState, error) {
+// cancel reason naming principal, the administrator who paused. A non-nil
+// ifGeneration applies the pause only while the service generation equals it
+// (*PausePreconditionError otherwise, nothing changed).
+func (s *Store) Pause(ctx context.Context, reason, mode, principal string, ifGeneration *int64, now time.Time) (model.ServiceState, error) {
 	cause := model.CancelReason{Source: model.CancelAdminPause, Principal: principal, Detail: reason}
 	if mode != "drain" && mode != "cancel_active" || !validReason(reason) || !validTime(now) || !validCancelReason(cause) {
 		return model.ServiceState{}, ErrInvalid
@@ -32,6 +69,9 @@ func (s *Store) Pause(ctx context.Context, reason, mode, principal string, now t
 		return model.ServiceState{}, err
 	}
 	defer tx.Rollback()
+	if err := checkGeneration(ctx, tx, ifGeneration); err != nil {
+		return model.ServiceState{}, err
+	}
 	_, err = tx.ExecContext(ctx, "UPDATE service_state SET paused=1,pause_reason=?,pause_mode=?,generation=generation+1 WHERE singleton=1", reason, mode)
 	if err != nil {
 		return model.ServiceState{}, err
@@ -62,12 +102,17 @@ func (s *Store) Pause(ctx context.Context, reason, mode, principal string, now t
 }
 
 // Resume clears only the manual pause, never the independent quarantine gate.
-func (s *Store) Resume(ctx context.Context) (model.ServiceState, error) {
+// A non-nil ifGeneration clears it only while the service generation equals it
+// (*PausePreconditionError otherwise, nothing changed).
+func (s *Store) Resume(ctx context.Context, ifGeneration *int64) (model.ServiceState, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.ServiceState{}, err
 	}
 	defer tx.Rollback()
+	if err := checkGeneration(ctx, tx, ifGeneration); err != nil {
+		return model.ServiceState{}, err
+	}
 	_, err = tx.ExecContext(ctx, "UPDATE service_state SET paused=0,pause_reason='',pause_mode='',generation=generation+1 WHERE singleton=1 AND paused=1")
 	if err != nil {
 		return model.ServiceState{}, err

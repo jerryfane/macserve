@@ -47,6 +47,8 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   Capabilities' `service_version` is the controller binary's build version: the release tag for a release build
   (as `macserve-controller version --json` reports it). Capabilities' `lanes_busy` (jobs holding a lane) and
   `queued` (queued jobs) count every repository's jobs, beside `max_concurrent_jobs`; they name none.
+  Capabilities' `features` lists optional behaviours a client must see before relying on them:
+  `admin_pause_if_generation` (v0.1.79) means `PUT`/`DELETE /v1/admin/pause` honor `if_generation` (below).
 - `GET /v1/jobs` lists the jobs of every repository the principal may read: its exact repositories and every
   repository of an owner it holds an `owner/*` grant for (before #164 an `owner/*` grant listed none without
   `repo=`). `repo=` narrows to one. Jobs are **newest first** by default
@@ -110,6 +112,21 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
 - `PUT /v1/admin/pause` accepts `{"reason":"benchmark","mode":"drain"}` or `cancel_active`.
   Poll `GET /v1/admin/state` until `quiescent=true` before benchmarking; acceptance of pause is not quiescence.
   `DELETE /v1/admin/pause` clears only manual pause. An optional owner-controlled pause marker also blocks dispatch.
+- Optimistic precondition (v0.1.79, feature `admin_pause_if_generation`): `PUT /v1/admin/pause` takes an optional
+  `"if_generation": N` in its body and `DELETE /v1/admin/pause` an optional `?if_generation=N`. N is the service
+  `generation` the caller read (`GET /v1/admin/state` `service.generation`, or the `generation` of a pause
+  response). The controller applies the pause or the resume only if the current generation still equals N,
+  checked and written in one transaction; otherwise it changes nothing and answers `409` with code
+  `pause_precondition_failed` and the current state as `service`. A value that is not canonical decimal digits
+  from 0 to 2^63-1 (sign, leading zero, fraction, exponent, string, `null`), a repeated query value, or a DELETE
+  query that does not parse is `400 invalid_request`. Without `if_generation` both routes behave as before.
+  Every write of the service state bumps `generation`, not only pauses: a quarantine, a quiescence
+  acknowledgement, and each job's controller source-cleanup intent being recorded and confirmed (at dispatch and
+  after it ends). So a `409` can be spurious, especially while jobs run or a drain completes: re-read
+  `GET /v1/admin/state`, check that the pause is still the one you mean (`pause_reason`), and retry with the new
+  generation. A resume of a service that is not paused, at the current generation, succeeds and changes nothing.
+  Check `features` first: a controller without it refuses the PUT field (`400`, unknown field) but ignores the
+  DELETE query parameter, so its resume would be unconditional.
 - `POST /v1/jobs/{id}/sign` (scope `release:sign`; the job's own principal or `service:admin`) signs a succeeded
   `ios_archive` job through the code signer: `202` while signing, `200` once signed, a failed signing is retried.
   `GET /v1/jobs/{id}/signing` reports the signing sub-status. The agent then uploads the signed `App.ipa` with

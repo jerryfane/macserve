@@ -251,7 +251,7 @@ func TestActiveSetRegistrationRecoveryAndPause(t *testing.T) {
 	second := claimLanes(t, s, "epoch", testNow, 2)
 	requireError(t, s.RegisterWorker(ctx, "epoch"), nil)
 	requireError(t, s.RegisterWorker(ctx, "other"), ErrTransition)
-	if _, err := s.Pause(ctx, "owner", "cancel_active", "admin", testNow); err != nil {
+	if _, err := s.Pause(ctx, "owner", "cancel_active", "admin", nil, testNow); err != nil {
 		t.Fatal(err)
 	}
 	for _, job := range []model.Job{first, second} {

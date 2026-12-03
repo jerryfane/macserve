@@ -225,11 +225,11 @@ func TestWaitingFollowsFairOrderWithoutLeakingOtherRepositories(t *testing.T) {
 		t.Fatalf("capabilities: %s", w.Body.String())
 	}
 
-	if _, err := f.db.Pause(ctx, "maintenance", "drain", f.owner.ID, testTime); err != nil {
+	if _, err := f.db.Pause(ctx, "maintenance", "drain", f.owner.ID, nil, testTime); err != nil {
 		t.Fatal(err)
 	}
 	expect(testToken, a7, "service paused", 6, 1, 2)
-	if _, err := f.db.Resume(ctx); err != nil {
+	if _, err := f.db.Resume(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 

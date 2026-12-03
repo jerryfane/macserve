@@ -12,7 +12,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -198,14 +200,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, state)
 	case path == "/v1/admin/pause" && r.Method == http.MethodPut:
 		var body struct {
-			Reason string `json:"reason"`
-			Mode   string `json:"mode"`
+			Reason       string          `json:"reason"`
+			Mode         string          `json:"mode"`
+			IfGeneration json.RawMessage `json:"if_generation"`
 		}
 		if err := decode(w, r, &body); err != nil {
 			writeError(w, err)
 			return
 		}
-		state, err := h.Store.Pause(r.Context(), body.Reason, body.Mode, p.ID, h.Now())
+		var ifGeneration *int64
+		if body.IfGeneration != nil {
+			n, err := parseGeneration(string(body.IfGeneration))
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			ifGeneration = &n
+		}
+		state, err := h.Store.Pause(r.Context(), body.Reason, body.Mode, p.ID, ifGeneration, h.Now())
 		if err != nil {
 			writeError(w, err)
 			return
@@ -217,7 +229,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"generation": state.Generation, "active_jobs": status.ActiveJobs, "service": state})
 	case path == "/v1/admin/pause" && r.Method == http.MethodDelete:
-		state, err := h.Store.Resume(r.Context())
+		ifGeneration, err := generationQuery(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		state, err := h.Store.Resume(r.Context(), ifGeneration)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -237,6 +254,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 func writeError(w http.ResponseWriter, err error) {
 	status, code, message, retry := 500, "internal_error", "request could not be completed", false
+	var precondition *store.PausePreconditionError
 	switch {
 	case errors.Is(err, store.ErrUnauthenticated):
 		status, code, message = 401, "unauthenticated", "valid bearer credential required"
@@ -255,6 +273,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code, message = 422, "unsupported_request", ErrNoGitHubApp.Error()
 	case errors.Is(err, controller.ErrSigningUnavailable):
 		status, code, message = 422, "unsupported_request", controller.ErrSigningUnavailable.Error()
+	case errors.As(err, &precondition):
+		status, code, message = 409, "pause_precondition_failed", "if_generation does not match the current service generation; nothing changed. Re-read the state and decide again"
 	case errors.As(err, new(*HeadMismatchError)):
 		status, code, message = 409, "not_default_branch_head", err.Error()
 	case errors.Is(err, errHeadUnavailable):
@@ -281,10 +301,57 @@ func writeError(w http.ResponseWriter, err error) {
 	if retry {
 		w.Header().Set("Retry-After", "5")
 	}
-	writeJSON(w, status, map[string]any{"error": map[string]any{"code": code, "message": message, "retryable": retry}, "request_id": w.Header().Get("X-Request-ID")})
+	body := map[string]any{"error": map[string]any{"code": code, "message": message, "retryable": retry}, "request_id": w.Header().Get("X-Request-ID")}
+	// The state the precondition was checked against, so the caller can decide
+	// again without a second read racing further writes.
+	if precondition != nil {
+		body["service"] = precondition.Current
+	}
+	writeJSON(w, status, body)
 }
 
 var errUnavailable = errors.New("unavailable")
+
+// parseGeneration parses an if_generation value, the JSON number of PUT
+// /v1/admin/pause or the query value of DELETE: canonical decimal digits only,
+// 0 to MaxInt64 (no sign, leading zero, fraction, exponent, quotes or null).
+func parseGeneration(text string) (int64, error) {
+	if text == "" || len(text) > 1 && text[0] == '0' {
+		return 0, store.ErrInvalid
+	}
+	for _, c := range []byte(text) {
+		if c < '0' || c > '9' {
+			return 0, store.ErrInvalid
+		}
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, store.ErrInvalid
+	}
+	return n, nil
+}
+
+// generationQuery is DELETE /v1/admin/pause's optional if_generation. A query
+// that does not parse is refused rather than read leniently, which would drop
+// the precondition and make the resume unconditional.
+func generationQuery(r *http.Request) (*int64, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, store.ErrInvalid
+	}
+	values, exists := query["if_generation"]
+	if !exists {
+		return nil, nil
+	}
+	if len(values) != 1 {
+		return nil, store.ErrInvalid
+	}
+	n, err := parseGeneration(values[0])
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
 
 // decode rejects unknown fields, case aliases, duplicate keys, null roots,
 // trailing values and excessive nesting, and bounds total request bytes.

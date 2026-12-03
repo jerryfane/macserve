@@ -58,7 +58,7 @@ func TestClientAndAdminCancelRecordPrincipal(t *testing.T) {
 	}
 	enqueueJob(t, s, "owner", "active", testNow)
 	active := claimJob(t, s, "epoch", testNow)
-	if _, err := s.Pause(ctx, "benchmark", "cancel_active", "admin", testNow); err != nil {
+	if _, err := s.Pause(ctx, "benchmark", "cancel_active", "admin", nil, testNow); err != nil {
 		t.Fatal(err)
 	}
 	if got := getJob(t, s, active.ID).CancelReason; got == nil || got.Source != model.CancelAdminPause || got.Principal != "admin" || got.Detail != "benchmark" {
@@ -88,7 +88,7 @@ func TestCancelReasonBounds(t *testing.T) {
 		if cause.Principal == "" {
 			continue
 		}
-		if _, err := s.Pause(ctx, "stop", "cancel_active", cause.Principal, testNow); err != ErrInvalid {
+		if _, err := s.Pause(ctx, "stop", "cancel_active", cause.Principal, nil, testNow); err != ErrInvalid {
 			t.Fatalf("%s pause: %v", name, err)
 		}
 	}

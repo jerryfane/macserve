@@ -113,7 +113,7 @@ func TestPauseDrainAndCancelActive(t *testing.T) {
 	enqueueJob(t, s, "principal", "one", testNow)
 	second := enqueueJob(t, s, "principal", "two", testNow)
 	active := claimJob(t, s, "epoch", testNow)
-	paused, err := s.Pause(ctx, "owner activity", "drain", "admin", testNow)
+	paused, err := s.Pause(ctx, "owner activity", "drain", "admin", nil, testNow)
 	if err != nil || !paused.Paused || paused.PauseMode != "drain" || paused.Generation != 1 {
 		t.Fatalf("pause: %+v %v", paused, err)
 	}
@@ -123,7 +123,7 @@ func TestPauseDrainAndCancelActive(t *testing.T) {
 	finishJob(t, s, active, model.Succeeded, true, testNow.Add(time.Second))
 	_, err = s.Claim(ctx, "epoch", testNow.Add(2*time.Second), 1, false)
 	requireError(t, err, ErrNoJob)
-	state, err := s.Resume(ctx)
+	state, err := s.Resume(ctx, nil)
 	if err != nil || state.Paused || state.PauseReason != "" || state.PauseMode != "" || state.Generation <= paused.Generation {
 		t.Fatalf("resume: %+v %v", state, err)
 	}
@@ -131,7 +131,7 @@ func TestPauseDrainAndCancelActive(t *testing.T) {
 	if active.ID != second.ID {
 		t.Fatal("resume did not release queue")
 	}
-	paused, err = s.Pause(ctx, "owner needs quiescence", "cancel_active", "admin", testNow.Add(4*time.Second))
+	paused, err = s.Pause(ctx, "owner needs quiescence", "cancel_active", "admin", nil, testNow.Add(4*time.Second))
 	if err != nil || !paused.Paused || paused.Generation <= state.Generation {
 		t.Fatalf("cancel_active pause: %+v %v", paused, err)
 	}
@@ -140,7 +140,7 @@ func TestPauseDrainAndCancelActive(t *testing.T) {
 		t.Fatal("cancel_active did not atomically cancel")
 	}
 	finishJob(t, s, active, model.Cancelled, true, testNow.Add(5*time.Second))
-	_, err = s.Pause(ctx, "", "freeze", "admin", testNow)
+	_, err = s.Pause(ctx, "", "freeze", "admin", nil, testNow)
 	requireError(t, err, ErrInvalid)
 }
 
@@ -152,7 +152,7 @@ func TestCancelActivePauseDuringFinalization(t *testing.T) {
 	if err := s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "exporting", testNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Pause(ctx, "owner request", "cancel_active", "admin", testNow); err != nil {
+	if _, err := s.Pause(ctx, "owner request", "cancel_active", "admin", nil, testNow); err != nil {
 		t.Fatal(err)
 	}
 	got := getJob(t, s, job.ID)
@@ -170,7 +170,7 @@ func TestCleanupFailureQuarantineSurvivesReopen(t *testing.T) {
 	job := claimJob(t, s, "old-epoch", testNow)
 	requireError(t, s.AcknowledgeQuiescent(ctx, "new-epoch"), ErrTransition)
 	finishJob(t, s, job, model.Failed, false, testNow.Add(time.Second))
-	if _, err := s.Pause(ctx, "manual pause", "drain", "admin", testNow); err != nil {
+	if _, err := s.Pause(ctx, "manual pause", "drain", "admin", nil, testNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -180,7 +180,7 @@ func TestCleanupFailureQuarantineSurvivesReopen(t *testing.T) {
 	if err := s.Recover(ctx, testNow.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	state, err := s.Resume(ctx)
+	state, err := s.Resume(ctx, nil)
 	if err != nil || state.Paused || !state.Quarantined {
 		t.Fatalf("resume cleared quarantine: %+v %v", state, err)
 	}

@@ -128,7 +128,7 @@ func TestRestartPreservesSnapshotsLeasesAndPause(t *testing.T) {
 	if _, err := s.AppendLog(ctx, job.ID, job.LeaseToken, "stdout", "partial output\n", testNow); err != nil {
 		t.Fatal(err)
 	}
-	pause, err := s.Pause(ctx, "owner activity", "drain", "admin", testNow)
+	pause, err := s.Pause(ctx, "owner activity", "drain", "admin", nil, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}

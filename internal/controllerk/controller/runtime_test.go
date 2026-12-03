@@ -238,7 +238,7 @@ func TestUnixPeerBoundaryAsyncDrainAndEpochFencing(t *testing.T) {
 		t.Fatalf("async preparation status %d", status)
 	}
 	<-f.source.started
-	if _, err := f.db.Pause(context.Background(), "benchmark", "drain", "admin", f.now); err != nil {
+	if _, err := f.db.Pause(context.Background(), "benchmark", "drain", "admin", nil, f.now); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -356,7 +356,7 @@ func TestArtifactIntegrityAliasesExpiryAndQuiescentAcknowledgment(t *testing.T) 
 	if err != nil || status.Quiescent {
 		t.Fatalf("unacknowledged completion reported quiet: %+v %v", status, err)
 	}
-	if _, err := f.db.Pause(context.Background(), "benchmark", "drain", "admin", f.now); err != nil {
+	if _, err := f.db.Pause(context.Background(), "benchmark", "drain", "admin", nil, f.now); err != nil {
 		t.Fatal(err)
 	}
 	if lease, err := f.controller.next(context.Background(), "epoch-a", nil); lease != nil || err != nil {
@@ -390,7 +390,7 @@ func TestArtifactIntegrityAliasesExpiryAndQuiescentAcknowledgment(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(f.controller.options.Root, "artifacts", lease.Job.ID, a.ID)); err != nil {
 		t.Fatalf("benchmark pause allowed background GC: %v", err)
 	}
-	if _, err := f.db.Resume(context.Background()); err != nil {
+	if _, err := f.db.Resume(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.controller.sweep(context.Background()); err != nil {

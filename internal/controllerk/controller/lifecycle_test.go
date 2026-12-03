@@ -601,7 +601,7 @@ func TestRetentionReclaimsUnderDiskPressureButHonorsOwnerPause(t *testing.T) {
 			blockers := []string{"disk_emergency"}
 			switch pause {
 			case "service":
-				if _, err := f.db.Pause(context.Background(), "owner benchmark", "drain", "admin", f.controller.options.Now()); err != nil {
+				if _, err := f.db.Pause(context.Background(), "owner benchmark", "drain", "admin", nil, f.controller.options.Now()); err != nil {
 					t.Fatal(err)
 				}
 			case "marker":
