@@ -107,6 +107,12 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
   stalled job's cleanup unconfirmed), then runs the usual protected group cleanup. The finalization then stops and
   deletes the job's simulators, quiesces and takes its census as for any job. The job ends `cancelled`; its
   completion carries `stalled`, the controller records cancel source `stalled`, and pull mode reruns it once.
+- Runner-launch refusal (#237): when a `simulator_ui_test` job's run command exits non-zero, its output contains both
+  `Failed to install or launch the test runner` and `Launch prevented due to "prevent launch" assertion`, and its
+  parsed test results have no failed test other than runner-launch pseudo node(s), the worker ends it with
+  `worker.ErrRunnerLaunchRefused` while keeping its logs and test evidence intact. Its completion carries
+  `runner_launch_refused`, the controller records cancel source `runner_launch_refused`, and pull mode reruns it once
+  on a fresh simulator.
 - `internal/evidence`: bounded xcresult test parsing, required-test execution checks, JUnit, deterministic
   artifact archives and content-addressed exports, including a script job's required `output.tar.gz`. Missing or incomplete test evidence cannot report success.
   Failed plans, bundles and suites remain explicit `container` diagnostics and JUnit errors even when child

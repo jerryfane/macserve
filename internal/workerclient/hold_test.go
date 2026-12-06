@@ -25,18 +25,19 @@ import (
 // (cleanup_ok, idle verdict not_required: nothing of it ran and the engine
 // does not drain, #148). Recover records whether a job still executed.
 type holdWorld struct {
-	t         *testing.T
-	mu        sync.Mutex
-	queue     []string
-	deadlines map[string]time.Time
-	events    []string
-	epochs    []string
-	complete  map[string]worker.Result
-	refused   map[string]protocol.AdmissionRefusal
-	stalled   map[string]bool
-	gates     map[string]chan struct{}
-	started   chan string
-	live      int
+	t                   *testing.T
+	mu                  sync.Mutex
+	queue               []string
+	deadlines           map[string]time.Time
+	events              []string
+	epochs              []string
+	complete            map[string]worker.Result
+	refused             map[string]protocol.AdmissionRefusal
+	stalled             map[string]bool
+	runnerLaunchRefused map[string]bool
+	gates               map[string]chan struct{}
+	started             chan string
+	live                int
 	// recoverErr is the verdict of the first Recover after a hold.
 	recoverErr error
 	held       bool
@@ -110,7 +111,7 @@ func (w *holdWorld) fenced(rw http.ResponseWriter, r *http.Request, path, id str
 }
 
 func newHoldWorld(t *testing.T, queue ...string) *holdWorld {
-	w := &holdWorld{t: t, queue: queue, deadlines: map[string]time.Time{}, complete: map[string]worker.Result{}, refused: map[string]protocol.AdmissionRefusal{}, stalled: map[string]bool{}, gates: map[string]chan struct{}{}, started: make(chan string, 8), finalizing: map[string]time.Time{}, heldAcked: map[string]bool{}, retire: map[string]bool{}}
+	w := &holdWorld{t: t, queue: queue, deadlines: map[string]time.Time{}, complete: map[string]worker.Result{}, refused: map[string]protocol.AdmissionRefusal{}, stalled: map[string]bool{}, runnerLaunchRefused: map[string]bool{}, gates: map[string]chan struct{}{}, started: make(chan string, 8), finalizing: map[string]time.Time{}, heldAcked: map[string]bool{}, retire: map[string]bool{}}
 	for _, id := range queue {
 		w.gates[id] = make(chan struct{})
 	}
@@ -201,6 +202,7 @@ func (w *holdWorld) serve(rw http.ResponseWriter, r *http.Request, path, id stri
 		w.complete[id] = completion.Result
 		w.refused[id] = completion.AdmissionRefused
 		w.stalled[id] = completion.Stalled
+		w.runnerLaunchRefused[id] = completion.RunnerLaunchRefused
 		w.events = append(w.events, "complete "+id)
 		if w.retire[id] {
 			w.gateArmed = w.recoverGate != nil
@@ -257,6 +259,10 @@ func (w *holdWorld) executor() *fakeExecutor {
 			}
 			if job.ID == "j_stalled" {
 				err := fmt.Errorf("%w: no job output for 10m0s", worker.ErrStalled)
+				return worker.Result{State: model.Cancelled, Reason: err.Error(), CleanupOK: true, StartedAt: time.Now(), FinishedAt: time.Now(), Concurrency: &worker.Concurrency{Lane: 2, MaxLanes: 2, Attribution: worker.AttributionLineage, IdleVerdict: worker.IdleNotRequired}}, err
+			}
+			if job.ID == "j_runner_launch" {
+				err := fmt.Errorf("%w: Failed to install or launch the test runner; Launch prevented due to \"prevent launch\" assertion", worker.ErrRunnerLaunchRefused)
 				return worker.Result{State: model.Cancelled, Reason: err.Error(), CleanupOK: true, StartedAt: time.Now(), FinishedAt: time.Now(), Concurrency: &worker.Concurrency{Lane: 2, MaxLanes: 2, Attribution: worker.AttributionLineage, IdleVerdict: worker.IdleNotRequired}}, err
 			}
 			w.mu.Lock()
@@ -586,5 +592,31 @@ func TestStalledJobReportedAsStalled(t *testing.T) {
 	}
 	if w.stalled["j_sib"] {
 		t.Fatal("sibling reported as stalled")
+	}
+}
+
+// #237: a job the engine ended for runner-launch refusal is reported with
+// runner_launch_refused, so the controller records the service's cancel; a
+// sibling's completion is not.
+func TestRunnerLaunchRefusedJobReported(t *testing.T) {
+	w := newHoldWorld(t, "j_sib", "j_runner_launch")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done, _ := w.run(ctx)
+	<-w.started
+	w.wait(ctx, "complete j_runner_launch")
+	close(w.gates["j_sib"])
+	w.wait(ctx, "complete j_sib")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if result := w.complete["j_runner_launch"]; !w.runnerLaunchRefused["j_runner_launch"] || result.State != model.Cancelled || !result.CleanupOK {
+		t.Fatalf("runner_launch_refused completion: %+v flag %v", result, w.runnerLaunchRefused["j_runner_launch"])
+	}
+	if w.runnerLaunchRefused["j_sib"] {
+		t.Fatal("sibling reported as runner_launch_refused")
 	}
 }

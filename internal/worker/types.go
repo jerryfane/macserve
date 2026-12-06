@@ -15,6 +15,11 @@ import (
 // job's deadline (#201).
 var ErrStalled = errors.New("stalled")
 
+// ErrRunnerLaunchRefused ends a simulator_ui_test job whose XCTest runner
+// launch was refused by the simulator with a "prevent launch" assertion,
+// with no other test failures (#237).
+var ErrRunnerLaunchRefused = errors.New("runner launch refused")
+
 type Command struct {
 	Executable     string
 	Args           []string

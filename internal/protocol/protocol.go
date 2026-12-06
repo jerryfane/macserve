@@ -79,12 +79,17 @@ const HeartbeatTimeout = 30 * time.Second
 // when the worker ended the job itself because its run command's output
 // stopped for its stall limit (worker.ErrStalled); the controller then
 // records the job cancelled by the service (model.CancelStalled), which
-// pull mode reruns once. It ships the same way.
+// pull mode reruns once. RunnerLaunchRefused is set only when the worker
+// ended a simulator_ui_test job whose XCTest runner launch was refused by
+// the simulator (worker.ErrRunnerLaunchRefused); the controller then records
+// the job cancelled by the service (model.CancelRunnerLaunch), which pull
+// mode reruns once. Both ship the same way.
 type Completion struct {
-	Result           worker.Result      `json:"result"`
-	Seal             buildseal.Envelope `json:"seal"`
-	AdmissionRefused AdmissionRefusal   `json:"admission_refused,omitempty"`
-	Stalled          bool               `json:"stalled,omitempty"`
+	Result              worker.Result      `json:"result"`
+	Seal                buildseal.Envelope `json:"seal"`
+	AdmissionRefused    AdmissionRefusal   `json:"admission_refused,omitempty"`
+	Stalled             bool               `json:"stalled,omitempty"`
+	RunnerLaunchRefused bool               `json:"runner_launch_refused,omitempty"`
 }
 
 // CompletionReply is the controller's answer (200) to a completion whose

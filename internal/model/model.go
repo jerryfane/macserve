@@ -559,11 +559,16 @@ const (
 	// recorded by the controller when that completion arrives
 	// (protocol.Completion.Stalled).
 	CancelStalled CancelSource = "stalled"
+	// CancelRunnerLaunch is the worker ending a simulator_ui_test job whose
+	// XCTest runner launch was refused by the simulator with a "prevent launch"
+	// assertion (worker.ErrRunnerLaunchRefused), recorded by the controller
+	// when that completion arrives (protocol.Completion.RunnerLaunchRefused).
+	CancelRunnerLaunch CancelSource = "runner_launch_refused"
 )
 
 func (s CancelSource) Valid() bool {
 	switch s {
-	case CancelClient, CancelAdminPause, CancelDeadline, CancelHostReadiness, CancelGateError, CancelLogLimit, CancelShutdown, CancelGitHub, CancelWorkerAdmission, CancelStalled:
+	case CancelClient, CancelAdminPause, CancelDeadline, CancelHostReadiness, CancelGateError, CancelLogLimit, CancelShutdown, CancelGitHub, CancelWorkerAdmission, CancelStalled, CancelRunnerLaunch:
 		return true
 	}
 	return false

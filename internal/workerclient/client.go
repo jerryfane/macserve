@@ -476,16 +476,17 @@ func (c *Client) Run(ctx context.Context) (returned error) {
 // and SourceTree are the worker's own lease resolution and computed source
 // tree; Seal is the signed build seal over them and the result. A pending
 // file written before seals existed has none and is sealed on delivery.
-// AdmissionRefused and Stalled are protocol.Completion's.
+// AdmissionRefused, Stalled and RunnerLaunchRefused are protocol.Completion's.
 type pending struct {
-	Epoch            string                    `json:"epoch"`
-	Lease            protocol.Lease            `json:"lease"`
-	Result           worker.Result             `json:"result"`
-	Resolution       *buildseal.Resolution     `json:"resolution,omitempty"`
-	SourceTree       string                    `json:"source_tree,omitempty"`
-	Seal             *buildseal.Envelope       `json:"seal,omitempty"`
-	AdmissionRefused protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
-	Stalled          bool                      `json:"stalled,omitempty"`
+	Epoch               string                    `json:"epoch"`
+	Lease               protocol.Lease            `json:"lease"`
+	Result              worker.Result             `json:"result"`
+	Resolution          *buildseal.Resolution     `json:"resolution,omitempty"`
+	SourceTree          string                    `json:"source_tree,omitempty"`
+	Seal                *buildseal.Envelope       `json:"seal,omitempty"`
+	AdmissionRefused    protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
+	Stalled             bool                      `json:"stalled,omitempty"`
+	RunnerLaunchRefused bool                      `json:"runner_launch_refused,omitempty"`
 	// file is the name it was loaded from; empty for a new completion.
 	file string
 }
@@ -688,6 +689,12 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	// stopped (worker.ErrStalled), and nothing else cancelled it first.
 	if executed && cause == nil && errors.Is(err, worker.ErrStalled) {
 		saved.Stalled = true
+	}
+	// The engine ended the job itself because the simulator refused to launch
+	// the XCTest runner app (worker.ErrRunnerLaunchRefused), and nothing else
+	// cancelled it first (#237).
+	if executed && cause == nil && errors.Is(err, worker.ErrRunnerLaunchRefused) {
+		saved.RunnerLaunchRefused = true
 	}
 	seal, err := c.seal(saved)
 	if err != nil {
@@ -970,7 +977,7 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 	if reply != nil {
 		into = reply
 	}
-	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled}, into)
+	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, RunnerLaunchRefused: saved.RunnerLaunchRefused}, into)
 	if err != nil && status != http.StatusGone {
 		return err
 	}
