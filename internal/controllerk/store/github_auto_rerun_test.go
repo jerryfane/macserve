@@ -210,6 +210,28 @@ func TestGitHubStalledAttemptRerunsOnce(t *testing.T) {
 	}
 }
 
+// #237: an attempt the worker ended for runner-launch refusal gets one
+// automatic rerun; a rerun that hits runner-launch refusal again keeps the
+// head cancelled.
+func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
+	ctx := context.Background()
+	s, _ := githubStore(t)
+	first, err := s.AdmitGitHub(ctx, githubFixture(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := model.CancelReason{Source: model.CancelRunnerLaunch, Detail: `runner launch refused: Failed to install or launch the test runner; Launch prevented due to "prevent launch" assertion`}
+	cancelQueued(t, s, first, refused, testNow)
+	rerun, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(time.Minute))
+	if err != nil || rerun.JobID == first.JobID || rerun.Key != first.Key || getJob(t, s, rerun.JobID).State != model.Queued {
+		t.Fatalf("runner_launch_refused attempt not rerun: %+v %v", rerun, err)
+	}
+	cancelQueued(t, s, rerun, refused, testNow.Add(2*time.Minute))
+	if kept, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(3*time.Minute)); err != nil || kept.JobID != rerun.JobID {
+		t.Fatalf("a rerun that hit runner_launch_refused again was rerun: %+v %v", kept, err)
+	}
+}
+
 // A publication in flight defers the automatic rerun to a later poll without
 // failing ensure.
 func TestGitHubAutomaticRerunWaitsForPublication(t *testing.T) {

@@ -52,17 +52,33 @@ type execution struct {
 }
 
 type logState struct {
-	mu        sync.Mutex
-	size      int64
-	err       error
-	truncated bool
+	mu                  sync.Mutex
+	size                int64
+	err                 error
+	truncated           bool
+	watchingRun         bool
+	runnerLaunchFailed  bool
+	runnerLaunchPrevent bool
 }
 type logWriter struct {
-	state  *logState
-	file   *os.File
-	stream string
-	sink   Sink
-	cancel context.CancelFunc
+	state        *logState
+	file         *os.File
+	stream       string
+	sink         Sink
+	cancel       context.CancelFunc
+	runnerLaunch runnerLaunchStream
+}
+
+func (l *logState) setWatchRun(on bool) {
+	l.mu.Lock()
+	l.watchingRun = on
+	l.mu.Unlock()
+}
+
+func (l *logState) runnerLaunchMatched() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.runnerLaunchFailed && l.runnerLaunchPrevent
 }
 
 func (w *logWriter) Write(data []byte) (int, error) {
@@ -79,6 +95,9 @@ func (w *logWriter) Write(data []byte) (int, error) {
 	}
 	n, err := w.file.Write(data)
 	w.state.size += int64(n)
+	if n > 0 && w.state.watchingRun {
+		w.runnerLaunch.observe(data[:n], &w.state.runnerLaunchFailed, &w.state.runnerLaunchPrevent)
+	}
 	if err == nil && w.sink != nil {
 		for offset := 0; offset < n; {
 			end := min(offset+32<<10, n)
@@ -348,12 +367,15 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		}
 		x.logs.mu.Lock()
 		result.LogsTruncated = x.logs.truncated
-		returned = errors.Join(returned, x.logs.err)
+		logsErr := x.logs.err
+		returned = errors.Join(returned, logsErr)
 		x.logs.mu.Unlock()
+		var collectErr error
 		if x.root != nil {
 			if quietErr == nil && evidenceErr == nil {
-				spent, err := x.collect(finalCtx, archiveCtx)
-				returned = errors.Join(returned, err)
+				var spent time.Duration
+				spent, collectErr = x.collect(finalCtx, archiveCtx)
+				returned = errors.Join(returned, collectErr)
 				uncharge(spent)
 			}
 			returned = errors.Join(returned, x.root.Close())
@@ -412,12 +434,25 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		returned = e.quarantine(errors.Join(returned, quietErr, cleanupErr, residueErr))
 		result.CleanupOK = quietErr == nil && cleanupErr == nil && residueErr == nil && !errors.Is(returned, ErrContamination)
 		e.finishLane(job.ID, alone, deferred, &result)
+		if x.ranRecipe && result.ExitCode != nil && parent.Err() == nil && !job.CancelRequested &&
+			!errors.Is(returned, ErrStalled) &&
+			!errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(returned, context.DeadlineExceeded) &&
+			result.CleanupOK && evidenceErr == nil && collectErr == nil && !result.LogsTruncated && logsErr == nil &&
+			!errors.Is(returned, ErrRecovery) &&
+			classifyRunnerLaunchRefused(job.Request.Kind, *result.ExitCode, x.logs.runnerLaunchMatched(), result.Summary) {
+			returned = fmt.Errorf("%w: %s; %s", ErrRunnerLaunchRefused, runnerLaunchFailedMarker, runnerLaunchPreventedMarker)
+		}
 		switch {
 		case parent.Err() == context.Canceled || job.CancelRequested:
 			result.State = model.Cancelled
 		case errors.Is(returned, ErrStalled):
 			// The worker ended the job itself; the controller records it as
 			// cancelled by the service (protocol.Completion.Stalled).
+			result.State = model.Cancelled
+		case errors.Is(returned, ErrRunnerLaunchRefused):
+			// The simulator refused to launch the XCTest runner; the controller
+			// records it as cancelled by the service
+			// (protocol.Completion.RunnerLaunchRefused).
 			result.State = model.Cancelled
 		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(returned, context.DeadlineExceeded):
 			result.State = model.TimedOut
@@ -604,7 +639,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	}
 	// Only the run command is watched for output: never prepare, which
 	// builds quietly at times, nor the finalization and cleanup.
+	x.logs.setWatchRun(true)
 	returned = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), x.runEnvironment()...)
+	x.logs.setWatchRun(false)
 	if err := stopWatch(); err != nil {
 		// A discovery listing whose cleanup failed or that found
 		// contamination fails the job like one of its own commands

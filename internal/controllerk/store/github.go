@@ -85,11 +85,14 @@ const (
 //     github:<repository id>, never an API principal, so every API cancel of
 //     one is an operator's), or
 //   - stalled (the worker ended it because its run command's output
-//     stopped for its stall limit, #201),
+//     stopped for its stall limit, #201), or
+//   - runner_launch_refused (the worker ended a simulator_ui_test job whose
+//     XCTest runner launch was refused by the simulator with a "prevent
+//     launch" assertion and no other test failures, #237),
 //
-// in both last cases unless the attempt was itself an automatic rerun
-// (automatic): cancelling the service's own rerun, or a rerun that stalls
-// again, keeps the head cancelled.
+// in the last three cases unless the attempt was itself an automatic rerun
+// (automatic): cancelling the service's own rerun, or a rerun that stalls or
+// hits runner-launch refusal again, keeps the head cancelled.
 //
 // Never github (supersession or ineligibility), deadline or log_limit, nor an
 // attempt interrupted without a cancel request (a lost worker or a fenced
@@ -103,7 +106,7 @@ func serviceEnded(job model.Job, automatic bool) bool {
 		return true
 	case model.CancelClient:
 		return job.CancelReason.Principal != job.Principal && !automatic
-	case model.CancelStalled:
+	case model.CancelStalled, model.CancelRunnerLaunch:
 		return !automatic
 	}
 	return false

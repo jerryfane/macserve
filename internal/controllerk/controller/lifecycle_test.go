@@ -321,6 +321,50 @@ func TestStalledCompletionEndsCancelledByService(t *testing.T) {
 	}
 }
 
+// #237: a completion the worker reports as its own end of a simulator_ui_test
+// job whose XCTest runner launch was refused ends cancelled with cancel source
+// runner_launch_refused, which pull mode reruns once, and keeps the reason
+// distinct from an operator's cancel. With its cleanup unconfirmed it fails
+// and fences the epoch, as any such completion does.
+func TestRunnerLaunchRefusedCompletionEndsCancelledByService(t *testing.T) {
+	const reason = `runner launch refused: Failed to install or launch the test runner; Launch prevented due to "prevent launch" assertion`
+	for name, cleanup := range map[string]bool{"confirmed": true, "unconfirmed": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newRuntime(t)
+			lease := f.lease(t, model.SimulatorUITest)
+			result := f.result(t, lease)
+			code := 65
+			result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Cancelled, reason, cleanup, &code
+			if !cleanup {
+				result.State = model.Failed
+			}
+			for _, state := range []model.State{model.Running, model.Finalizing} {
+				if code := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); code != http.StatusNoContent {
+					t.Fatalf("stage %s: %d", state, code)
+				}
+			}
+			completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "runner_launch_refused": true}
+			if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusNoContent {
+				t.Fatalf("completion status %d", status)
+			}
+			job, err := f.db.Get(context.Background(), lease.Job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.CancelReason == nil || job.CancelReason.Source != model.CancelRunnerLaunch || job.CancelReason.Detail != reason {
+				t.Fatalf("cancel reason %+v", job.CancelReason)
+			}
+			want, wantReason := model.Cancelled, reason
+			if !cleanup {
+				want = model.Failed
+			}
+			if job.State != want || job.CleanupOK != cleanup || cleanup && job.Reason != wantReason {
+				t.Fatalf("job %s %q cleanup_ok %v, want %s", job.State, job.Reason, job.CleanupOK, want)
+			}
+		})
+	}
+}
+
 func TestFinalizingHeartbeatsCannotExtendBound(t *testing.T) {
 	f := newRuntime(t)
 	c := f.controller

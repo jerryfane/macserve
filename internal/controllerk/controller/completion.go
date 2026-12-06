@@ -150,6 +150,30 @@ func (c *Controller) stalledJob(ctx context.Context, job model.Job, completion p
 	return err
 }
 
+// runnerLaunchRefusedJob records a completion the worker reports as its own
+// end of a simulator_ui_test job whose XCTest runner launch was refused by
+// the simulator (protocol.Completion.RunnerLaunchRefused) as the
+// controller's cancellation runner_launch_refused before complete judges it:
+// the job ends cancelled by the service, and pull mode reruns its head once
+// (store's serviceEnded; #237). A job already terminal, or already cancelled
+// for another cause, keeps its record.
+func (c *Controller) runnerLaunchRefusedJob(ctx context.Context, job model.Job, completion protocol.Completion) error {
+	if !completion.RunnerLaunchRefused || job.State.Terminal() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if a := c.execution(job.ID); a == nil || !a.offered {
+		return store.ErrLease
+	}
+	current, err := c.options.Store.Get(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	_, err = c.cancelJob(ctx, current, "worker ended the job: runner launch refused", model.CancelReason{Source: model.CancelRunnerLaunch, Detail: completion.Result.Reason}, c.options.Now())
+	return err
+}
+
 func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope) error {
 	ctx, cancel := context.WithTimeout(ctx, c.options.DeliveryTimeout)
 	defer cancel()
@@ -304,6 +328,13 @@ func normalizeCancellation(result *worker.Result, job model.Job, now time.Time) 
 		result.State = model.Cancelled
 		if !strings.HasPrefix(result.Reason, "stalled") {
 			result.Reason = "stalled"
+		}
+		result.Reason, _, _ = strings.Cut(result.Reason, "\n")
+	} else if job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelRunnerLaunch {
+		// The worker's own reason names the runner-launch refusal signature.
+		result.State = model.Cancelled
+		if !strings.HasPrefix(result.Reason, "runner launch refused") {
+			result.Reason = "runner launch refused"
 		}
 		result.Reason, _, _ = strings.Cut(result.Reason, "\n")
 	} else if job.CancelRequested {
