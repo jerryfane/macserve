@@ -2,7 +2,9 @@ package worker
 
 import (
 	"bytes"
+	"io"
 	"strings"
+	"sync"
 
 	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
@@ -11,30 +13,28 @@ import (
 const (
 	runnerLaunchFailedMarker    = "Failed to install or launch the test runner"
 	runnerLaunchPreventedMarker = `Launch prevented due to "prevent launch" assertion`
+	runnerLaunchOverlap         = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker)) - 1
 )
 
 var (
 	runnerLaunchFailedBytes    = []byte(runnerLaunchFailedMarker)
 	runnerLaunchPreventedBytes = []byte(runnerLaunchPreventedMarker)
-	runnerLaunchOverlap        = max(len(runnerLaunchFailedBytes), len(runnerLaunchPreventedBytes)) - 1
 )
 
-// isRunnerLaunchRefused reports whether a job ended because the iOS simulator
-// refused to launch the XCTest runner app (#237): a simulator_ui_test job
-// whose run command exited non-zero, whose output contains both runner-launch
-// refusal markers, and whose parsed test results contain no failed test other
-// than the runner-launch pseudo node(s).
-func isRunnerLaunchRefused(kind model.Kind, exitCode int, output string, summary *evidence.Summary) bool {
-	hasMarkers := strings.Contains(output, runnerLaunchFailedMarker) && strings.Contains(output, runnerLaunchPreventedMarker)
-	return classifyRunnerLaunchRefused(kind, exitCode, hasMarkers, summary)
-}
-
-func classifyRunnerLaunchRefused(kind model.Kind, exitCode int, hasMarkers bool, summary *evidence.Summary) bool {
-	if kind != model.SimulatorUITest || exitCode == 0 || !hasMarkers {
+// classifyRunnerLaunchRefused reports whether a simulator_ui_test job that
+// ended with an ordinary non-zero exit and both runner-launch refusal markers
+// has test evidence consistent with no failure other than the refused runner
+// launch (#237). A nil summary counts only when noResultBundle proves no
+// results.xcresult was produced, distinct from an extractor failure.
+func classifyRunnerLaunchRefused(kind model.Kind, exitCode int, hasMarkers bool, summary *evidence.Summary, noResultBundle bool) bool {
+	if kind != model.SimulatorUITest || exitCode <= 0 || !hasMarkers {
 		return false
 	}
 	if summary == nil {
-		return true
+		return noResultBundle
+	}
+	if summary.ParseStatus != "parsed" && summary.ParseStatus != "incomplete" {
+		return false
 	}
 	failedSeen := 0
 	for _, c := range summary.Cases {
@@ -46,41 +46,113 @@ func classifyRunnerLaunchRefused(kind model.Kind, exitCode int, hasMarkers bool,
 			return false
 		}
 	}
-	if summary.Failed > 0 && failedSeen == 0 {
+	if summary.Failed != failedSeen {
 		return false
 	}
 	return true
 }
 
-func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
-	if strings.Contains(c.Name, runnerLaunchFailedMarker) {
-		return true
+func isRunnerLaunchDiagnostic(msg string) bool {
+	return strings.Contains(msg, runnerLaunchFailedMarker) || strings.Contains(msg, runnerLaunchPreventedMarker)
+}
+
+func isContainerRollupMessage(c evidence.TestCase, msg string) bool {
+	if c.ID == "" {
+		return false
 	}
-	if c.Container {
+	suffix := " " + c.ID + " failed"
+	if !strings.HasSuffix(msg, suffix) {
+		return false
+	}
+	switch strings.TrimSuffix(msg, suffix) {
+	case "Test Plan", "Unit test bundle", "UI test bundle", "Test Suite", "Device", "Test Plan Configuration", "Arguments":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
+	if !c.Container {
+		if !strings.Contains(c.Name, runnerLaunchFailedMarker) {
+			return false
+		}
 		for _, msg := range c.Failures {
-			if strings.Contains(msg, runnerLaunchFailedMarker) {
-				return true
+			if !isRunnerLaunchDiagnostic(msg) {
+				return false
 			}
 		}
+		return true
 	}
-	return false
+	sawLaunchMarker := false
+	for _, msg := range c.Failures {
+		if strings.Contains(msg, runnerLaunchFailedMarker) {
+			sawLaunchMarker = true
+			continue
+		}
+		if isRunnerLaunchDiagnostic(msg) || isContainerRollupMessage(c, msg) {
+			continue
+		}
+		return false
+	}
+	return sawLaunchMarker
+}
+
+// runnerLaunchScanner tracks whether both runner-launch refusal markers have
+// appeared across wrapped output streams of a simulator_ui_test run command.
+type runnerLaunchScanner struct {
+	mu            sync.Mutex
+	seenFailed    bool
+	seenPrevented bool
+}
+
+func (s *runnerLaunchScanner) wrap(w io.Writer) io.Writer {
+	return &runnerLaunchWriter{dst: w, scanner: s}
+}
+
+func (s *runnerLaunchScanner) matched() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seenFailed && s.seenPrevented
+}
+
+func (s *runnerLaunchScanner) observe(stream *runnerLaunchStream, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stream.observe(data, &s.seenFailed, &s.seenPrevented)
+}
+
+type runnerLaunchWriter struct {
+	dst     io.Writer
+	scanner *runnerLaunchScanner
+	stream  runnerLaunchStream
+}
+
+func (w *runnerLaunchWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.scanner.observe(&w.stream, p[:n])
+	}
+	return n, err
 }
 
 // runnerLaunchStream scans one output stream incrementally for the two
-// runner-launch refusal markers, keeping only a bounded overlap across writes.
+// runner-launch refusal markers, reusing fixed overlap storage across writes.
 type runnerLaunchStream struct {
-	tail []byte
+	tail    [runnerLaunchOverlap]byte
+	tailLen int
+	window  [2 * runnerLaunchOverlap]byte
 }
 
 func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented *bool) {
 	if len(data) == 0 || (*seenFailed && *seenPrevented) {
 		return
 	}
-	if len(s.tail) > 0 {
+	if s.tailLen > 0 {
 		prefixLen := min(len(data), runnerLaunchOverlap)
-		window := make([]byte, 0, len(s.tail)+prefixLen)
-		window = append(window, s.tail...)
-		window = append(window, data[:prefixLen]...)
+		n := copy(s.window[:], s.tail[:s.tailLen])
+		n += copy(s.window[n:], data[:prefixLen])
+		window := s.window[:n]
 		if !*seenFailed && bytes.Contains(window, runnerLaunchFailedBytes) {
 			*seenFailed = true
 		}
@@ -95,16 +167,20 @@ func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented *boo
 		*seenPrevented = true
 	}
 	if *seenFailed && *seenPrevented {
-		s.tail = nil
+		s.tailLen = 0
 		return
 	}
 	if len(data) >= runnerLaunchOverlap {
-		s.tail = append(s.tail[:0], data[len(data)-runnerLaunchOverlap:]...)
+		s.tailLen = copy(s.tail[:], data[len(data)-runnerLaunchOverlap:])
 		return
 	}
-	s.tail = append(s.tail, data...)
-	if len(s.tail) > runnerLaunchOverlap {
-		copy(s.tail, s.tail[len(s.tail)-runnerLaunchOverlap:])
-		s.tail = s.tail[:runnerLaunchOverlap]
+	total := s.tailLen + len(data)
+	if total <= runnerLaunchOverlap {
+		s.tailLen += copy(s.tail[s.tailLen:], data)
+		return
 	}
+	keep := runnerLaunchOverlap - len(data)
+	copy(s.tail[:keep], s.tail[s.tailLen-keep:s.tailLen])
+	copy(s.tail[keep:], data)
+	s.tailLen = runnerLaunchOverlap
 }

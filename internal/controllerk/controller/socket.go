@@ -141,11 +141,7 @@ func (c *Controller) handler() http.Handler {
 			respond(w, r, protocol.CompletionReply{EpochRetired: true}, nil)
 			return
 		}
-		if err := c.stalledJob(r.Context(), job, completion); err != nil {
-			respond(w, r, nil, err)
-			return
-		}
-		if err := c.runnerLaunchRefusedJob(r.Context(), job, completion); err != nil {
+		if err := c.recordWorkerStop(r.Context(), job, completion); err != nil {
 			respond(w, r, nil, err)
 			return
 		}
