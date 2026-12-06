@@ -159,18 +159,24 @@ head, owner-form or repository-form, and `mode=ensure` comments) finds the run's
 `admin_pause` (an administrator's `cancel_active` pause), `worker_admission` (the worker refused the job before it
 ran for a cause of the service's own, such as an ACL census cut short on a loaded host), `stalled` (the worker ended
 the job because its run command's output stopped for the template's stall limit, #201; see `stall_seconds` in
-[configuration.md](configuration.md)), `runner_launch_refused` (a `simulator_ui_test` job whose XCTest runner launch
-was refused by the simulator with a `"prevent launch"` assertion and no other test failures, #237) or `client`
+[configuration.md](configuration.md)) or `client`
 by a principal other than the job's own
 (an operator's `POST /v1/jobs/<id>/cancel`; a GitHub attempt's principal is `github:<repository id>`, so every
 API cancel of one is an operator's), it starts one new attempt in the same logical run, published to the same
-`mac-evidence/<profile>` check. It never reruns an attempt cancelled by GitHub intake (`github`: supersession or
+`mac-evidence/<profile>` check. It also starts one automatic rerun when a `simulator_ui_test` attempt ends `failed`
+with confirmed cleanup and `infra_retry: "runner_launch_refused"` (the simulator refused the XCTest runner launch
+with a `"prevent launch"` assertion or crashed SpringBoard with no other failure, #237), unless that attempt was
+itself an automatic rerun: the job's `failed` state, exit code, reason, logs and signed receipt are never rewritten,
+and if a check publication runs while that rerun is still pending (current eligible run, below the hourly bound), it
+publishes `conclusion: "cancelled"` noting that one automatic rerun follows instead of `conclusion: "failure"`; when
+no rerun is possible (automatic attempt already, hourly bound reached, or run superseded), plain `failure` is
+published. It never reruns an attempt cancelled by GitHub intake (`github`: supersession or
 ineligibility), by its deadline or log limit, an attempt interrupted without a cancel request (lost or fenced
-worker), a failed, timed-out or succeeded attempt (a stalled or runner-launch-refused attempt whose cleanup was not
-confirmed fails), nor an operator-cancelled, stalled or runner-launch-refused attempt that was itself an automatic
-rerun: a rerun that stalls or hits runner-launch refusal again keeps the head
-cancelled. API jobs are never rerun. Automatic reruns are bounded at two per head/profile per hour, separately from requested
-reruns; over the bound, or while the run's publication is in flight, the cancelled attempt stays current and
+worker), a plain failed, timed-out or succeeded attempt (a stalled or hinted attempt whose cleanup was not
+confirmed fails without rerun), nor an operator-cancelled, stalled or hinted attempt that was itself an automatic
+rerun: a rerun that stalls keeps the head cancelled, and a rerun that fails with `infra_retry` stands as failed. API
+jobs are never rerun. Automatic reruns are bounded at two per head/profile per hour, separately from requested
+reruns; over the bound, or while the run's publication is in flight, the current attempt stays current and
 a later poll retries.
 
 A job a draining worker refused before it started (`admission_refused: worker_draining`, #214) does not end its

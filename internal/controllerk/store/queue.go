@@ -495,13 +495,20 @@ func (s *Store) Cancel(ctx context.Context, id, reason string, cause model.Cance
 // dispatch in the same transaction that releases the job's lane; sibling
 // lanes keep their leases until they finish.
 func (s *Store) Finish(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, now time.Time) error {
+	return s.FinishWithInfraRetry(ctx, id, lease, state, result, cleanupOK, reason, "", now)
+}
+
+// FinishWithInfraRetry is Finish with an optional infrastructure retry hint
+// persisted in the same lease-bound transaction. A non-empty hint is valid
+// only for a failed completion whose cleanup was confirmed.
+func (s *Store) FinishWithInfraRetry(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, infraRetry model.InfraRetry, now time.Time) error {
 	if !model.Finalizing.CanTransition(state) || state == model.Succeeded && !cleanupOK {
 		return ErrTransition
 	}
 	if int64(len(result)) > s.options.MaxResultBytes {
 		return ErrResultLimit
 	}
-	if result != nil && !json.Valid(result) || !validReason(reason) || !validTime(now) {
+	if result != nil && !json.Valid(result) || !validReason(reason) || !validTime(now) || !infraRetry.Valid() || (infraRetry != "" && (state != model.Failed || !cleanupOK)) {
 		return ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -524,7 +531,7 @@ func (s *Store) Finish(ctx context.Context, id, lease string, state model.State,
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,result=?,cleanup_ok=?,reason=?,updated_at=?,finished_at=? WHERE id=?", state, []byte(result), cleanupOK, reason, now.UnixNano(), now.UnixNano(), id)
+	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,result=?,cleanup_ok=?,reason=?,infra_retry=?,updated_at=?,finished_at=? WHERE id=?", state, []byte(result), cleanupOK, reason, infraRetry, now.UnixNano(), now.UnixNano(), id)
 	if err != nil {
 		return err
 	}

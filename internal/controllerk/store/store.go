@@ -180,7 +180,7 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // SchemaVersion is the SQLite user_version this build migrates to and the
 // newest it opens.
-const SchemaVersion = 9
+const SchemaVersion = 10
 
 func (s *Store) initialize(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -240,8 +240,20 @@ func (s *Store) initialize(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 10 {
+		if _, err := tx.ExecContext(ctx, infraRetrySchema); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
+
+// A failed job's infrastructure retry hint (for example, runner_launch_refused),
+// persisted in the same lease-bound completion write as its terminal verdict.
+const infraRetrySchema = `
+ALTER TABLE jobs ADD COLUMN infra_retry TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=10;
+`
 
 const schema = `
 CREATE TABLE jobs (
@@ -299,7 +311,7 @@ CREATE TABLE logs (
 PRAGMA user_version=1;
 `
 
-const jobColumns = `id,principal,request,profile,profile_digest,request_digest,state,reason,created_at,updated_at,started_at,finished_at,deadline,worker_epoch,lease_token,cancel_requested,result,cleanup_ok,release_provenance,cancel_reason,IFNULL(lane,0)`
+const jobColumns = `id,principal,request,profile,profile_digest,request_digest,state,reason,created_at,updated_at,started_at,finished_at,deadline,worker_epoch,lease_token,cancel_requested,result,cleanup_ok,release_provenance,cancel_reason,IFNULL(lane,0),infra_retry`
 
 type scanner interface{ Scan(...any) error }
 
@@ -312,7 +324,7 @@ func scanJobSequence(row scanner, sequence *int64) (model.Job, error) {
 	var request, profile, result, provenance, cancelReason []byte
 	var created, updated int64
 	var started, finished, deadline sql.NullInt64
-	dest := []any{sequence, &job.ID, &job.Principal, &request, &profile, &job.ProfileDigest, &job.RequestDigest, &job.State, &job.Reason, &created, &updated, &started, &finished, &deadline, &job.WorkerEpoch, &job.LeaseToken, &job.CancelRequested, &result, &job.CleanupOK, &provenance, &cancelReason, &job.Lane}
+	dest := []any{sequence, &job.ID, &job.Principal, &request, &profile, &job.ProfileDigest, &job.RequestDigest, &job.State, &job.Reason, &created, &updated, &started, &finished, &deadline, &job.WorkerEpoch, &job.LeaseToken, &job.CancelRequested, &result, &job.CleanupOK, &provenance, &cancelReason, &job.Lane, &job.InfraRetry}
 	if sequence == nil {
 		dest = dest[1:]
 	}

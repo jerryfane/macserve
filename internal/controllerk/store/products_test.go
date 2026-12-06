@@ -43,9 +43,12 @@ func TestEnqueueBuildForTestingAdmission(t *testing.T) {
 	}
 }
 
+// undoInfraRetrySchema returns a current database to version 9.
+const undoInfraRetrySchema = "ALTER TABLE jobs DROP COLUMN infra_retry;"
+
 // undoProductsSchema returns a current database to version 8, for tests
 // that emulate an older database.
-const undoProductsSchema = "DROP TABLE products;"
+const undoProductsSchema = undoInfraRetrySchema + "DROP TABLE products;"
 
 // A version 8 database migrates to 9: it gains the empty products ledger,
 // keeps its jobs, and records, re-records and evicts products.
@@ -60,7 +63,7 @@ func TestProductsMigrationFromVersion8(t *testing.T) {
 	s = openStore(t, path, Options{})
 	var version int
 	requireError(t, s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version), nil)
-	if version != SchemaVersion || SchemaVersion != 9 {
+	if version != SchemaVersion {
 		t.Fatalf("user_version = %d, SchemaVersion = %d", version, SchemaVersion)
 	}
 	if got := getJob(t, s, job.ID); got.ID != job.ID {

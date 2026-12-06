@@ -410,11 +410,12 @@ func (p *testParser) containerFailure(n xcresultNode, path string, start int) {
 		// This record is diagnostic only: it cannot satisfy required selections
 		// or the requirement that at least one test actually executed.
 		target = len(p.summary.Cases)
+		rollup := n.Type + " " + path + " failed"
 		p.summary.Cases = append(p.summary.Cases, TestCase{
 			ID: path, Suite: path, Name: n.Name, Outcome: "failed",
-			Attempt: 1, Container: true,
+			Attempt: 1, Container: true, RollupMessage: rollup,
 		})
-		messages = append([]string{n.Type + " " + path + " failed"}, messages...)
+		messages = append([]string{rollup}, messages...)
 	}
 	for _, message := range messages {
 		if !seen[message] {

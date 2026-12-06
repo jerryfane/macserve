@@ -85,14 +85,11 @@ const (
 //     github:<repository id>, never an API principal, so every API cancel of
 //     one is an operator's), or
 //   - stalled (the worker ended it because its run command's output
-//     stopped for its stall limit, #201), or
-//   - runner_launch_refused (the worker ended a simulator_ui_test job whose
-//     XCTest runner launch was refused by the simulator with a "prevent
-//     launch" assertion and no other test failures, #237),
+//     stopped for its stall limit, #201),
 //
-// in the last three cases unless the attempt was itself an automatic rerun
-// (automatic): cancelling the service's own rerun, or a rerun that stalls or
-// hits runner-launch refusal again, keeps the head cancelled.
+// in the last two cases unless the attempt was itself an automatic rerun
+// (automatic): cancelling the service's own rerun, or a rerun that stalls
+// again, keeps the head cancelled.
 //
 // Never github (supersession or ineligibility), deadline or log_limit, nor an
 // attempt interrupted without a cancel request (a lost worker or a fenced
@@ -106,10 +103,50 @@ func serviceEnded(job model.Job, automatic bool) bool {
 		return true
 	case model.CancelClient:
 		return job.CancelReason.Principal != job.Principal && !automatic
-	case model.CancelStalled, model.CancelRunnerLaunch:
+	case model.CancelStalled:
 		return !automatic
 	}
 	return false
+}
+
+// infraRetryEligible reports a failed GitHub attempt whose completion recorded
+// a retryable infrastructure hint (runner_launch_refused) with confirmed
+// cleanup, unless the attempt was itself an automatic rerun: a failed automatic
+// attempt with the hint stands.
+func infraRetryEligible(job model.Job, automatic bool) bool {
+	return job.State == model.Failed && job.CleanupOK && job.InfraRetry == model.InfraRetryRunnerLaunchRefused && !automatic
+}
+
+// GitHubAwaitingInfraRetry reports whether run's current terminal failed attempt
+// has an infrastructure retry hint that pull mode's ensure path will
+// automatically rerun: eligible by infraRetryEligible, still a current eligible
+// run (not superseded), and below the hourly bound of two automatic reruns.
+func (s *Store) GitHubAwaitingInfraRetry(ctx context.Context, run GitHubRun, job model.Job, now time.Time) (bool, error) {
+	if !infraRetryEligible(job, false) {
+		return false, nil
+	}
+	var current int
+	if err := s.db.QueryRowContext(ctx, "SELECT rerun FROM github_attempts WHERE job_id=?", job.ID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !infraRetryEligible(job, current == attemptAutomatic) {
+		return false, nil
+	}
+	var eligible bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_current_runs WHERE repository_id=? AND run_key=? AND eligible=1)", run.RepositoryID, run.Key).Scan(&eligible); err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, nil
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM github_attempts WHERE run_key=? AND rerun=? AND created_at>?", run.Key, attemptAutomatic, now.Add(-time.Hour).UnixNano()).Scan(&count); err != nil {
+		return false, err
+	}
+	return count < 2, nil
 }
 
 // InitializeGitHub is additive for existing private-API stores. The triggers
@@ -306,7 +343,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			create, kind = true, attemptRerun
 		} else if input.Mode == "rebuild" && job.State.Terminal() {
 			create, kind = true, attemptRebuild
-		} else if input.Mode == "ensure" && serviceEnded(job, current == attemptAutomatic) {
+		} else if input.Mode == "ensure" && (serviceEnded(job, current == attemptAutomatic) || infraRetryEligible(job, current == attemptAutomatic)) {
 			create, kind = true, attemptAutomatic
 		}
 	}

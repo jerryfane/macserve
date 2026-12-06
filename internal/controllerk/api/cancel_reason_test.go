@@ -68,3 +68,33 @@ func decodeView(t *testing.T, body []byte) map[string]any {
 	}
 	return view
 }
+
+func TestInfraRetryInJobViewAndList(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	f.submit(t, "with-hint")
+	claimed, err := f.db.Claim(ctx, "api-test", testTime, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.FinishWithInfraRetry(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testTime); err != nil {
+		t.Fatal(err)
+	}
+	plain := f.submit(t, "plain")
+
+	w := perform(f.handler, "GET", "/v1/jobs/"+claimed.ID, testToken, "", "")
+	if w.Code != 200 {
+		t.Fatalf("GET %s: %d %s", claimed.ID, w.Code, w.Body.String())
+	}
+	view := decodeView(t, w.Body.Bytes())
+	if view["state"] != string(model.Failed) || view["infra_retry"] != string(model.InfraRetryRunnerLaunchRefused) {
+		t.Fatalf("job view = %v, want state=failed infra_retry=runner_launch_refused", view)
+	}
+	w = perform(f.handler, "GET", "/v1/jobs/"+plain.ID, testToken, "", "")
+	if _, ok := decodeView(t, w.Body.Bytes())["infra_retry"]; w.Code != 200 || ok {
+		t.Fatalf("plain job unexpectedly carried infra_retry")
+	}
+}

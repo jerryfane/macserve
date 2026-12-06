@@ -17,6 +17,10 @@ type TestCase struct {
 	Attempt         int      `json:"attempt"`
 	// Container marks a failed container diagnostic, not an executed test.
 	Container bool `json:"container,omitempty"`
+	// RollupMessage, when non-empty on a Container record, is the synthetic
+	// roll-up headline the parser prepended to Failures; omitted from JSON so
+	// serialized evidence and receipts are unchanged.
+	RollupMessage string `json:"-"`
 	// Repetition is, in a retry job, an attempt's xcodebuild retry label
 	// (First Run, Retry 1, ...) when the parser found it in a retry sequence
 	// under one parent node with an unambiguous identity; MarkRetries groups

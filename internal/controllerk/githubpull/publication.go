@@ -156,6 +156,17 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		default:
 			input.Conclusion = "failure"
 		}
+		if job.State == model.Failed && job.InfraRetry != "" {
+			awaiting, err := p.options.Store.GitHubAwaitingInfraRetry(ctx, run, job, p.options.Now().UTC())
+			if err != nil {
+				return input, err
+			}
+			if awaiting {
+				input.Conclusion = "cancelled"
+				input.Output.Title = "Mac evidence runner launch refused"
+				input.Output.Summary = "The simulator refused to launch the XCTest runner; one automatic rerun follows."
+			}
+		}
 		var completion struct {
 			Receipt json.RawMessage `json:"receipt"`
 		}

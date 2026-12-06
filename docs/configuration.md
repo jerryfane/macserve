@@ -86,7 +86,7 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   no collected completion have no execution receipt; GitHub reports non-success, never invented evidence.
 - A job whose cancellation was requested carries `cancel_reason` in `GET /v1/jobs/{id}`, the `GET /v1/jobs` list and
   the cancel response: `source` (`client`, `admin_pause`, `deadline`, `host_readiness`, `gate_error`, `log_limit`,
-  `controller_shutdown`, `github`, `worker_admission`, `stalled` or `runner_launch_refused`), `at` (when the request was recorded), `principal` for
+  `controller_shutdown`, `github`, `worker_admission` or `stalled`), `at` (when the request was recorded), `principal` for
   `client` and `admin_pause`, `blockers` (the readiness gate's, e.g. `isolation_unavailable`,
   `host_memory_pressure`) for `host_readiness`, and an optional `detail` of at most 512 bytes (the client or pause
   reason, the gate error, the gate's free and accounted bytes and, apart, the products pool's (`products_bytes`), the
@@ -105,14 +105,16 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   records `stalled` when the worker reports that it ended the job itself because
   the run command's output stopped for the template's stall limit (`stalled` in its completion; see
   `stall_seconds` below); the job then ends `cancelled` with that reason (`stalled: no job output for …`), not
-  `cancellation requested`, or `failed` if its cleanup was not confirmed. It records `runner_launch_refused` when the
-  worker reports that a `simulator_ui_test` job exited non-zero because the simulator refused to launch the XCTest
-  runner with a `"prevent launch"` assertion and no other test failed (`runner_launch_refused` in its completion,
-  #237); the job then ends `cancelled` with that reason (`runner launch refused: …`), keeping its logs and test
-  evidence intact, or `failed` if its cleanup was not confirmed. Only the first request is
+  `cancellation requested`, or `failed` if its cleanup was not confirmed. Only the first request is
   recorded and it survives the job's finish, whose
-  `reason` says only `cancellation requested` (a `stalled` or `runner_launch_refused` job's names its cause). Receipts never carry it and are byte-identical with or without it;
+  `reason` says only `cancellation requested` (a `stalled` job's names its cause). Receipts never carry it and are byte-identical with or without it;
   jobs never cancelled, or cancelled before this field existed (store schema version 6), have none.
+- A failed job whose completion recorded a retryable infrastructure hint carries read-only `infra_retry` in
+  `GET /v1/jobs/{id}` and `GET /v1/jobs` (currently `runner_launch_refused`, persisted in the same lease-bound
+  completion transaction as the terminal failure; store schema version 10). The job keeps its real `failed` state,
+  exit code, error/reason, logs, test evidence and signed failure receipt unchanged; receipts never carry
+  `infra_retry`. Pull mode uses the hint to start at most one automatic rerun (see
+  [receipts-and-github.md](receipts-and-github.md)).
 - `PUT /v1/admin/pause` accepts `{"reason":"benchmark","mode":"drain"}` or `cancel_active`.
   Poll `GET /v1/admin/state` until `quiescent=true` before benchmarking; acceptance of pause is not quiescence.
   `DELETE /v1/admin/pause` clears only manual pause. An optional owner-controlled pause marker also blocks dispatch.

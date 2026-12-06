@@ -3,6 +3,7 @@ package githubpull
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,4 +103,139 @@ func TestOwnerPullModeRerunsServiceCancelledHeadOnSameCheck(t *testing.T) {
 	if _, _, err := rerun(); !errors.Is(err, ErrIneligible) {
 		t.Fatalf("closed pull request: %v", err)
 	}
+}
+
+// #237 redesign: a failed attempt with infra_retry=runner_launch_refused that
+// pull mode will automatically rerun must not publish conclusion=failure before
+// the rerun replaces it; it publishes conclusion=cancelled with a summary
+// explaining that one automatic rerun follows. When the rerun is not possible
+// (already an automatic attempt, hourly bound reached, or run superseded),
+// plain conclusion=failure is published.
+func TestInfraRetryPublication(t *testing.T) {
+	ctx := context.Background()
+	finishWithHint := func(t *testing.T, f *ownerFixture, epoch string) {
+		t.Helper()
+		claimed, err := f.s.Claim(ctx, epoch, f.options.Now(), 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.FinishWithInfraRetry(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("awaiting_rerun_then_automatic_attempt_stands", func(t *testing.T) {
+		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const app = "themartianapp/app"
+		f.remote.install(app, 501, martianID, "themartianapp")
+		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+		f.poll(t)
+		first := f.active(t, 501)[0]
+
+		// First attempt fails with infra_retry: publishing directly before
+		// ensure replaces it must NOT publish conclusion=failure.
+		finishWithHint(t, f, "epoch-1")
+		if err := f.p.publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.remote.mu.Lock()
+		check := f.remote.checks[first.CheckID]
+		f.remote.mu.Unlock()
+		if check.Status != "completed" || check.Conclusion != "cancelled" || !strings.Contains(check.Output.Summary, "automatic rerun follows") {
+			t.Fatalf("awaiting rerun check = %+v, want completed/cancelled with rerun summary", check)
+		}
+
+		// Next poll's ensure admits the automatic rerun; that automatic rerun
+		// also fails with infra_retry -> no further rerun, publishes failure.
+		f.poll(t)
+		rerun := f.active(t, 501)[0]
+		if rerun.JobID == first.JobID {
+			t.Fatalf("expected automatic rerun, still on %s", first.JobID)
+		}
+		finishWithHint(t, f, "epoch-1")
+		f.poll(t)
+		f.remote.mu.Lock()
+		rerunCheck := f.remote.checks[rerun.CheckID]
+		f.remote.mu.Unlock()
+		if rerunCheck.Status != "completed" || rerunCheck.Conclusion != "failure" {
+			t.Fatalf("failed automatic rerun check = %+v, want completed/failure", rerunCheck)
+		}
+	})
+
+	t.Run("superseded_run_publishes_failure", func(t *testing.T) {
+		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const app = "themartianapp/app"
+		f.remote.install(app, 501, martianID, "themartianapp")
+		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+		f.poll(t)
+		first := f.active(t, 501)[0]
+		finishWithHint(t, f, "epoch-1")
+		// Mark the run superseded (no longer in github_current_runs).
+		if err := f.s.MaintainGitHub(ctx, 501, map[string]bool{}, f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.p.publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.remote.mu.Lock()
+		check := f.remote.checks[first.CheckID]
+		f.remote.mu.Unlock()
+		if check.Status != "completed" || check.Conclusion != "failure" {
+			t.Fatalf("superseded check = %+v, want completed/failure", check)
+		}
+	})
+
+	t.Run("hourly_bound_reached_publishes_failure", func(t *testing.T) {
+		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const app = "themartianapp/app"
+		f.remote.install(app, 501, martianID, "themartianapp")
+		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+		f.poll(t)
+		// Spend both hourly automatic reruns via service cancellations.
+		for range 2 {
+			cur := f.active(t, 501)[0]
+			if _, err := f.s.Cancel(ctx, cur.JobID, "host not ready", model.CancelReason{Source: model.CancelHostReadiness, Blockers: []string{"disk"}}, f.options.Now()); err != nil {
+				t.Fatal(err)
+			}
+			f.poll(t)
+		}
+		// Now do a manual owner rerun so the current attempt is NOT automatic,
+		// then fail it with infra_retry while the 2/hour automatic bound is spent.
+		cur := f.active(t, 501)[0]
+		if _, err := f.s.Cancel(ctx, cur.JobID, "client", model.CancelReason{Source: model.CancelGitHub}, f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+		f.poll(t)
+		run, started, err := f.p.Rerun(ctx, 501, app, headSHA('1'), nativeBuild, "", f.options.Now())
+		if err != nil || !started {
+			t.Fatalf("owner rerun: %+v %v %v", run, started, err)
+		}
+		f.poll(t)
+		reloaded, err := f.s.GitHubRun(ctx, run.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finishWithHint(t, f, "epoch-1")
+		if err := f.p.publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.remote.mu.Lock()
+		check := f.remote.checks[reloaded.CheckID]
+		f.remote.mu.Unlock()
+		if check.Status != "completed" || check.Conclusion != "failure" {
+			t.Fatalf("hourly-bound-reached check = %+v, want completed/failure", check)
+		}
+	})
 }

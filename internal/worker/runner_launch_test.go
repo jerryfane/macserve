@@ -26,6 +26,14 @@ BSErrorCodeDescription = RequestDenied;
 Failure Reason: Launch prevented due to "prevent launch" assertion
 ** TEST EXECUTE FAILED **
 `
+	const springBoardCrashLog = `AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler)))
+Error Domain=FBSOpenApplicationServiceErrorDomain Code=5
+BSErrorCodeDescription = InvalidResponse;
+** TEST EXECUTE FAILED **
+`
+	const preventLaunchName = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to "prevent launch" assertion)`
+	const springBoardName = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler))`
+
 	pseudoSummary := &evidence.Summary{
 		ParseStatus: "parsed",
 		Tests:       37,
@@ -33,7 +41,32 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Failed:      1,
 		Cases: []evidence.TestCase{
 			{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
-			{ID: "Suite/Failed to install or launch the test runner", Suite: "Suite", Name: "Failed to install or launch the test runner. (Underlying Error: ...)", Outcome: "failed", Attempt: 1},
+			{ID: "Suite/Failed to install or launch the test runner", Suite: "Suite", Name: preventLaunchName, Outcome: "failed", Attempt: 1},
+		},
+	}
+	springBoardSummary := &evidence.Summary{
+		ParseStatus: "parsed",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{ID: "Suite/runner", Suite: "Suite", Name: springBoardName, Outcome: "failed", Attempt: 1},
+		},
+	}
+	springBoardIncompleteShardSummary := &evidence.Summary{
+		ParseStatus: "incomplete",
+		Tests:       40,
+		Passed:      39,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+			{
+				ID:       "Suite/runner-clone",
+				Suite:    "Suite",
+				Name:     "Failed to install or launch the test runner.",
+				Outcome:  "failed",
+				Attempt:  1,
+				Failures: []string{springBoardName},
+			},
 		},
 	}
 	multiPseudoSummary := &evidence.Summary{
@@ -43,8 +76,16 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Failed:      2,
 		Cases: []evidence.TestCase{
 			{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
-			{ID: "Suite/pseudo1", Suite: "Suite", Name: "Failed to install or launch the test runner (clone 1)", Outcome: "failed", Attempt: 1},
-			{ID: "Suite/pseudo2", Suite: "Suite", Name: "Failed to install or launch the test runner (clone 2)", Outcome: "failed", Attempt: 1},
+			{ID: "Suite/pseudo1", Suite: "Suite", Name: preventLaunchName, Outcome: "failed", Attempt: 1},
+			{ID: "Suite/pseudo2", Suite: "Suite", Name: springBoardName, Outcome: "failed", Attempt: 1},
+		},
+	}
+	genericHeadingOnlySummary := &evidence.Summary{
+		ParseStatus: "parsed",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{ID: "Suite/pseudo", Suite: "Suite", Name: "Failed to install or launch the test runner. (Underlying Error: Code signature verification failed)", Outcome: "failed", Attempt: 1},
 		},
 	}
 	containerPseudoSummary := &evidence.Summary{
@@ -52,7 +93,51 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Tests:       1,
 		Failed:      1,
 		Cases: []evidence.TestCase{
-			{ID: "AppUITests", Suite: "AppUITests", Name: "AppUITests", Outcome: "failed", Attempt: 1, Container: true, Failures: []string{"UI test bundle AppUITests failed", "Failed to install or launch the test runner."}},
+			{
+				ID:            "AppUITests",
+				Suite:         "AppUITests",
+				Name:          "AppUITests",
+				Outcome:       "failed",
+				Attempt:       1,
+				Container:     true,
+				RollupMessage: "UI test bundle AppUITests failed",
+				Failures:      []string{"UI test bundle AppUITests failed", preventLaunchName},
+			},
+		},
+	}
+	containerSpringBoardSummary := &evidence.Summary{
+		ParseStatus: "incomplete",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{
+				ID:            "AppUITests",
+				Suite:         "AppUITests",
+				Name:          "AppUITests",
+				Outcome:       "failed",
+				Attempt:       1,
+				Container:     true,
+				RollupMessage: "UI test bundle AppUITests failed",
+				Failures:      []string{"UI test bundle AppUITests failed", springBoardName},
+			},
+		},
+	}
+	containerWithoutRollupTagSummary := &evidence.Summary{
+		ParseStatus: "incomplete",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{
+				ID:        "AppUITests",
+				Suite:     "AppUITests",
+				Name:      "AppUITests",
+				Outcome:   "failed",
+				Attempt:   1,
+				Container: true,
+				// RollupMessage intentionally empty: arbitrary text resembling a
+				// roll-up must not be ignored without structural marking.
+				Failures: []string{"UI test bundle AppUITests failed", preventLaunchName},
+			},
 		},
 	}
 	containerWithExtraFailureSummary := &evidence.Summary{
@@ -60,7 +145,16 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Tests:       1,
 		Failed:      1,
 		Cases: []evidence.TestCase{
-			{ID: "AppUITests", Suite: "AppUITests", Name: "AppUITests", Outcome: "failed", Attempt: 1, Container: true, Failures: []string{"UI test bundle AppUITests failed", "Failed to install or launch the test runner.", "Uncaught exception in suite teardown"}},
+			{
+				ID:            "AppUITests",
+				Suite:         "AppUITests",
+				Name:          "AppUITests",
+				Outcome:       "failed",
+				Attempt:       1,
+				Container:     true,
+				RollupMessage: "UI test bundle AppUITests failed",
+				Failures:      []string{"UI test bundle AppUITests failed", preventLaunchName, "Uncaught exception in suite teardown"},
+			},
 		},
 	}
 	pseudoWithExtraFailureSummary := &evidence.Summary{
@@ -70,7 +164,37 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Failed:      1,
 		Cases: []evidence.TestCase{
 			{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
-			{ID: "Suite/pseudo", Suite: "Suite", Name: "Failed to install or launch the test runner.", Outcome: "failed", Attempt: 1, Failures: []string{"Uncaught exception in suite teardown"}},
+			{ID: "Suite/pseudo", Suite: "Suite", Name: preventLaunchName, Outcome: "failed", Attempt: 1, Failures: []string{"Uncaught exception in suite teardown"}},
+		},
+	}
+	compoundMessageSummary := &evidence.Summary{
+		ParseStatus: "parsed",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{
+				ID:       "Suite/pseudo",
+				Suite:    "Suite",
+				Name:     "Failed to install or launch the test runner.",
+				Outcome:  "failed",
+				Attempt:  1,
+				Failures: []string{`Launch prevented due to "prevent launch" assertion; Uncaught exception in suite teardown`},
+			},
+		},
+	}
+	compoundSpringBoardSummary := &evidence.Summary{
+		ParseStatus: "parsed",
+		Tests:       1,
+		Failed:      1,
+		Cases: []evidence.TestCase{
+			{
+				ID:       "Suite/pseudo",
+				Suite:    "Suite",
+				Name:     "Failed to install or launch the test runner.",
+				Outcome:  "failed",
+				Attempt:  1,
+				Failures: []string{"The system shell (SpringBoard:42198) probably crashed. Uncaught exception in suite teardown"},
+			},
 		},
 	}
 	invalidSummary := &evidence.Summary{
@@ -85,7 +209,7 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Cases: []evidence.TestCase{
 			{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
 			{ID: "Suite/testRealFail()", Suite: "Suite", Name: "testRealFail()", Outcome: "failed", Attempt: 1, Failures: []string{"assertion failed"}},
-			{ID: "Suite/pseudo", Suite: "Suite", Name: "Failed to install or launch the test runner.", Outcome: "failed", Attempt: 1},
+			{ID: "Suite/pseudo", Suite: "Suite", Name: preventLaunchName, Outcome: "failed", Attempt: 1},
 		},
 	}
 	realFailureAloneSummary := &evidence.Summary{
@@ -93,7 +217,7 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 		Tests:       1,
 		Failed:      1,
 		Cases: []evidence.TestCase{
-			{ID: "Suite/testRealFail()", Suite: "Suite", Name: "testRealFail()", Outcome: "failed", Attempt: 1, Failures: []string{"Failed to install or launch the test runner"}},
+			{ID: "Suite/testRealFail()", Suite: "Suite", Name: "testRealFail()", Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchName}},
 		},
 	}
 	inconsistentSummary := &evidence.Summary{
@@ -129,7 +253,23 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 			want:     true,
 		},
 		{
-			name:     "positive multiple pseudo nodes",
+			name:     "positive springboard crash only runner node failed",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   springBoardCrashLog,
+			summary:  springBoardSummary,
+			want:     true,
+		},
+		{
+			name:     "positive springboard crash incomplete shard after passing tests",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   springBoardCrashLog,
+			summary:  springBoardIncompleteShardSummary,
+			want:     true,
+		},
+		{
+			name:     "positive multiple pseudo nodes across both signatures",
 			kind:     model.SimulatorUITest,
 			exitCode: 65,
 			output:   realLog,
@@ -145,10 +285,27 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 			want:     true,
 		},
 		{
+			name:     "positive container diagnostic springboard crash",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   springBoardCrashLog,
+			summary:  containerSpringBoardSummary,
+			want:     true,
+		},
+		{
 			name:           "positive nil summary when no result bundle was produced",
 			kind:           model.SimulatorUITest,
 			exitCode:       65,
 			output:         realLog,
+			summary:        nil,
+			noResultBundle: true,
+			want:           true,
+		},
+		{
+			name:           "positive nil summary springboard crash no result bundle",
+			kind:           model.SimulatorUITest,
+			exitCode:       65,
+			output:         springBoardCrashLog,
 			summary:        nil,
 			noResultBundle: true,
 			want:           true,
@@ -171,6 +328,22 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 			want:     false,
 		},
 		{
+			name:     "negative generic install-or-launch heading without specific marker",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   realLog,
+			summary:  genericHeadingOnlySummary,
+			want:     false,
+		},
+		{
+			name:     "negative container without structural rollup mark",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   realLog,
+			summary:  containerWithoutRollupTagSummary,
+			want:     false,
+		},
+		{
 			name:     "negative pseudo case with independent suite diagnostic",
 			kind:     model.SimulatorUITest,
 			exitCode: 65,
@@ -187,6 +360,22 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 			want:     false,
 		},
 		{
+			name:     "negative compound prevent-launch failure message",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   realLog,
+			summary:  compoundMessageSummary,
+			want:     false,
+		},
+		{
+			name:     "negative compound springboard failure message",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   springBoardCrashLog,
+			summary:  compoundSpringBoardSummary,
+			want:     false,
+		},
+		{
 			name:     "negative only failed-to-install-or-launch string",
 			kind:     model.SimulatorUITest,
 			exitCode: 65,
@@ -200,6 +389,22 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 			exitCode: 65,
 			output:   `Failure Reason: Launch prevented due to "prevent launch" assertion` + "\n",
 			summary:  pseudoSummary,
+			want:     false,
+		},
+		{
+			name:     "negative only springboard crash without runner launch heading",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   "The system shell (SpringBoard:42198) probably crashed.\n",
+			summary:  springBoardSummary,
+			want:     false,
+		},
+		{
+			name:     "negative springboard crash with non-numeric pid",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   "Failed to install or launch the test runner.\nThe system shell (SpringBoard:abc) probably crashed.\n",
+			summary:  springBoardSummary,
 			want:     false,
 		},
 		{
@@ -277,41 +482,59 @@ Failure Reason: Launch prevented due to "prevent launch" assertion
 
 func TestRunnerLaunchStreamSplitWrites(t *testing.T) {
 	var stdout, stderr runnerLaunchStream
-	var seenFailed, seenPrevented bool
+	var seenFailed, seenPrevented, seenSpringBoard bool
 	msg1 := "prefix " + runnerLaunchFailedMarker + " suffix"
 	for i := 0; i < len(msg1); i++ {
-		stdout.observe([]byte{msg1[i]}, &seenFailed, &seenPrevented)
+		stdout.observe([]byte{msg1[i]}, &seenFailed, &seenPrevented, &seenSpringBoard)
 	}
-	if !seenFailed || seenPrevented {
-		t.Fatalf("after first marker: failed=%v prevented=%v", seenFailed, seenPrevented)
+	if !seenFailed || seenPrevented || seenSpringBoard {
+		t.Fatalf("after first marker: failed=%v prevented=%v springboard=%v", seenFailed, seenPrevented, seenSpringBoard)
 	}
 	msg2 := "stderr " + runnerLaunchPreventedMarker + " end"
 	for i := 0; i < len(msg2); i += 7 {
 		end := min(i+7, len(msg2))
-		stderr.observe([]byte(msg2[i:end]), &seenFailed, &seenPrevented)
+		stderr.observe([]byte(msg2[i:end]), &seenFailed, &seenPrevented, &seenSpringBoard)
 	}
 	if !seenFailed || !seenPrevented {
 		t.Fatalf("after second marker: failed=%v prevented=%v", seenFailed, seenPrevented)
 	}
+
+	var sbStream runnerLaunchStream
+	seenFailed, seenPrevented, seenSpringBoard = true, false, false
+	sbMsg := "Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:98765) probably crashed."
+	for i := 0; i < len(sbMsg); i += 5 {
+		end := min(i+5, len(sbMsg))
+		sbStream.observe([]byte(sbMsg[i:end]), &seenFailed, &seenPrevented, &seenSpringBoard)
+	}
+	if !seenSpringBoard {
+		t.Fatalf("expected split SpringBoard crash marker to match")
+	}
 }
 
-// #237: a simulator_ui_test job whose run command exits non-zero with the
-// runner-launch refusal signature and no real test failures ends cancelled
-// with ErrRunnerLaunchRefused while preserving its logs and test evidence;
-// a real test failure alongside the signature still fails the job normally.
-func TestRunnerLaunchRefusedJobEndsCancelledPreservingEvidence(t *testing.T) {
+// #237 redesign: a simulator_ui_test job whose run command exits non-zero with
+// a runner-launch refusal/SpringBoard-crash signature and no real test failures
+// stays failed with its real exit code, error, logs and test evidence, and sets
+// InfraRetry=runner_launch_refused. A real test failure alongside the signature
+// stays failed with no retry hint.
+func TestRunnerLaunchRefusedJobEndsFailedWithHintPreservingEvidence(t *testing.T) {
 	const (
-		pseudoReport = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: ...)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
-		mixedReport  = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testRealFail()","nodeIdentifier":"AppUITests/Suite/testRealFail()","result":"Failed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: ...)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+		pseudoReport      = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to \"prevent launch\" assertion)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+		springBoardReport = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler))","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+		mixedReport       = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testRealFail()","nodeIdentifier":"AppUITests/Suite/testRealFail()","result":"Failed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to \"prevent launch\" assertion)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+	)
+	const (
+		preventStderr     = "AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.other.uitests.xctrunner.\nFailure Reason: Launch prevented due to \"prevent launch\" assertion\n** TEST EXECUTE FAILED **\n"
+		springBoardStderr = "AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.other.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler)))\n** TEST EXECUTE FAILED **\n"
 	)
 	for _, tc := range []struct {
-		name      string
-		report    string
-		wantState model.State
-		wantErr   bool
+		name     string
+		report   string
+		stderr   string
+		wantHint model.InfraRetry
 	}{
-		{"pseudo failure only", pseudoReport, model.Cancelled, true},
-		{"real failure alongside pseudo", mixedReport, model.Failed, false},
+		{"prevent launch pseudo failure only", pseudoReport, preventStderr, model.InfraRetryRunnerLaunchRefused},
+		{"springboard crash pseudo failure only", springBoardReport, springBoardStderr, model.InfraRetryRunnerLaunchRefused},
+		{"real failure alongside pseudo", mixedReport, preventStderr, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &fakeRunner{tests: tc.report}
@@ -320,8 +543,7 @@ func TestRunnerLaunchRefusedJobEndsCancelledPreservingEvidence(t *testing.T) {
 					if bundle := argValue(c.Args, "-resultBundlePath"); bundle != "" {
 						_ = os.MkdirAll(bundle, 0700)
 					}
-					_, _ = io.WriteString(stderr, "AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.other.uitests.xctrunner.\n")
-					_, _ = io.WriteString(stderr, "Failure Reason: Launch prevented due to \"prevent launch\" assertion\n** TEST EXECUTE FAILED **\n")
+					_, _ = io.WriteString(stderr, tc.stderr)
 					return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
 				}
 				return false, ProcessResult{}, nil
@@ -329,14 +551,17 @@ func TestRunnerLaunchRefusedJobEndsCancelledPreservingEvidence(t *testing.T) {
 			engine := engineFixture(t, runner)
 			source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
 			result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-			if got := errors.Is(err, ErrRunnerLaunchRefused); got != tc.wantErr {
-				t.Fatalf("ErrRunnerLaunchRefused=%v, want %v (state=%s reason=%q err=%v)", got, tc.wantErr, result.State, result.Reason, err)
+			if result.State != model.Failed || !result.CleanupOK {
+				t.Fatalf("state=%s cleanup_ok=%v reason=%q err=%v, want failed with cleanup_ok", result.State, result.CleanupOK, result.Reason, err)
 			}
-			if result.State != tc.wantState || !result.CleanupOK {
-				t.Fatalf("state=%s cleanup_ok=%v reason=%q, want %s", result.State, result.CleanupOK, result.Reason, tc.wantState)
+			if result.ExitCode == nil || *result.ExitCode != 65 {
+				t.Fatalf("exit_code=%v, want 65", result.ExitCode)
 			}
-			if tc.wantErr && !strings.HasPrefix(result.Reason, "runner launch refused:") {
-				t.Fatalf("reason %q does not name runner launch refusal", result.Reason)
+			if err == nil || !strings.Contains(err.Error(), "exit 65") {
+				t.Fatalf("original exit error not preserved: err=%v reason=%q", err, result.Reason)
+			}
+			if result.InfraRetry != tc.wantHint {
+				t.Fatalf("infra_retry=%q, want %q", result.InfraRetry, tc.wantHint)
 			}
 			if result.Summary == nil || result.Summary.Failed == 0 {
 				t.Fatalf("test summary was not preserved: %+v", result.Summary)
@@ -359,8 +584,8 @@ func TestRunnerLaunchRefusedJobEndsCancelledPreservingEvidence(t *testing.T) {
 
 func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 	const (
-		pseudoReport = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: ...)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
-		suiteReport  = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","result":"Failed","children":[{"nodeType":"Test Suite","name":"Suite","result":"Failed","children":[{"nodeType":"Failure Message","name":"Uncaught exception in suite teardown"},{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: ...)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+		pseudoReport = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to \"prevent launch\" assertion)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
+		suiteReport  = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","result":"Failed","children":[{"nodeType":"Test Suite","name":"Suite","result":"Failed","children":[{"nodeType":"Failure Message","name":"Uncaught exception in suite teardown"},{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to \"prevent launch\" assertion)","nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`
 		truncReport  = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"Test Case","name":"testRealFail()","result":"Failed"`
 	)
 	writeMarkers := func(stderr io.Writer) {
@@ -389,8 +614,8 @@ func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 			"Package.resolved": "{\"version\":2}\n",
 		})
 		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-		if result.State != model.Failed || errors.Is(err, ErrRunnerLaunchRefused) {
-			t.Fatalf("got state=%s err=%v, want failed without ErrRunnerLaunchRefused", result.State, err)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
 		}
 		if err == nil || !strings.Contains(err.Error(), "tracked dependency lockfile mutated") {
 			t.Fatalf("expected lockfile mutation error retained, got err=%v reason=%q", err, result.Reason)
@@ -412,8 +637,8 @@ func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 		engine := engineFixture(t, runner)
 		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
 		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-		if result.State != model.Failed || errors.Is(err, ErrRunnerLaunchRefused) {
-			t.Fatalf("got state=%s err=%v, want failed without ErrRunnerLaunchRefused", result.State, err)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
 		}
 		if !errors.Is(err, ErrMemoryLimit) {
 			t.Fatalf("expected ErrMemoryLimit retained, got err=%v reason=%q", err, result.Reason)
@@ -435,8 +660,8 @@ func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 		engine := engineFixture(t, runner)
 		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
 		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-		if result.State != model.Failed || errors.Is(err, ErrRunnerLaunchRefused) {
-			t.Fatalf("got state=%s err=%v, want failed without ErrRunnerLaunchRefused", result.State, err)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
 		}
 		if !errors.Is(err, evidence.ErrInvalidTests) {
 			t.Fatalf("expected ErrInvalidTests retained, got err=%v reason=%q", err, result.Reason)
@@ -461,8 +686,8 @@ func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 		engine := engineFixture(t, runner)
 		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
 		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-		if result.State != model.Failed || errors.Is(err, ErrRunnerLaunchRefused) {
-			t.Fatalf("got state=%s err=%v, want failed without ErrRunnerLaunchRefused", result.State, err)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
 		}
 		if err == nil || !strings.Contains(err.Error(), "xcresulttool crashed") {
 			t.Fatalf("expected extractor error retained, got err=%v reason=%q", err, result.Reason)
@@ -487,14 +712,126 @@ func TestRunnerLaunchRefusedFailureBoundaries(t *testing.T) {
 		engine := engineFixture(t, runner)
 		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
 		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
-		if result.State != model.Failed || errors.Is(err, ErrRunnerLaunchRefused) {
-			t.Fatalf("got state=%s err=%v, want failed without ErrRunnerLaunchRefused", result.State, err)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
 		}
 		if err == nil || !strings.Contains(err.Error(), "test evidence contains failed tests") {
 			t.Fatalf("expected failed tests error retained, got err=%v reason=%q", err, result.Reason)
 		}
 		if result.Summary == nil || result.Summary.Failed != 1 {
 			t.Fatalf("expected summary with 1 failure preserved, got %+v", result.Summary)
+		}
+	})
+}
+
+// Ported review-239 probes: every case stays failed with its original error
+// (never rewritten to cancelled) and sets InfraRetry only when proven.
+func TestReview239Execute(t *testing.T) {
+	const (
+		twoRunnerSigningReport = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","children":[{"nodeType":"Test Suite","name":"Suite","children":[{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to \"prevent launch\" assertion)","nodeIdentifier":"AppUITests/Suite/runner1","result":"Failed"},{"nodeType":"Test Case","name":"Failed to install or launch the test runner. (Underlying Error: Code signature verification failed)","nodeIdentifier":"AppUITests/Suite/runner2","result":"Failed","children":[{"nodeType":"Failure Message","name":"Failed to install or launch the test runner. (Underlying Error: Code signature verification failed)"}]}]}]}]}`
+		compoundFailureReport  = `{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","result":"Failed","children":[{"nodeType":"Test Suite","name":"Suite","result":"Failed","children":[{"nodeType":"Test Case","name":"Failed to install or launch the test runner.","nodeIdentifier":"AppUITests/Suite/runner1","result":"Failed","children":[{"nodeType":"Failure Message","name":"Launch prevented due to \"prevent launch\" assertion; Uncaught exception in suite teardown"}]}]}]}]}`
+	)
+	writeMarkers := func(stderr io.Writer) {
+		_, _ = io.WriteString(stderr, "AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner.\n")
+		_, _ = io.WriteString(stderr, "Failure Reason: Launch prevented due to \"prevent launch\" assertion\n** TEST EXECUTE FAILED **\n")
+	}
+
+	t.Run("another_runner_launch_failed_signing", func(t *testing.T) {
+		runner := &fakeRunner{tests: twoRunnerSigningReport}
+		runner.hook = func(_ context.Context, c Command, _, stderr io.Writer) (bool, ProcessResult, error) {
+			if slices.Contains(c.Args, "test-without-building") {
+				if bundle := argValue(c.Args, "-resultBundlePath"); bundle != "" {
+					_ = os.MkdirAll(bundle, 0700)
+				}
+				writeMarkers(stderr)
+				return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+			}
+			return false, ProcessResult{}, nil
+		}
+		engine := engineFixture(t, runner)
+		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
+		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q reason=%q err=%v, want failed without hint", result.State, result.InfraRetry, result.Reason, err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "test evidence contains failed tests") {
+			t.Fatalf("expected original test failure preserved, got err=%v", err)
+		}
+	})
+
+	t.Run("compound_failure_message", func(t *testing.T) {
+		runner := &fakeRunner{tests: compoundFailureReport}
+		runner.hook = func(_ context.Context, c Command, _, stderr io.Writer) (bool, ProcessResult, error) {
+			if slices.Contains(c.Args, "test-without-building") {
+				if bundle := argValue(c.Args, "-resultBundlePath"); bundle != "" {
+					_ = os.MkdirAll(bundle, 0700)
+				}
+				writeMarkers(stderr)
+				return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+			}
+			return false, ProcessResult{}, nil
+		}
+		engine := engineFixture(t, runner)
+		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
+		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q reason=%q err=%v, want failed without hint", result.State, result.InfraRetry, result.Reason, err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "test evidence contains failed tests") {
+			t.Fatalf("expected original test failure preserved, got err=%v", err)
+		}
+	})
+
+	t.Run("no_bundle_unrelated_extractor_error", func(t *testing.T) {
+		// Bundle absence is decided before invoking xcresulttool (#240), so an
+		// absent bundle never invokes the extractor, stays failed with its
+		// original errors, and records the retry hint.
+		runner := &fakeRunner{}
+		extractorCalled := false
+		runner.hook = func(_ context.Context, c Command, _, stderr io.Writer) (bool, ProcessResult, error) {
+			if slices.Contains(c.Args, "test-without-building") {
+				writeMarkers(stderr)
+				return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+			}
+			if filepath.Base(c.Executable) == "xcresulttool" {
+				extractorCalled = true
+				return true, ProcessResult{ExitCode: 64, CleanupOK: true}, nil
+			}
+			return false, ProcessResult{}, nil
+		}
+		engine := engineFixture(t, runner)
+		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
+		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
+		if result.State != model.Failed || extractorCalled || result.InfraRetry != model.InfraRetryRunnerLaunchRefused {
+			t.Fatalf("got state=%s extractorCalled=%v infra_retry=%q reason=%q err=%v, want failed without extractor call and with hint", result.State, extractorCalled, result.InfraRetry, result.Reason, err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "result bundle missing") {
+			t.Fatalf("expected missing bundle error preserved, got err=%v", err)
+		}
+	})
+
+	t.Run("present_bundle_unrelated_extractor_error", func(t *testing.T) {
+		// When results.xcresult exists, any extractor failure is treated as
+		// not proven: job stays failed with original error and no hint.
+		runner := &fakeRunner{}
+		runner.hook = func(_ context.Context, c Command, _, stderr io.Writer) (bool, ProcessResult, error) {
+			if slices.Contains(c.Args, "test-without-building") {
+				if bundle := argValue(c.Args, "-resultBundlePath"); bundle != "" {
+					_ = os.MkdirAll(bundle, 0700)
+				}
+				writeMarkers(stderr)
+				return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+			}
+			if filepath.Base(c.Executable) == "xcresulttool" {
+				return true, ProcessResult{ExitCode: 64, CleanupOK: true}, nil
+			}
+			return false, ProcessResult{}, nil
+		}
+		engine := engineFixture(t, runner)
+		source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
+		result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
+		if result.State != model.Failed || result.InfraRetry != "" {
+			t.Fatalf("got state=%s infra_retry=%q reason=%q err=%v, want failed without hint", result.State, result.InfraRetry, result.Reason, err)
 		}
 	})
 }
