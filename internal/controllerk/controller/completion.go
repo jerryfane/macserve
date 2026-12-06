@@ -127,38 +127,29 @@ func (c *Controller) drainRefused(ctx context.Context, a *execution, current mod
 	return false, store.ErrLease
 }
 
-// stalledJob records a completion the worker reports as its own end of the
-// job because the run command's output stopped for its stall limit
-// (protocol.Completion.Stalled) as the controller's cancellation stalled
-// before complete judges it: the job ends cancelled by the service, and pull
-// mode reruns its head once (store's serviceEnded; #201). A job already
-// terminal, or already cancelled for another cause, keeps its record.
-func (c *Controller) stalledJob(ctx context.Context, job model.Job, completion protocol.Completion) error {
-	if !completion.Stalled || job.State.Terminal() {
-		return nil
+// workerStopCause resolves the single worker-initiated stop cause from a
+// completion at intake. Stalled takes precedence over RunnerLaunchRefused when
+// both are set.
+func workerStopCause(completion protocol.Completion) (model.CancelSource, string, bool) {
+	switch {
+	case completion.Stalled:
+		return model.CancelStalled, "worker ended the job: stalled", true
+	case completion.RunnerLaunchRefused:
+		return model.CancelRunnerLaunch, "worker ended the job: runner launch refused", true
+	default:
+		return "", "", false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if a := c.execution(job.ID); a == nil || !a.offered {
-		return store.ErrLease
-	}
-	current, err := c.options.Store.Get(ctx, job.ID)
-	if err != nil {
-		return err
-	}
-	_, err = c.cancelJob(ctx, current, "worker ended the job: stalled", model.CancelReason{Source: model.CancelStalled, Detail: completion.Result.Reason}, c.options.Now())
-	return err
 }
 
-// runnerLaunchRefusedJob records a completion the worker reports as its own
-// end of a simulator_ui_test job whose XCTest runner launch was refused by
-// the simulator (protocol.Completion.RunnerLaunchRefused) as the
-// controller's cancellation runner_launch_refused before complete judges it:
-// the job ends cancelled by the service, and pull mode reruns its head once
-// (store's serviceEnded; #237). A job already terminal, or already cancelled
-// for another cause, keeps its record.
-func (c *Controller) runnerLaunchRefusedJob(ctx context.Context, job model.Job, completion protocol.Completion) error {
-	if !completion.RunnerLaunchRefused || job.State.Terminal() {
+// recordWorkerStop records a completion the worker reports as its own end of
+// the job (stalled or runner_launch_refused) as the controller's service
+// cancellation before complete judges it: the job ends cancelled by the
+// service, and pull mode reruns its head once (store's serviceEnded; #201,
+// #237). A job already terminal, or already cancelled for another cause, keeps
+// its record.
+func (c *Controller) recordWorkerStop(ctx context.Context, job model.Job, completion protocol.Completion) error {
+	source, event, ok := workerStopCause(completion)
+	if !ok || job.State.Terminal() {
 		return nil
 	}
 	c.mu.Lock()
@@ -170,7 +161,7 @@ func (c *Controller) runnerLaunchRefusedJob(ctx context.Context, job model.Job, 
 	if err != nil {
 		return err
 	}
-	_, err = c.cancelJob(ctx, current, "worker ended the job: runner launch refused", model.CancelReason{Source: model.CancelRunnerLaunch, Detail: completion.Result.Reason}, c.options.Now())
+	_, err = c.cancelJob(ctx, current, event, model.CancelReason{Source: source, Detail: completion.Result.Reason}, c.options.Now())
 	return err
 }
 
@@ -323,23 +314,30 @@ func normalizeCancellation(result *worker.Result, job model.Job, now time.Time) 
 	if job.Deadline != nil && !now.Before(*job.Deadline) {
 		result.State = model.TimedOut
 		result.Reason = "job deadline exceeded"
-	} else if job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelStalled {
-		// The worker's own reason names the stall limit.
+	} else if prefix, ok := workerStopReasonPrefix(job); ok {
+		// The worker's own reason names the stall limit or runner-launch refusal.
 		result.State = model.Cancelled
-		if !strings.HasPrefix(result.Reason, "stalled") {
-			result.Reason = "stalled"
-		}
-		result.Reason, _, _ = strings.Cut(result.Reason, "\n")
-	} else if job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelRunnerLaunch {
-		// The worker's own reason names the runner-launch refusal signature.
-		result.State = model.Cancelled
-		if !strings.HasPrefix(result.Reason, "runner launch refused") {
-			result.Reason = "runner launch refused"
+		if !strings.HasPrefix(result.Reason, prefix) {
+			result.Reason = prefix
 		}
 		result.Reason, _, _ = strings.Cut(result.Reason, "\n")
 	} else if job.CancelRequested {
 		result.State = model.Cancelled
 		result.Reason = "cancellation requested"
+	}
+}
+
+func workerStopReasonPrefix(job model.Job) (string, bool) {
+	if !job.CancelRequested || job.CancelReason == nil {
+		return "", false
+	}
+	switch job.CancelReason.Source {
+	case model.CancelStalled:
+		return "stalled", true
+	case model.CancelRunnerLaunch:
+		return "runner launch refused", true
+	default:
+		return "", false
 	}
 }
 

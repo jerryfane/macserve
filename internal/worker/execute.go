@@ -29,15 +29,17 @@ import (
 const maxLogBytes = 256 << 20
 
 type execution struct {
-	engine       *Engine
-	job          model.Job
-	result       *Result
-	manifest     manifest
-	workspace    string
-	root         *os.Root
-	sink         Sink
-	evidenceRoot *os.Root
-	ranRecipe    bool
+	engine          *Engine
+	job             model.Job
+	result          *Result
+	manifest        manifest
+	workspace       string
+	root            *os.Root
+	sink            Sink
+	evidenceRoot    *os.Root
+	ranRecipe       bool
+	runOrdinaryExit bool
+	runnerLaunch    *runnerLaunchScanner
 	// archiveSealed records that archiveEvidence wrote an ios_archive job's
 	// sealed archive and signing manifest into the protected evidence root.
 	archiveSealed bool
@@ -52,33 +54,17 @@ type execution struct {
 }
 
 type logState struct {
-	mu                  sync.Mutex
-	size                int64
-	err                 error
-	truncated           bool
-	watchingRun         bool
-	runnerLaunchFailed  bool
-	runnerLaunchPrevent bool
+	mu        sync.Mutex
+	size      int64
+	err       error
+	truncated bool
 }
 type logWriter struct {
-	state        *logState
-	file         *os.File
-	stream       string
-	sink         Sink
-	cancel       context.CancelFunc
-	runnerLaunch runnerLaunchStream
-}
-
-func (l *logState) setWatchRun(on bool) {
-	l.mu.Lock()
-	l.watchingRun = on
-	l.mu.Unlock()
-}
-
-func (l *logState) runnerLaunchMatched() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.runnerLaunchFailed && l.runnerLaunchPrevent
+	state  *logState
+	file   *os.File
+	stream string
+	sink   Sink
+	cancel context.CancelFunc
 }
 
 func (w *logWriter) Write(data []byte) (int, error) {
@@ -95,9 +81,6 @@ func (w *logWriter) Write(data []byte) (int, error) {
 	}
 	n, err := w.file.Write(data)
 	w.state.size += int64(n)
-	if n > 0 && w.state.watchingRun {
-		w.runnerLaunch.observe(data[:n], &w.state.runnerLaunchFailed, &w.state.runnerLaunchPrevent)
-	}
 	if err == nil && w.sink != nil {
 		for offset := 0; offset < n; {
 			end := min(offset+32<<10, n)
@@ -312,6 +295,11 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if err := e.saveManifest(x.manifest); err != nil {
 		return result, err
 	}
+	// otherErr tracks every independent failure outside the run command's
+	// ordinary non-zero exit and valid test-failure evidence, so a runner
+	// launch refusal never masks an independent worker, lockfile, budget,
+	// evidence, or cleanup error.
+	var otherErr error
 	defer func() {
 		finalCtx, finalCancel := context.WithTimeout(context.Background(), e.options.CleanupTimeout)
 		defer func() { finalCancel() }()
@@ -326,7 +314,10 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			finalCtx, finalCancel = context.WithDeadline(context.Background(), deadline.Add(spent))
 		}
 		if sink != nil {
-			returned = errors.Join(returned, sink.Stage(model.Finalizing))
+			if stageErr := sink.Stage(model.Finalizing); stageErr != nil {
+				otherErr = errors.Join(otherErr, stageErr)
+				returned = errors.Join(returned, stageErr)
+			}
 		}
 		// With one lane, or when no other job runs now, this job holds the
 		// whole account until it leaves and ends like a single job;
@@ -338,36 +329,53 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		if watchErr := e.stopDeviceWatch(finalCtx, job.ID, false); watchErr != nil {
 			quietErr = errors.Join(quietErr, e.quarantine(watchErr))
 		}
+		otherErr = errors.Join(otherErr, quietErr)
 		returned = errors.Join(returned, quietErr)
 		var evidenceErr error
 		if quietErr == nil && x.root != nil {
 			evidenceErr = e.workspacePass(finalCtx, job.ID, false, false)
+			otherErr = errors.Join(otherErr, evidenceErr)
 			returned = errors.Join(returned, evidenceErr)
 		}
+		evidenceStatus := testEvidenceInvalid
 		if quietErr == nil && evidenceErr == nil && x.root != nil {
-			returned = errors.Join(returned, x.checkLockfiles(finalCtx))
+			if lockErr := x.checkLockfiles(finalCtx); lockErr != nil {
+				otherErr = errors.Join(otherErr, lockErr)
+				returned = errors.Join(returned, lockErr)
+			}
 			if x.ranRecipe && job.Request.Kind.Tests() {
-				returned = errors.Join(returned, x.testEvidence(finalCtx))
+				var testErr error
+				evidenceStatus, testErr = x.testEvidence(finalCtx)
+				if evidenceStatus == testEvidenceInvalid {
+					otherErr = errors.Join(otherErr, testErr)
+				}
+				returned = errors.Join(returned, testErr)
 			}
 			if x.ranRecipe && (job.Request.Kind == model.IOSArchive || job.Request.BuildForTesting) && returned == nil {
 				var archiveCancel context.CancelFunc
 				archiveCtx, archiveCancel = context.WithTimeout(context.Background(), ArchiveEvidenceTimeout)
 				defer archiveCancel()
 				start := time.Now()
+				var artifactErr error
 				if job.Request.BuildForTesting {
-					returned = errors.Join(returned, x.exportTestProducts(archiveCtx))
+					artifactErr = x.exportTestProducts(archiveCtx)
 				} else {
-					returned = errors.Join(returned, x.archiveEvidence(archiveCtx))
+					artifactErr = x.archiveEvidence(archiveCtx)
 				}
+				otherErr = errors.Join(otherErr, artifactErr)
+				returned = errors.Join(returned, artifactErr)
 				uncharge(time.Since(start))
 			}
 		}
 		if x.stdout != nil {
-			returned = errors.Join(returned, x.stdout.file.Close(), x.stderr.file.Close())
+			closeErr := errors.Join(x.stdout.file.Close(), x.stderr.file.Close())
+			otherErr = errors.Join(otherErr, closeErr)
+			returned = errors.Join(returned, closeErr)
 		}
 		x.logs.mu.Lock()
 		result.LogsTruncated = x.logs.truncated
 		logsErr := x.logs.err
+		otherErr = errors.Join(otherErr, logsErr)
 		returned = errors.Join(returned, logsErr)
 		x.logs.mu.Unlock()
 		var collectErr error
@@ -375,13 +383,20 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			if quietErr == nil && evidenceErr == nil {
 				var spent time.Duration
 				spent, collectErr = x.collect(finalCtx, archiveCtx)
+				otherErr = errors.Join(otherErr, collectErr)
 				returned = errors.Join(returned, collectErr)
 				uncharge(spent)
 			}
-			returned = errors.Join(returned, x.root.Close())
+			if closeErr := x.root.Close(); closeErr != nil {
+				otherErr = errors.Join(otherErr, closeErr)
+				returned = errors.Join(returned, closeErr)
+			}
 		}
 		if x.evidenceRoot != nil {
-			returned = errors.Join(returned, x.evidenceRoot.Close())
+			if closeErr := x.evidenceRoot.Close(); closeErr != nil {
+				otherErr = errors.Join(otherErr, closeErr)
+				returned = errors.Join(returned, closeErr)
+			}
 		}
 		// The final barrier, the account's verification and the workspace
 		// cleanup get at least finalVerificationWindow, however long the
@@ -431,15 +446,18 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		if quietErr == nil && !held {
 			cleanupErr = e.cleanup(finalCtx, &x.manifest)
 		}
+		otherErr = errors.Join(otherErr, quietErr, cleanupErr, residueErr)
 		returned = e.quarantine(errors.Join(returned, quietErr, cleanupErr, residueErr))
 		result.CleanupOK = quietErr == nil && cleanupErr == nil && residueErr == nil && !errors.Is(returned, ErrContamination)
 		e.finishLane(job.ID, alone, deferred, &result)
-		if x.ranRecipe && result.ExitCode != nil && parent.Err() == nil && !job.CancelRequested &&
+		if x.runOrdinaryExit && otherErr == nil && result.ExitCode != nil &&
+			parent.Err() == nil && !job.CancelRequested &&
 			!errors.Is(returned, ErrStalled) &&
 			!errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(returned, context.DeadlineExceeded) &&
-			result.CleanupOK && evidenceErr == nil && collectErr == nil && !result.LogsTruncated && logsErr == nil &&
-			!errors.Is(returned, ErrRecovery) &&
-			classifyRunnerLaunchRefused(job.Request.Kind, *result.ExitCode, x.logs.runnerLaunchMatched(), result.Summary) {
+			result.CleanupOK && !result.LogsTruncated &&
+			!errors.Is(returned, ErrRecovery) && !errors.Is(returned, ErrContamination) &&
+			x.runnerLaunch != nil &&
+			classifyRunnerLaunchRefused(job.Request.Kind, *result.ExitCode, x.runnerLaunch.matched(), result.Summary, evidenceStatus == testEvidenceNoResultBundle) {
 			returned = fmt.Errorf("%w: %s; %s", ErrRunnerLaunchRefused, runnerLaunchFailedMarker, runnerLaunchPreventedMarker)
 		}
 		switch {
@@ -583,10 +601,14 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		<-monitorDone
 		select {
 		case err := <-diskFailure:
+			otherErr = errors.Join(otherErr, err)
 			returned = errors.Join(returned, err)
 		default:
 		}
-		returned = errors.Join(returned, x.budget(e.options.MaxWorkspaceBytes))
+		if err := x.budget(e.options.MaxWorkspaceBytes); err != nil {
+			otherErr = errors.Join(otherErr, err)
+			returned = errors.Join(returned, err)
+		}
 	}()
 	err = x.prepare(prepareCtx)
 	prepareCancel()
@@ -637,16 +659,22 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// The watch is x.manifest's only writer until stopWatch returns.
 		stopWatch = e.watchTestClones(ctx, &x.manifest)
 	}
-	// Only the run command is watched for output: never prepare, which
-	// builds quietly at times, nor the finalization and cleanup.
-	x.logs.setWatchRun(true)
-	returned = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), x.runEnvironment()...)
-	x.logs.setWatchRun(false)
+	// Only a simulator_ui_test run command is scanned for the runner-launch
+	// refusal signature: never prepare, finalization, or other job kinds.
+	runStdout, runStderr := io.Writer(x.stdout), io.Writer(x.stderr)
+	if job.Request.Kind == model.SimulatorUITest {
+		x.runnerLaunch = &runnerLaunchScanner{}
+		runStdout = x.runnerLaunch.wrap(runStdout)
+		runStderr = x.runnerLaunch.wrap(runStderr)
+	}
+	x.runOrdinaryExit, returned = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), runStdout, runStderr, x.runEnvironment()...)
 	if err := stopWatch(); err != nil {
 		// A discovery listing whose cleanup failed or that found
 		// contamination fails the job like one of its own commands
 		// (execution.invoke), with the same quarantine authority.
-		returned = errors.Join(returned, e.quarantine(err))
+		qerr := e.quarantine(err)
+		otherErr = errors.Join(otherErr, qerr)
+		returned = errors.Join(returned, qerr)
 	}
 	return result, returned
 }
@@ -730,7 +758,7 @@ func (x *execution) prepare(ctx context.Context) error {
 		if err := x.flutterStep(ctx, command, false); err != nil {
 			return err
 		}
-		if err := x.recipe(ctx, command, 0); err != nil {
+		if _, err := x.recipe(ctx, command, 0, x.stdout, x.stderr); err != nil {
 			return err
 		}
 		if err := x.budget(x.engine.options.MaxWorkspaceBytes); err != nil {
@@ -744,17 +772,38 @@ func (x *execution) prepare(ctx context.Context) error {
 }
 
 func (x *execution) invoke(ctx context.Context, command Command, stdout, stderr io.Writer) (ProcessResult, error) {
+	result, _, err := x.invokeRaw(ctx, command, stdout, stderr)
+	return result, err
+}
+
+func (x *execution) invokeRaw(ctx context.Context, command Command, stdout, stderr io.Writer) (ProcessResult, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return ProcessResult{}, err
+		return ProcessResult{}, false, err
 	}
-	result, err := x.engine.run(ctx, command, stdout, stderr)
+	result, rawErr := x.engine.run(ctx, command, stdout, stderr)
+	ordinaryNonZero := ordinaryNonZeroExit(ctx, result, rawErr)
+	err := rawErr
 	if !result.CleanupOK {
 		err = errors.Join(err, errors.New("process cleanup was not confirmed"))
 	}
 	if result.ExitCode != 0 || result.Signal != "" {
 		err = errors.Join(err, fmt.Errorf("command failed: exit %d signal %s", result.ExitCode, result.Signal))
 	}
-	return result, x.engine.quarantine(err)
+	err = x.engine.quarantine(err)
+	if errors.Is(err, ErrContamination) || errors.Is(err, ErrRecovery) {
+		ordinaryNonZero = false
+	}
+	return result, ordinaryNonZero, err
+}
+
+// ordinaryNonZeroExit reports whether a command ended with a clean, ordinary
+// non-zero process exit: no signal, no runner/memory/stall/timeout/cleanup
+// error, and no context cancellation.
+func ordinaryNonZeroExit(ctx context.Context, result ProcessResult, rawErr error) bool {
+	if ctx.Err() != nil || !result.CleanupOK || result.ExitCode <= 0 || result.Signal != "" {
+		return false
+	}
+	return rawErr == nil || onlyExitStatus(rawErr, result.ExitCode)
 }
 
 // command is one job command in the workspace with the job environment; a
@@ -769,9 +818,17 @@ func (x *execution) command(executable string, args []string) Command {
 }
 
 func (x *execution) capture(ctx context.Context, executable string, args ...string) ([]byte, error) {
+	out, _, err := x.captureRaw(ctx, executable, args...)
+	return out, err
+}
+
+func (x *execution) captureRaw(ctx context.Context, executable string, args ...string) ([]byte, bool, error) {
 	output := &boundedBuffer{max: evidence.MaxTestsBytes}
-	_, err := x.invoke(ctx, x.command(executable, args), io.MultiWriter(output, x.stdout), x.stderr)
-	return output.Bytes(), errors.Join(err, output.err)
+	_, ordinaryNonZero, err := x.invokeRaw(ctx, x.command(executable, args), io.MultiWriter(output, x.stdout), x.stderr)
+	if output.err != nil {
+		ordinaryNonZero = false
+	}
+	return output.Bytes(), ordinaryNonZero, errors.Join(err, output.err)
 }
 
 // observationProbe runs one fixed observation command as the job, bounded by
@@ -818,8 +875,9 @@ func (x *execution) observe(ctx context.Context) error {
 
 // recipe runs one recipe command in the work directory with the job
 // environment plus env, ended as stalled after stall without output when
-// stall is positive (Command.StallTimeout).
-func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time.Duration, env ...string) error {
+// stall is positive (Command.StallTimeout). It reports whether the command
+// ended with an ordinary non-zero process exit.
+func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time.Duration, stdout, stderr io.Writer, env ...string) (bool, error) {
 	replacement := strings.NewReplacer("${CHECKOUT}", filepath.Join(x.workspace, "checkout"), "${WORKSPACE}", x.workspace, "${DERIVED_DATA}", filepath.Join(x.workspace, "derived-data"), "${RESULT_BUNDLE}", filepath.Join(x.workspace, "results.xcresult"), "${SIMULATOR_ID}", x.manifest.DeviceUDID, "${JOB_ID}", x.job.ID, "${DEVELOPER_DIR}", x.job.Profile.DeveloperDir, "${PRODUCTS}", filepath.Join(x.workspace, profiles.ProductsDir))
 	args := make([]string, len(recipe.Args))
 	for i, arg := range recipe.Args {
@@ -827,7 +885,7 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 	}
 	executable := recipe.Executable
 	if filepath.Base(executable) == "xcode-select" {
-		return errors.New("xcode-select is forbidden")
+		return false, errors.New("xcode-select is forbidden")
 	}
 	isXcode := filepath.Base(executable) == "xcodebuild"
 	xcodeArgs := args
@@ -838,7 +896,7 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 				break
 			}
 			if arg == "xcode-select" {
-				return errors.New("xcode-select is forbidden")
+				return false, errors.New("xcode-select is forbidden")
 			}
 		}
 	}
@@ -852,11 +910,11 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 				testing = true
 			}
 			if arg == "-allowProvisioningUpdates" || arg == "-allowProvisioningDeviceRegistration" || strings.HasPrefix(arg, "-download") {
-				return errors.New("Xcode profile or platform fetching is forbidden")
+				return false, errors.New("Xcode profile or platform fetching is forbidden")
 			}
 			if slices.Contains(forcedXcodeOptions, arg) {
 				if i+1 == len(args) {
-					return errors.New("missing Xcode option value")
+					return false, errors.New("missing Xcode option value")
 				}
 				i++
 				continue
@@ -876,20 +934,20 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 	}
 	work := path.Join("checkout", x.job.Profile.WorkDir)
 	if err := noSymlinkPath(x.root, work); err != nil {
-		return err
+		return false, err
 	}
 	info, err := x.root.Stat(work)
 	if err != nil || !info.IsDir() {
-		return errors.New("recipe working directory does not exist")
+		return false, errors.New("recipe working directory does not exist")
 	}
 	command := x.command(executable, args)
 	command.Env = append(command.Env, env...)
 	command.Dir = filepath.Join(x.workspace, filepath.FromSlash(work))
 	command.StallTimeout = stall
-	outcome, err := x.invoke(ctx, command, x.stdout, x.stderr)
+	outcome, ordinaryNonZero, err := x.invokeRaw(ctx, command, stdout, stderr)
 	x.result.ExitCode = &outcome.ExitCode
 	x.result.Signal = outcome.Signal
-	return err
+	return ordinaryNonZero, err
 }
 
 // forcedXcodeOptions are the xcodebuild options (each with one value) the
@@ -1112,21 +1170,34 @@ func (x *execution) checkLockfiles(ctx context.Context) error {
 	return err
 }
 
-func (x *execution) testEvidence(ctx context.Context) error {
+type testEvidenceStatus int
+
+const (
+	testEvidenceInvalid testEvidenceStatus = iota
+	testEvidenceParsed
+	testEvidenceNoResultBundle
+)
+
+func (x *execution) testEvidence(ctx context.Context) (testEvidenceStatus, error) {
 	tool := filepath.Join(x.job.Profile.DeveloperDir, "usr/bin/xcresulttool")
 	if _, native := x.engine.options.Runner.(*nativeRunner); native {
 		if err := hostguard.ToolchainExecutable(tool, toolchainPolicyUID(x.engine.options.JobUID)); err != nil {
-			return err
+			return testEvidenceInvalid, err
 		}
 	}
-	raw, commandErr := x.capture(ctx, tool, "get", "test-results", "tests", "--schema-version", "0.4.0", "--path", filepath.Join(x.workspace, "results.xcresult"), "--compact")
+	_, statErr := x.root.Lstat("results.xcresult")
+	bundleMissing := errors.Is(statErr, os.ErrNotExist)
+	raw, commandOrdinaryExit, commandErr := x.captureRaw(ctx, tool, "get", "test-results", "tests", "--schema-version", "0.4.0", "--path", filepath.Join(x.workspace, "results.xcresult"), "--compact")
 	// Extraction can load hostile bundle contents; its descendants are subject
 	// to the same barrier before parsing or sealing anything.
 	if err := x.engine.stopWriters(ctx, &x.manifest, x.job.ID); err != nil {
-		return errors.Join(commandErr, err)
+		return testEvidenceInvalid, errors.Join(commandErr, err)
 	}
 	if commandErr != nil {
-		return commandErr
+		if bundleMissing && commandOrdinaryExit {
+			return testEvidenceNoResultBundle, commandErr
+		}
+		return testEvidenceInvalid, commandErr
 	}
 	writeErr := x.writeEvidence("tests.json", raw)
 	summary, parseErr := evidence.ParseTests(raw, x.job.Profile.RequiredTests, x.job.Profile.RetryIterations())
@@ -1135,7 +1206,11 @@ func (x *execution) testEvidence(ctx context.Context) error {
 	if summary.Failed > 0 {
 		failed = errors.New("test evidence contains failed tests")
 	}
-	return errors.Join(writeErr, parseErr, failed)
+	err := errors.Join(writeErr, parseErr, failed)
+	if writeErr != nil || (summary.ParseStatus != "parsed" && summary.ParseStatus != "incomplete") {
+		return testEvidenceInvalid, err
+	}
+	return testEvidenceParsed, err
 }
 
 func (x *execution) writeEvidence(name string, data []byte) error {

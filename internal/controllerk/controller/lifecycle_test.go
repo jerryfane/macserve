@@ -365,6 +365,38 @@ func TestRunnerLaunchRefusedCompletionEndsCancelledByService(t *testing.T) {
 	}
 }
 
+func TestWorkerStopCauseStalledTakesPrecedenceOverRunnerLaunchRefused(t *testing.T) {
+	f := newRuntime(t)
+	lease := f.lease(t, model.SimulatorUITest)
+	result := f.result(t, lease)
+	code := 65
+	result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Cancelled, "stalled after 15m0s without output", true, &code
+	for _, state := range []model.State{model.Running, model.Finalizing} {
+		if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+			t.Fatalf("stage %s: %d", state, status)
+		}
+	}
+	completion := map[string]any{
+		"result":                result,
+		"seal":                  buildseal.Envelope{},
+		"stalled":               true,
+		"runner_launch_refused": true,
+	}
+	if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusNoContent {
+		t.Fatalf("completion status %d", status)
+	}
+	job, err := f.db.Get(context.Background(), lease.Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.CancelReason == nil || job.CancelReason.Source != model.CancelStalled {
+		t.Fatalf("cancel reason %+v, want source %s", job.CancelReason, model.CancelStalled)
+	}
+	if job.State != model.Cancelled || job.Reason != result.Reason {
+		t.Fatalf("job %s %q, want cancelled %q", job.State, job.Reason, result.Reason)
+	}
+}
+
 func TestFinalizingHeartbeatsCannotExtendBound(t *testing.T) {
 	f := newRuntime(t)
 	c := f.controller
