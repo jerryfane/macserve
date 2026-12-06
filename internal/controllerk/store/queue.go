@@ -530,6 +530,10 @@ func (s *Store) Finish(ctx context.Context, id, lease string, state model.State,
 	if err != nil {
 		return err
 	}
+	job.State, job.CleanupOK, job.InfraRetry = state, cleanupOK, infraRetry
+	if err = initInfraRetryDecisionTx(ctx, tx, job, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

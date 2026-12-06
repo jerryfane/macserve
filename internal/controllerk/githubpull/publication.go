@@ -142,15 +142,11 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		input.Output.Title = "Not run: docs/version-only change"
 		input.Output.Summary = run.Skipped
 	} else if job.State.Terminal() {
-		pendingRetry := false
-		if job.State == model.Failed && job.InfraRetry != "" {
-			decision, err := p.options.Store.GitHubInfraRetryDecision(ctx, job.ID)
-			if err != nil {
-				return input, err
-			}
-			pendingRetry = decision == store.InfraRetryDecisionPending
+		decision, err := p.options.Store.GitHubInfraRetryDecision(ctx, job.ID)
+		if err != nil {
+			return input, err
 		}
-		if pendingRetry {
+		if decision == store.InfraRetryDecisionPending {
 			input.Status = "in_progress"
 			input.StartedAt = job.StartedAt
 			input.Output.Title = "Mac evidence runner launch refused"
@@ -302,8 +298,7 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 		return 0, err
 	}
 	if reason != "" {
-		p.skipped(run, reason)
-		return run.CheckID, nil
+		return p.terminalizeRetired(ctx, run, reason)
 	}
 	input, err := p.checkInput(ctx, run)
 	if err != nil {
@@ -349,6 +344,64 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 		input.HeadSHA = ""
 		check, err = p.options.Client.UpdateCheck(ctx, run.Repository, id, input)
 	}
+	if err != nil {
+		return 0, err
+	}
+	if check.ID <= 0 || check.AppID != p.options.Client.AppID() || check.Name != input.Name || check.HeadSHA != run.SHA || check.ExternalID != input.ExternalID {
+		return 0, fmt.Errorf("GitHub check response failed identity verification")
+	}
+	return check.ID, nil
+}
+
+// terminalizeRetired updates an already-published non-terminal check for a
+// retired run (e.g. policy revision bump or supersede) after verifying its
+// check identity, so an in-progress check is never stranded. It never creates
+// a new check for a retired run.
+func (p *Poller) terminalizeRetired(ctx context.Context, run store.GitHubRun, reason string) (int64, error) {
+	policy, ok := p.runPolicy(run)
+	if !ok || (policy.OwnerScoped() && p.discovered[run.RepositoryID] != run.Repository) || (run.CheckID == 0 && run.JobID == "") {
+		p.skipped(run, reason)
+		return run.CheckID, nil
+	}
+	input, err := p.checkInput(ctx, run)
+	if err != nil {
+		return 0, err
+	}
+	if input.Status != "completed" {
+		p.skipped(run, reason)
+		return run.CheckID, nil
+	}
+	var existing githubapi.Check
+	found := false
+	if run.CheckID > 0 {
+		check, err := p.options.Client.Check(ctx, run.Repository, run.CheckID)
+		if err != nil {
+			var remote *githubapi.Error
+			if !errors.As(err, &remote) || remote.Status != 404 {
+				return 0, err
+			}
+		} else if check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID {
+			existing, found = check, true
+		}
+	}
+	if !found && run.JobID != "" {
+		checks, err := p.options.Client.Checks(ctx, run.Repository, run.SHA)
+		if err != nil {
+			return 0, err
+		}
+		for _, check := range checks {
+			if check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID && check.ID > existing.ID {
+				existing, found = check, true
+			}
+		}
+	}
+	if !found || existing.Status == "completed" {
+		p.skipped(run, reason)
+		return run.CheckID, nil
+	}
+	input.Name = existing.Name
+	input.HeadSHA = ""
+	check, err := p.options.Client.UpdateCheck(ctx, run.Repository, existing.ID, input)
 	if err != nil {
 		return 0, err
 	}

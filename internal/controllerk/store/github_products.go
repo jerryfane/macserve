@@ -34,7 +34,7 @@ func (s *Store) GitHubRunDue(ctx context.Context, key string) (bool, error) {
 	if err = s.db.QueryRowContext(ctx, "SELECT rerun,infra_retry_decision FROM github_attempts WHERE job_id=?", jobID).Scan(&current, &decision); err != nil {
 		return false, err
 	}
-	return serviceEnded(job, current == attemptAutomatic) || (decision == string(InfraRetryDecisionPending) && infraRetryEligible(job, current == attemptAutomatic)), nil
+	return serviceEnded(job, current == attemptAutomatic) || decision == string(InfraRetryDecisionPending), nil
 }
 
 // PinnedProducts is the set of test products digests the products pool must

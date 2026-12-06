@@ -435,6 +435,59 @@ func TestReview239RejectedCompletionDoesNotRecordWorkerStop(t *testing.T) {
 	}
 }
 
+// Ported review-241 probe: completion intake must bind runner_launch_refused
+// only to a simulator_ui_test job whose worker-reported state is failed.
+func TestReview241RetryHintIntakeProbe(t *testing.T) {
+	t.Run("non_ui_failed_build", func(t *testing.T) {
+		f := newRuntime(t)
+		lease := f.lease(t, model.Build)
+		result := f.result(t, lease)
+		code := 65
+		result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Failed, "build failed", true, &code
+		for _, state := range []model.State{model.Running, model.Finalizing} {
+			if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+				t.Fatalf("stage %s: %d", state, status)
+			}
+		}
+		completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "infra_retry": model.InfraRetryRunnerLaunchRefused}
+		if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusBadRequest {
+			t.Fatalf("non-UI failed completion with infra_retry status = %d, want 400", status)
+		}
+		job, err := f.db.Get(context.Background(), lease.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.InfraRetry != "" {
+			t.Fatalf("non-UI job persisted infra_retry=%q, want empty", job.InfraRetry)
+		}
+	})
+
+	t.Run("ui_reported_success_downgraded_to_failed", func(t *testing.T) {
+		f := newRuntime(t)
+		lease := f.lease(t, model.SimulatorUITest)
+		result := f.result(t, lease)
+		// Worker reports Succeeded with bad exit code so controller downgrades it to Failed.
+		code := 1
+		result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Succeeded, "", true, &code
+		for _, state := range []model.State{model.Running, model.Finalizing} {
+			if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+				t.Fatalf("stage %s: %d", state, status)
+			}
+		}
+		completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "infra_retry": model.InfraRetryRunnerLaunchRefused}
+		if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusBadRequest {
+			t.Fatalf("reported-success completion with infra_retry status = %d, want 400", status)
+		}
+		job, err := f.db.Get(context.Background(), lease.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.InfraRetry != "" {
+			t.Fatalf("reported-success job persisted infra_retry=%q, want empty", job.InfraRetry)
+		}
+	})
+}
+
 func TestFinalizingHeartbeatsCannotExtendBound(t *testing.T) {
 	f := newRuntime(t)
 	c := f.controller

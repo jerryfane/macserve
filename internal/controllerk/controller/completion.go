@@ -155,6 +155,9 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
 		return store.ErrInvalid
 	}
+	if infraRetry == model.InfraRetryRunnerLaunchRefused && (job.Request.Kind != model.SimulatorUITest || result.State != model.Failed) {
+		return store.ErrInvalid
+	}
 	digest, err := completionDigest(result)
 	if err != nil {
 		return err
