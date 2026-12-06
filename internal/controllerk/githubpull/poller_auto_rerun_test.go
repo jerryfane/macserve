@@ -1,16 +1,24 @@
 package githubpull
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/controllerk/store"
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/githubwire"
 	"github.com/jerryfane/macserve/internal/model"
+	"github.com/jerryfane/macserve/internal/profiles"
+	"github.com/jerryfane/macserve/internal/receipt"
+	"github.com/jerryfane/macserve/internal/worker"
 )
 
 // #119: in pull mode (owner policies read no comments) a head whose attempt
@@ -106,11 +114,14 @@ func TestOwnerPullModeRerunsServiceCancelledHeadOnSameCheck(t *testing.T) {
 	}
 }
 
-// #237 redesign: a failed attempt with infra_retry=runner_launch_refused enters
-// pending until pull mode decides rerun or declined. While pending it publishes
-// in_progress (never completed); decision=rerun publishes the replacement's
-// queued state on the same check; decision=declined (already automatic, hourly
-// bound spent, superseded, or held back) publishes plain completed/failure.
+// #237 redesign: a failed attempt with infra_retry=runner_launch_refused gets
+// one automatic rerun in pull mode without any special publication state.
+// Because each poll cycle runs ensure before publish, an eligible hinted
+// failure moves current_job to the replacement before publish runs, so the
+// check transitions running -> queued (replacement) -> final without ever
+// publishing completed/failure for the first attempt. Ineligible attempts
+// (automatic rerun, quota spent, draft-only, closed/superseded) publish plain
+// completed/failure and are never rerun later.
 func TestInfraRetryPublication(t *testing.T) {
 	ctx := context.Background()
 	finishWithHint := func(t *testing.T, f *ownerFixture, epoch string) {
@@ -127,7 +138,7 @@ func TestInfraRetryPublication(t *testing.T) {
 		}
 	}
 
-	t.Run("awaiting_rerun_then_automatic_attempt_stands", func(t *testing.T) {
+	t.Run("eligible_cycle_transitions_running_to_queued_to_final_without_red", func(t *testing.T) {
 		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 		if err != nil {
 			t.Fatal(err)
@@ -138,22 +149,31 @@ func TestInfraRetryPublication(t *testing.T) {
 		f.poll(t)
 		first := f.active(t, 501)[0]
 
-		// First attempt fails with infra_retry: publishing directly before
-		// ensure decides must publish in_progress (not completed/failure).
-		finishWithHint(t, f, "epoch-1")
-		if err := f.p.publish(ctx); err != nil {
+		// Claim and move to running; publish shows in_progress.
+		claimed, err := f.s.Claim(ctx, "epoch-1", f.options.Now(), 1, false)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Running, "", f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+		f.poll(t)
 		f.remote.mu.Lock()
-		check := f.remote.checks[first.CheckID]
+		runningCheck := f.remote.checks[first.CheckID]
 		f.remote.mu.Unlock()
-		if check.Status != "in_progress" || check.Conclusion != "" || !strings.Contains(check.Output.Summary, "deciding on one automatic rerun") {
-			t.Fatalf("pending rerun check = %+v, want in_progress without conclusion and deciding summary", check)
+		if runningCheck.Status != "in_progress" || runningCheck.Conclusion != "" || runningCheck.ExternalID != first.JobID {
+			t.Fatalf("running check = %+v, want in_progress for %s", runningCheck, first.JobID)
 		}
 
-		// Next poll's ensure admits the automatic rerun on the same check; that
-		// automatic rerun also fails with infra_retry -> immediately declined,
-		// publishes plain completed/failure.
+		// Finish with infra_retry hint, then run a normal poll cycle (ensure
+		// before publish): replacement is admitted on the same check and
+		// published as queued; completed/failure is never published for first.
+		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Running, model.Finalizing, "", f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+			t.Fatal(err)
+		}
 		f.poll(t)
 		rerun := f.active(t, 501)[0]
 		if rerun.JobID == first.JobID || rerun.CheckID != first.CheckID {
@@ -161,17 +181,30 @@ func TestInfraRetryPublication(t *testing.T) {
 		}
 		f.remote.mu.Lock()
 		queuedCheck := f.remote.checks[rerun.CheckID]
+		checkCount := len(f.remote.checks)
 		f.remote.mu.Unlock()
-		if queuedCheck.Status != "queued" || queuedCheck.ExternalID != rerun.JobID {
-			t.Fatalf("rerun queued check = %+v, want queued for %s", queuedCheck, rerun.JobID)
+		if checkCount != 1 || queuedCheck.Status != "queued" || queuedCheck.Conclusion != "" || queuedCheck.ExternalID != rerun.JobID {
+			t.Fatalf("rerun queued check = %+v (%d checks), want 1 queued check for %s", queuedCheck, checkCount, rerun.JobID)
 		}
+
+		// The automatic replacement also fails with the hint -> ineligible for
+		// another rerun; publishes plain completed/failure and stands.
 		finishWithHint(t, f, "epoch-1")
 		f.poll(t)
 		f.remote.mu.Lock()
 		rerunCheck := f.remote.checks[rerun.CheckID]
+		checkCount = len(f.remote.checks)
 		f.remote.mu.Unlock()
-		if rerunCheck.Status != "completed" || rerunCheck.Conclusion != "failure" {
-			t.Fatalf("failed automatic rerun check = %+v, want completed/failure", rerunCheck)
+		if checkCount != 1 || rerunCheck.Status != "completed" || rerunCheck.Conclusion != "failure" {
+			t.Fatalf("failed automatic rerun check = %+v (%d checks), want 1 completed/failure", rerunCheck, checkCount)
+		}
+		f.poll(t)
+		after, err := f.s.GitHubRun(ctx, rerun.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.JobID != rerun.JobID {
+			t.Fatalf("automatic attempt was rerun again: got %s, want %s", after.JobID, rerun.JobID)
 		}
 	})
 
@@ -309,30 +342,21 @@ func TestReview241PublicationBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("closing_after_promise", func(t *testing.T) {
+	t.Run("closing_pr_publishes_failure_and_never_reruns", func(t *testing.T) {
 		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 		if err != nil {
 			t.Fatal(err)
 		}
 		const app = "themartianapp/app"
 		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+		pull := githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}
+		f.pull(app, pull, nativeConfig)
 		f.poll(t)
 		first := f.active(t, 501)[0]
 
 		finishJobWithHint(t, f.s, first.JobID, f.options.Now())
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		beforeClose := f.remote.checks[first.CheckID]
-		f.remote.mu.Unlock()
-		if beforeClose.Status != "in_progress" || beforeClose.Conclusion != "" {
-			t.Fatalf("pending check before close = %+v, want in_progress without conclusion", beforeClose)
-		}
-
-		// Close the PR; reconciliation must decline the pending decision and
-		// enqueue publication so the old check ends as plain failure.
+		// Close the PR before the next poll; reconciliation declines the retry
+		// and publishes plain completed/failure.
 		f.remote.mu.Lock()
 		f.remote.pulls[app] = nil
 		f.remote.mu.Unlock()
@@ -344,8 +368,18 @@ func TestReview241PublicationBoundaries(t *testing.T) {
 		if afterClose.Status != "completed" || afterClose.Conclusion != "failure" {
 			t.Fatalf("closed PR check = %+v, want completed/failure", afterClose)
 		}
-		if strings.Contains(afterClose.Output.Summary, "automatic rerun follows") {
-			t.Fatalf("closed PR check kept stale promise: %+v", afterClose)
+		if dec, err := f.s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != store.InfraRetryDecisionDeclined {
+			t.Fatalf("closed PR decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionDeclined)
+		}
+		// Reopening the PR must not rerun the declined attempt.
+		f.pull(app, pull, nativeConfig)
+		f.poll(t)
+		afterReopen, err := f.s.GitHubRun(ctx, first.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterReopen.JobID != first.JobID {
+			t.Fatalf("reopened PR reran a declined attempt: got %s, want %s", afterReopen.JobID, first.JobID)
 		}
 	})
 
@@ -463,312 +497,236 @@ func TestReview241ExactHeadProbes(t *testing.T) {
 			t.Fatalf("first attempt decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionRerun)
 		}
 	})
-
-	t.Run("policy_revision", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f.poll(t)
-		first := f.active(t, 501)[0]
-
-		finishJobWithHint(t, f.s, first.JobID, f.options.Now())
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		beforeBump := f.remote.checks[first.CheckID]
-		f.remote.mu.Unlock()
-		if beforeBump.Status != "in_progress" || beforeBump.Conclusion != "" {
-			t.Fatalf("pending check before policy bump = %+v, want in_progress without conclusion", beforeBump)
-		}
-
-		// Bump policy revision so the old run is retired and a new run is admitted.
-		bumped := ownerPolicy("themartianapp", martianID)
-		bumped.PolicyRevision = 2
-		opts := f.options
-		opts.Policies = []githubwire.Policy{bumped}
-		f.p, err = New(opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.poll(t)
-
-		if dec, err := f.s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != store.InfraRetryDecisionDeclined {
-			t.Fatalf("retired attempt decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionDeclined)
-		}
-		f.remote.mu.Lock()
-		afterBump := f.remote.checks[first.CheckID]
-		f.remote.mu.Unlock()
-		if afterBump.Status != "completed" || afterBump.Conclusion != "failure" {
-			t.Fatalf("old check stranded after policy revision bump: %+v, want completed/failure", afterBump)
-		}
-	})
 }
 
-func TestReview241DelayedCloseProbe(t *testing.T) {
+func TestIndependent241RetiredPolicyDoesNotGrantSuccess(t *testing.T) {
 	ctx := context.Background()
-	t.Run("closing_after_25_hours", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f.poll(t)
-		first := f.active(t, 501)[0]
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.poll(t)
+	first := f.active(t, 501)[0]
 
-		claimed, err := f.s.Claim(ctx, "epoch-delayed-close", f.options.Now(), 1, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		beforeClose := f.remote.checks[first.CheckID]
-		f.remote.mu.Unlock()
-		if beforeClose.Status != "in_progress" || beforeClose.Conclusion != "" {
-			t.Fatalf("pending check before close = %+v, want in_progress without conclusion", beforeClose)
-		}
-
-		// Advance clock 25 hours, then close the PR. MaintainGitHub must not
-		// prune the terminal publication it just enqueued.
-		f.remote.mu.Lock()
-		f.remote.now = f.remote.now.Add(25 * time.Hour)
-		f.remote.pulls[app] = nil
-		f.remote.mu.Unlock()
-		f.poll(t)
-
-		f.remote.mu.Lock()
-		afterClose := f.remote.checks[first.CheckID]
-		f.remote.mu.Unlock()
-		if afterClose.Status != "completed" || afterClose.Conclusion != "failure" {
-			t.Fatalf("delayed close check = %+v, want completed/failure", afterClose)
-		}
+	claimed, err := f.s.Claim(ctx, "epoch-retired-success", f.options.Now(), 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := *claimed.StartedAt
+	finished := started.Add(10 * time.Second)
+	var repoCfg model.RepoConfig
+	if err := json.Unmarshal([]byte(nativeConfig), &repoCfg); err != nil {
+		t.Fatal(err)
+	}
+	derived, err := profiles.Derive(claimed.Profile, repoCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	result := worker.Result{
+		State:      model.Succeeded,
+		ExitCode:   &zero,
+		CleanupOK:  true,
+		StartedAt:  started,
+		FinishedAt: finished,
+		Source:     worker.Source{Commit: claimed.Request.SHA, Tree: strings.Repeat("b", 40), SHA256: strings.Repeat("c", 64), SizeBytes: 1024},
+		Observation: worker.Observation{
+			Xcode:            claimed.Request.Xcode,
+			SDKVersion:       "26.0",
+			SDKBuild:         "23A100",
+			SwiftVersion:     "Swift 6.2",
+			OSVersion:        "26.0",
+			OSBuild:          "25A100",
+			Architecture:     "arm64",
+			GeneratedDigests: map[string]string{},
+			LockfileDigests:  map[string]string{},
+			Recipe:           &model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: repoCfg, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run},
+		},
+		Commands: []worker.ExecutedCommand{{Executable: derived.Run.Executable, Args: derived.Run.Args, StartedAt: started, FinishedAt: finished.Add(-time.Second), ExitCode: 0}},
+	}
+	for _, name := range []string{"stdout", "stderr"} {
+		result.Artifacts = append(result.Artifacts, evidence.Artifact{ID: name, Name: "evidence/" + name + ".log", MediaType: "text/plain", SizeBytes: 10, SHA256: strings.Repeat("d", 64), ExpiresAt: finished.Add(time.Hour)})
+	}
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	signer, err := receipt.NewSigner(receipt.Options{
+		Root:       filepath.Join(t.TempDir(), "receipts"),
+		KeyID:      "test-key",
+		PrivateKey: key,
+		Service:    receipt.ServiceIdentity{ID: "service", HostID: "host", Version: "1", BinarySHA256: strings.Repeat("e", 64)},
+		Repository: func(context.Context, model.Job) (receipt.Repository, error) {
+			return receipt.Repository{ID: 501, Name: app}, nil
+		},
+		Approval: f.p.Approval,
+		Now:      func() time.Time { return finished.Add(time.Second) },
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer signer.Close()
+	raw, err := signer.Seal(ctx, claimed, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]ed25519.PublicKey{"test-key": key.Public().(ed25519.PublicKey)}
+	verify := func(j model.Job, repositoryID int64, raw json.RawMessage) error {
+		payload, err := receipt.Verify(raw, keys)
+		if err != nil {
+			return err
+		}
+		if payload.JobID != j.ID {
+			return errors.New("wrong receipt job")
+		}
+		return receipt.ValidateSuccess(payload, receipt.Expected{
+			RepositoryID:  501,
+			Repo:          j.Request.Repo,
+			SHA:           j.Request.SHA,
+			Profile:       j.Request.Profile,
+			ProfileDigest: j.ProfileDigest,
+			Kind:          j.Request.Kind,
+			Xcode:         j.Request.Xcode,
+			Simulator:     j.Request.Simulator,
+			RequiredTests: j.Profile.RequiredTests,
+		})
+	}
+	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "collecting", finished); err != nil {
+		t.Fatal(err)
+	}
+	completion := append([]byte(`{"receipt":`), raw...)
+	completion = append(completion, '}')
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, completion, true, "finished", "", finished); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bump policy revision before the revision-1 success is published.
+	bumped := ownerPolicy("themartianapp", martianID)
+	bumped.PolicyRevision = 2
+	opts := f.options
+	opts.Policies = []githubwire.Policy{bumped}
+	opts.VerifyReceipt = verify
+	f.p, err = New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+
+	f.remote.mu.Lock()
+	oldCheck := f.remote.checks[first.CheckID]
+	f.remote.mu.Unlock()
+	if oldCheck.Conclusion == "success" {
+		t.Fatalf("retired revision-1 check turned green after policy bump: %+v", oldCheck)
+	}
 }
 
-// TestInfraRetryDeclineInvariant verifies that every path that transitions a
-// pending infra-retry decision to declined leaves a deliverable terminal update
-// in the outbox and that publishing it terminates the GitHub check.
-func TestInfraRetryDeclineInvariant(t *testing.T) {
+func TestIndependent241RetiredPolicyAfterRetryAdmission(t *testing.T) {
 	ctx := context.Background()
-	setupPending := func(t *testing.T) (*ownerFixture, store.GitHubRun) {
-		t.Helper()
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f.poll(t)
-		run := f.active(t, 501)[0]
-		claimed, err := f.s.Claim(ctx, "epoch-inv", f.options.Now(), 1, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		// Outbox must be empty after delivering the pending in_progress state.
-		if _, err := f.s.NextGitHubPublication(ctx, f.options.Now()); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("outbox not drained after pending publish: %v", err)
-		}
-		return f, run
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	pull := githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}
+	f.pull(app, pull, nativeConfig)
+	f.poll(t)
+	first := f.active(t, 501)[0]
+
+	claimed, err := f.s.Claim(ctx, "epoch-retired-admitted", f.options.Now(), 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Publish the original failure before admission.
+	if err := f.p.publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Admit the automatic retry in the store without publishing the replacement yet.
+	pol := ownerPolicy("themartianapp", martianID)
+	pol.RepositoryID = 501
+	pol.Repository = app
+	adm, err := f.p.admission(pol, pull, nativeBuild, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := f.s.AdmitGitHub(ctx, adm, f.options.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.JobID == first.JobID {
+		t.Fatalf("expected automatic retry admission to replace %s, got %+v", first.JobID, replacement)
 	}
 
-	assertDeliverableAndTerminal := func(t *testing.T, f *ownerFixture, run store.GitHubRun, wantConclusion string) {
-		t.Helper()
-		dec, err := f.s.GitHubInfraRetryDecision(ctx, run.JobID)
-		if err != nil || dec != store.InfraRetryDecisionDeclined {
-			t.Fatalf("decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionDeclined)
-		}
-		// Peek outbox by leasing and releasing immediately so publish() delivers it.
-		pub, err := f.s.NextGitHubPublication(ctx, f.options.Now())
-		if err != nil || pub.Run.Key != run.Key {
-			t.Fatalf("outbox missing deliverable update for %s: %+v %v", run.Key, pub, err)
-		}
-		if err := f.s.FinishGitHubPublication(ctx, pub, pub.Run.CheckID, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		check := f.remote.checks[run.CheckID]
-		f.remote.mu.Unlock()
-		if check.Status != "completed" || check.Conclusion != wantConclusion {
-			t.Fatalf("published check = %+v, want completed/%s", check, wantConclusion)
-		}
+	// Restart under a bumped policy revision before the replacement is published.
+	bumped := ownerPolicy("themartianapp", martianID)
+	bumped.PolicyRevision = 2
+	opts := f.options
+	opts.Policies = []githubwire.Policy{bumped}
+	f.p, err = New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+
+	f.remote.mu.Lock()
+	oldCheck := f.remote.checks[first.CheckID]
+	f.remote.mu.Unlock()
+	if strings.Contains(strings.ToLower(oldCheck.Output.Summary), "deciding") {
+		t.Fatalf("old check stranded with deciding text: %+v", oldCheck)
+	}
+	if oldCheck.Status != "completed" || oldCheck.Conclusion != "failure" {
+		t.Fatalf("old check = %+v, want completed/failure", oldCheck)
+	}
+}
+
+func TestIndependent241DelayedCloseAfterPrune(t *testing.T) {
+	ctx := context.Background()
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.poll(t)
+	first := f.active(t, 501)[0]
+
+	claimed, err := f.s.Claim(ctx, "epoch-delayed-prune", f.options.Now(), 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.publish(ctx); err != nil {
+		t.Fatal(err)
 	}
 
-	t.Run("direct_decline", func(t *testing.T) {
-		f, run := setupPending(t)
-		declined, err := f.s.DeclineGitHubInfraRetry(ctx, run.Key, f.options.Now())
-		if err != nil || !declined {
-			t.Fatalf("DeclineGitHubInfraRetry = %v, %v; want true, nil", declined, err)
-		}
-		assertDeliverableAndTerminal(t, f, run, "failure")
-	})
+	// Advance 91 days so retention prunes the finished job, then close the PR.
+	f.remote.mu.Lock()
+	f.remote.now = f.remote.now.Add(91 * 24 * time.Hour)
+	f.remote.mu.Unlock()
+	if _, err := f.s.Prune(ctx, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.pulls[app] = nil
+	f.remote.mu.Unlock()
+	f.poll(t)
 
-	t.Run("block_run", func(t *testing.T) {
-		f, run := setupPending(t)
-		if err := f.s.BlockGitHub(ctx, run, "policy blocked", f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		assertDeliverableAndTerminal(t, f, run, "action_required")
-	})
-
-	t.Run("maintain_obsolete_after_25h", func(t *testing.T) {
-		f, run := setupPending(t)
-		f.remote.mu.Lock()
-		f.remote.now = f.remote.now.Add(25 * time.Hour)
-		f.remote.mu.Unlock()
-		if err := f.s.MaintainGitHub(ctx, 501, nil, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		assertDeliverableAndTerminal(t, f, run, "failure")
-	})
-
-	t.Run("maintain_policy_revision", func(t *testing.T) {
-		f, run := setupPending(t)
-		bumped := ownerPolicy("themartianapp", martianID)
-		bumped.PolicyRevision = 2
-		opts := f.options
-		opts.Policies = []githubwire.Policy{bumped}
-		var err error
-		f.p, err = New(opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.p.discovered[501] = "themartianapp/app"
-		if err := f.s.MaintainGitHub(ctx, 501, nil, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		beforeCount := len(f.remote.checks)
-		f.remote.mu.Unlock()
-		assertDeliverableAndTerminal(t, f, run, "failure")
-		f.remote.mu.Lock()
-		afterCount := len(f.remote.checks)
-		f.remote.mu.Unlock()
-		if afterCount != beforeCount {
-			t.Fatalf("retired terminalization created a new check: count %d -> %d", beforeCount, afterCount)
-		}
-	})
-
-	t.Run("quota_refusal", func(t *testing.T) {
-		f2, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f2.remote.install(app, 501, martianID, "themartianapp")
-		f2.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f2.poll(t)
-		for range 2 {
-			cur := f2.active(t, 501)[0]
-			if _, err := f2.s.Cancel(ctx, cur.JobID, "host not ready", model.CancelReason{Source: model.CancelHostReadiness, Blockers: []string{"disk"}}, f2.options.Now()); err != nil {
-				t.Fatal(err)
-			}
-			f2.poll(t)
-		}
-		cur := f2.active(t, 501)[0]
-		if _, err := f2.s.Cancel(ctx, cur.JobID, "client", model.CancelReason{Source: model.CancelGitHub}, f2.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		f2.poll(t)
-		rerun, started, err := f2.p.Rerun(ctx, 501, app, headSHA('1'), nativeBuild, "", f2.options.Now())
-		if err != nil || !started {
-			t.Fatalf("owner rerun: %+v %v %v", rerun, started, err)
-		}
-		f2.poll(t)
-		reloaded, err := f2.s.GitHubRun(ctx, rerun.Key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		claimed, err := f2.s.Claim(ctx, "epoch-quota", f2.options.Now(), 1, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f2.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f2.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f2.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f2.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		assertDeliverableAndTerminal(t, f2, reloaded, "failure")
-	})
-
-	t.Run("retired_never_creates_check", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		// Admit via store without publishing any check to GitHub.
-		pol := ownerPolicy("themartianapp", martianID)
-		pol.RepositoryID = 501
-		pol.Repository = app
-		adm, err := f.p.admission(pol, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeBuild, "", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		run, err := f.s.AdmitGitHub(ctx, adm, f.options.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		claimed, err := f.s.Claim(ctx, "epoch-retired-no-create", f.options.Now(), 1, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		// Bump policy revision so run is retired before any check was ever created.
-		bumped := ownerPolicy("themartianapp", martianID)
-		bumped.PolicyRevision = 2
-		opts := f.options
-		opts.Policies = []githubwire.Policy{bumped}
-		f.p, err = New(opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.p.discovered[501] = app
-		if err := f.s.MaintainGitHub(ctx, 501, nil, f.options.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.p.publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.remote.mu.Lock()
-		checkCount := len(f.remote.checks)
-		f.remote.mu.Unlock()
-		if checkCount != 0 {
-			t.Fatalf("retired unpublished run %s created %d check(s), want 0", run.Key, checkCount)
-		}
-	})
+	f.remote.mu.Lock()
+	afterClose := f.remote.checks[first.CheckID]
+	f.remote.mu.Unlock()
+	if afterClose.Status != "completed" || afterClose.Conclusion != "failure" {
+		t.Fatalf("check after prune and close = %+v, want completed/failure", afterClose)
+	}
 }

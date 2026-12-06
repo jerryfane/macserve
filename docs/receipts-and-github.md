@@ -166,11 +166,15 @@ API cancel of one is an operator's), it starts one new attempt in the same logic
 `mac-evidence/<profile>` check. It also starts one automatic rerun when a `simulator_ui_test` attempt ends `failed`
 with confirmed cleanup and `infra_retry: "runner_launch_refused"` (the simulator refused the XCTest runner launch
 with a `"prevent launch"` assertion or crashed SpringBoard with no other failure, #237), unless that attempt was
-itself an automatic rerun: the job's `failed` state, exit code, reason, logs and signed receipt are never rewritten,
-and if a check publication runs while that rerun is still pending (current eligible run, below the hourly bound), it
-publishes `conclusion: "cancelled"` noting that one automatic rerun follows instead of `conclusion: "failure"`; when
-no rerun is possible (automatic attempt already, hourly bound reached, or run superseded), plain `failure` is
-published. It never reruns an attempt cancelled by GitHub intake (`github`: supersession or
+itself an automatic rerun: the job's `failed` state, exit code, reason, logs and signed receipt are never rewritten.
+Publication uses the standard check-run rules without a separate retry state: because each poll cycle runs admission
+before publication, an eligible hinted failure normally moves the run to its replacement attempt before publish runs
+(so the check goes from `in_progress` to `queued` in place without turning red); if publication runs before
+admission (for example when the queue is full or a publication is already in flight), it publishes the plain
+`failure`, and once the replacement is admitted it updates the check as usual. When no rerun is possible (automatic
+attempt already, hourly bound reached, draft holdback, or run closed/superseded), the retry decision is declined
+durably, plain `failure` is published, and no later poll reruns it. It never reruns an attempt cancelled by GitHub
+intake (`github`: supersession or
 ineligibility), by its deadline or log limit, an attempt interrupted without a cancel request (lost or fenced
 worker), a plain failed, timed-out or succeeded attempt (a stalled or hinted attempt whose cleanup was not
 confirmed fails without rerun), nor an operator-cancelled, stalled or hinted attempt that was itself an automatic

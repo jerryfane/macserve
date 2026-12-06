@@ -141,19 +141,15 @@ func (c *Controller) handler() http.Handler {
 			respond(w, r, protocol.CompletionReply{EpochRetired: true}, nil)
 			return
 		}
-		if !completion.InfraRetry.Valid() {
-			respond(w, r, nil, store.ErrInvalid)
+		if err := validateCompletion(job, completion.Result, completion.InfraRetry, completion.Stalled); err != nil {
+			respond(w, r, nil, err)
 			return
 		}
 		if err := c.recordStalled(r.Context(), job, completion); err != nil {
 			respond(w, r, nil, err)
 			return
 		}
-		infraRetry := completion.InfraRetry
-		if completion.Stalled {
-			infraRetry = ""
-		}
-		respond(w, r, nil, c.complete(r.Context(), job, completion.Result, completion.Seal, infraRetry))
+		respond(w, r, nil, c.complete(r.Context(), job, completion.Result, completion.Seal, completion.InfraRetry))
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authenticated, _ := r.Context().Value(peerKey{}).(bool)

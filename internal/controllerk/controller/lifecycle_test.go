@@ -407,6 +407,12 @@ func TestReview239RejectedCompletionDoesNotRecordWorkerStop(t *testing.T) {
 			body["result"] = *r
 			body["infra_retry"] = "bogus_hint"
 		},
+		"stalled_with_succeeded_and_infra_retry": func(r *worker.Result, body map[string]any) {
+			r.State = model.Succeeded
+			body["result"] = *r
+			body["stalled"] = true
+			body["infra_retry"] = model.InfraRetryRunnerLaunchRefused
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRuntime(t)

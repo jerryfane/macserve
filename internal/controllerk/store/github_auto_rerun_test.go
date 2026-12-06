@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,6 +248,58 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	}
 	if kept, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(3*time.Minute)); err != nil || kept.JobID != rerun.JobID {
 		t.Fatalf("a failed automatic rerun with infra_retry was rerun again: %+v %v", kept, err)
+	}
+}
+
+// Concurrent ensure admissions on a pending infra-retry attempt must admit at
+// most one automatic replacement and transition the first attempt to rerun.
+func TestGitHubInfraRetryConcurrentEnsureSingleReplacement(t *testing.T) {
+	ctx := context.Background()
+	s, _ := githubStore(t)
+	first, err := s.AdmitGitHub(ctx, githubFixture(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimJob(t, s, "epoch-concurrent", testNow)
+	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testNow), nil)
+
+	const workers = 6
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]GitHubRun, workers)
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = s.AdmitGitHub(ctx, githubFixture(), testNow.Add(time.Minute))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var replacement string
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d AdmitGitHub error: %v", i, errs[i])
+		}
+		if results[i].JobID == first.JobID {
+			t.Fatalf("worker %d kept original failed attempt %s", i, first.JobID)
+		}
+		if replacement == "" {
+			replacement = results[i].JobID
+		} else if results[i].JobID != replacement {
+			t.Fatalf("concurrent ensure created multiple replacements: %s vs %s", replacement, results[i].JobID)
+		}
+	}
+	var totalAttempts int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM github_attempts WHERE run_key=?", first.Key).Scan(&totalAttempts); err != nil || totalAttempts != 2 {
+		t.Fatalf("attempt count = %d, %v; want 2", totalAttempts, err)
+	}
+	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionRerun {
+		t.Fatalf("first attempt decision = %q, %v; want %q", dec, err, InfraRetryDecisionRerun)
 	}
 }
 

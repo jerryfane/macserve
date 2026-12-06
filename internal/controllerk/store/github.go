@@ -122,12 +122,10 @@ const (
 
 const maxRerunsPerHour = 2
 
-// infraRetryEligible reports a failed GitHub attempt whose completion recorded
-// a retryable infrastructure hint (runner_launch_refused) with confirmed
-// cleanup, unless the attempt was itself an automatic rerun: a failed automatic
-// attempt with the hint stands.
-func infraRetryEligible(job model.Job, automatic bool) bool {
-	return job.State == model.Failed && job.CleanupOK && job.InfraRetry == model.InfraRetryRunnerLaunchRefused && !automatic
+// infraRetryJobEligible reports whether a job's terminal completion carries a
+// retryable infrastructure hint with confirmed cleanup.
+func infraRetryJobEligible(job model.Job) bool {
+	return job.State == model.Failed && job.CleanupOK && job.InfraRetry == model.InfraRetryRunnerLaunchRefused
 }
 
 // rerunQuotaUsedTx counts reruns of kind for runKey within the rolling
@@ -156,7 +154,7 @@ func (s *Store) GitHubInfraRetryDecision(ctx context.Context, jobID string) (Inf
 // the runner_launch_refused hint, using the shared Go eligibility and quota
 // rules. Stores that never ran InitializeGitHub are unaffected.
 func initInfraRetryDecisionTx(ctx context.Context, tx *sql.Tx, job model.Job, now time.Time) error {
-	if job.State != model.Failed || !job.CleanupOK || job.InfraRetry != model.InfraRetryRunnerLaunchRefused {
+	if !infraRetryJobEligible(job) {
 		return nil
 	}
 	var hasGitHub bool
@@ -174,7 +172,7 @@ func initInfraRetryDecisionTx(ctx context.Context, tx *sql.Tx, job model.Job, no
 		return err
 	}
 	decision := InfraRetryDecisionDeclined
-	if infraRetryEligible(job, kind == attemptAutomatic) {
+	if kind != attemptAutomatic {
 		used, err := rerunQuotaUsedTx(ctx, tx, runKey, attemptAutomatic, now)
 		if err != nil {
 			return err
@@ -187,37 +185,20 @@ func initInfraRetryDecisionTx(ctx context.Context, tx *sql.Tx, job model.Job, no
 	return err
 }
 
-// declineInfraRetry atomically transitions a pending attempt to declined and
-// enqueues its terminal publication update stamped at now. Every path that
-// declines a pending infra-retry decision must call this function so a decline
-// can never lose its terminal publication.
-func declineInfraRetry(ctx context.Context, tx *sql.Tx, jobID string, now time.Time) (bool, error) {
-	var runKey string
-	err := tx.QueryRowContext(ctx, "SELECT run_key FROM github_attempts WHERE job_id=? AND infra_retry_decision=?", jobID, string(InfraRetryDecisionPending)).Scan(&runKey)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
+// declineInfraRetry atomically transitions a pending attempt to declined. Every
+// path that declines a pending infra-retry decision calls this function.
+func declineInfraRetry(ctx context.Context, tx *sql.Tx, jobID string) (bool, error) {
 	res, err := tx.ExecContext(ctx, "UPDATE github_attempts SET infra_retry_decision=? WHERE job_id=? AND infra_retry_decision=?", string(InfraRetryDecisionDeclined), jobID, string(InfraRetryDecisionPending))
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return false, err
-	}
-	if err = githubDirty(ctx, tx, runKey, now); err != nil {
-		return false, err
-	}
-	return true, nil
+	return n > 0, err
 }
 
 // DeclineGitHubInfraRetry atomically transitions runKey's current attempt from
-// pending to declined and enqueues a publication update. It reports whether a
-// pending decision was declined.
-func (s *Store) DeclineGitHubInfraRetry(ctx context.Context, runKey string, now time.Time) (bool, error) {
+// pending to declined. It reports whether a pending decision was declined.
+func (s *Store) DeclineGitHubInfraRetry(ctx context.Context, runKey string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -234,7 +215,7 @@ func (s *Store) DeclineGitHubInfraRetry(ctx context.Context, runKey string, now 
 	if err != nil {
 		return false, err
 	}
-	declined, err := declineInfraRetry(ctx, tx, jobID, now)
+	declined, err := declineInfraRetry(ctx, tx, jobID)
 	if err != nil || !declined {
 		return false, err
 	}
@@ -275,20 +256,6 @@ func (s *Store) InitializeGitHub(ctx context.Context) error {
 			return err
 		}
 	}
-	// Outbox entries track when publication was requested so delayed declines
-	// are not prematurely pruned against an older job finish timestamp.
-	var hasOutboxUpdated bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('github_outbox') WHERE name='updated_at')").Scan(&hasOutboxUpdated); err != nil {
-		return err
-	}
-	if !hasOutboxUpdated {
-		if _, err = tx.ExecContext(ctx, "ALTER TABLE github_outbox ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.ExecContext(ctx, githubJobPublicationTrigger); err != nil {
-		return err
-	}
 	// A waiting run's check names its producer's current job: each new job
 	// of the producer run republishes it.
 	if _, err = tx.ExecContext(ctx, githubAwaitsTrigger); err != nil {
@@ -327,8 +294,7 @@ CREATE TABLE IF NOT EXISTS github_run_pulls (
 CREATE TABLE IF NOT EXISTS github_outbox (
  run_key TEXT PRIMARY KEY REFERENCES github_runs(run_key), generation INTEGER NOT NULL DEFAULT 1,
  next_at INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
- lease_token TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0,
- updated_at INTEGER NOT NULL DEFAULT 0
+ lease_token TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS github_cursors (
  repository_id INTEGER PRIMARY KEY, etag TEXT NOT NULL, full_at INTEGER NOT NULL,
@@ -348,15 +314,11 @@ CREATE TABLE IF NOT EXISTS github_observed_heads (
  eligible INTEGER NOT NULL, observed_at INTEGER NOT NULL,
  PRIMARY KEY(repository_id,pull_request,sha)
 );
-`
-
-const githubJobPublicationTrigger = `
-DROP TRIGGER IF EXISTS github_job_publication;
-CREATE TRIGGER github_job_publication AFTER UPDATE OF state,result,cancel_requested ON jobs
+CREATE TRIGGER IF NOT EXISTS github_job_publication AFTER UPDATE OF state,result,cancel_requested ON jobs
 BEGIN
- INSERT INTO github_outbox(run_key,updated_at)
- SELECT run_key,NEW.updated_at FROM github_runs WHERE current_job=NEW.id
- ON CONFLICT(run_key) DO UPDATE SET generation=generation+1, updated_at=MAX(updated_at, excluded.updated_at);
+ INSERT INTO github_outbox(run_key)
+ SELECT run_key FROM github_runs WHERE current_job=NEW.id
+ ON CONFLICT(run_key) DO UPDATE SET generation=generation+1;
 END;
 `
 
@@ -387,12 +349,8 @@ func scanGitHubRun(row scanner) (GitHubRun, error) {
 	return run, err
 }
 
-func githubDirty(ctx context.Context, tx *sql.Tx, key string, now time.Time) error {
-	var ts int64
-	if !now.IsZero() {
-		ts = now.UnixNano()
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key,updated_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET generation=generation+1, updated_at=MAX(updated_at, excluded.updated_at)`, key, ts)
+func githubDirty(ctx context.Context, tx *sql.Tx, key string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key) VALUES(?) ON CONFLICT(run_key) DO UPDATE SET generation=generation+1`, key)
 	return err
 }
 
@@ -508,7 +466,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			// the quota refusal is final so a later poll never reruns it.
 			create, kind = false, attemptInitial
 			if pendingInfraRetry {
-				if _, err = declineInfraRetry(ctx, tx, prevJobID, now); err != nil {
+				if _, err = declineInfraRetry(ctx, tx, prevJobID); err != nil {
 					return GitHubRun{}, err
 				}
 			}
@@ -530,7 +488,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 		}
 		job, _, err := s.enqueueTx(ctx, tx, fmt.Sprintf("github:%d", r.RepositoryID), attempt, input.Admission, now)
 		if errors.Is(err, ErrFull) && r.JobID == "" && input.Mode == "ensure" && input.Request == nil {
-			return GitHubRun{}, awaitQueueTx(ctx, tx, r, found, input.PullRequest, now)
+			return GitHubRun{}, awaitQueueTx(ctx, tx, r, found, input.PullRequest)
 		}
 		if err != nil {
 			return GitHubRun{}, err
@@ -541,7 +499,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 					return GitHubRun{}, err
 				}
 			} else {
-				if _, err = declineInfraRetry(ctx, tx, prevJobID, now); err != nil {
+				if _, err = declineInfraRetry(ctx, tx, prevJobID); err != nil {
 					return GitHubRun{}, err
 				}
 			}
@@ -569,7 +527,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 		}
 	}
 	if dirty {
-		if err = githubDirty(ctx, tx, r.Key, now); err != nil {
+		if err = githubDirty(ctx, tx, r.Key); err != nil {
 			return GitHubRun{}, err
 		}
 	}
@@ -585,7 +543,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 // change from blocked, skipped or awaiting a producer is publication work,
 // so a run that keeps waiting is not republished every poll. The queue
 // expiry enqueueTx applied commits too.
-func awaitQueueTx(ctx context.Context, tx *sql.Tx, r GitHubRun, found bool, pull int, now time.Time) error {
+func awaitQueueTx(ctx context.Context, tx *sql.Tx, r GitHubRun, found bool, pull int) error {
 	changed := !found || r.Blocked != "" || r.Skipped != "" || r.Awaits != ""
 	if found && changed {
 		if _, err := tx.ExecContext(ctx, "UPDATE github_runs SET blocked='',skipped='',awaits='' WHERE run_key=?", r.Key); err != nil {
@@ -596,7 +554,7 @@ func awaitQueueTx(ctx context.Context, tx *sql.Tx, r GitHubRun, found bool, pull
 		return err
 	}
 	if changed {
-		if err := githubDirty(ctx, tx, r.Key, now); err != nil {
+		if err := githubDirty(ctx, tx, r.Key); err != nil {
 			return err
 		}
 	}
@@ -652,7 +610,7 @@ func (s *Store) AwaitGitHub(ctx context.Context, r GitHubRun, awaits string, pul
 		return err
 	}
 	if changed {
-		if err = githubDirty(ctx, tx, r.Key, now); err != nil {
+		if err = githubDirty(ctx, tx, r.Key); err != nil {
 			return err
 		}
 	}
@@ -835,7 +793,7 @@ func (s *Store) BlockGitHub(ctx context.Context, r GitHubRun, reason string, now
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE github_runs SET blocked=?,skipped='',awaits='' WHERE run_key=?", reason, r.Key)
 		if err == nil && old.JobID != "" {
-			if _, err = declineInfraRetry(ctx, tx, old.JobID, now); err == nil {
+			if _, err = declineInfraRetry(ctx, tx, old.JobID); err == nil {
 				cancelled, err = getTx(ctx, tx, old.JobID)
 				if err == nil {
 					err = cancelTx(ctx, tx, cancelled, reason, model.CancelReason{Source: model.CancelGitHub, Detail: reason}, now)
@@ -846,7 +804,7 @@ func (s *Store) BlockGitHub(ctx context.Context, r GitHubRun, reason string, now
 	if err != nil {
 		return err
 	}
-	if err = githubDirty(ctx, tx, r.Key, now); err != nil {
+	if err = githubDirty(ctx, tx, r.Key); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -899,7 +857,7 @@ func (s *Store) SkipGitHub(ctx context.Context, r GitHubRun, pull int, summary s
 		return err
 	}
 	if changed {
-		if err = githubDirty(ctx, tx, r.Key, now); err != nil {
+		if err = githubDirty(ctx, tx, r.Key); err != nil {
 			return err
 		}
 	}
@@ -1108,7 +1066,7 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 		if !publishable(run) {
 			continue
 		}
-		if err = githubDirty(ctx, tx, run.Key, time.Time{}); err != nil {
+		if err = githubDirty(ctx, tx, run.Key); err != nil {
 			return nil, err
 		}
 		keys = append(keys, run.Key)
@@ -1119,7 +1077,7 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 // MaintainGitHub replaces the current-head snapshot (key to eligibility) and retires obsolete work.
 // Active jobs, live publisher leases, and provenance for retained jobs survive.
 // Jobless blocked heads have no audit correlations and are retired immediately;
-// obsolete terminal publications get 24 hours from their publication request to drain before being retired.
+// obsolete terminal publications get 24 hours to drain before being retired.
 func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map[string]bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1135,8 +1093,7 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 		}
 	}
 	// Decline any pending infra-retry decision on runs that are no longer
-	// current or eligible (superseded, closed, policy-removed, or blocked)
-	// and enqueue publication so their check ends as a plain failure.
+	// current or eligible (superseded, closed, policy-removed, or blocked).
 	pendingRows, err := tx.QueryContext(ctx, `SELECT r.current_job
  FROM github_runs r
  JOIN github_attempts a ON a.job_id=r.current_job
@@ -1159,17 +1116,16 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 		return err
 	}
 	for _, jobID := range toDecline {
-		if _, err = declineInfraRetry(ctx, tx, jobID, now); err != nil {
+		if _, err = declineInfraRetry(ctx, tx, jobID); err != nil {
 			return err
 		}
 	}
-	cutoff := now.Add(-24 * time.Hour).UnixNano()
 	obsolete := `repository_id=? AND run_key NOT IN (SELECT run_key FROM github_current_runs WHERE repository_id=?)`
 	if _, err = tx.ExecContext(ctx, `DELETE FROM github_outbox WHERE lease_until<=? AND run_key IN
  (SELECT run_key FROM github_runs WHERE `+obsolete+` AND
  (current_job='' OR NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
- OR (github_outbox.updated_at<=? AND current_job IN (SELECT id FROM jobs WHERE state IN (`+terminalStates+`) AND finished_at<=?))))`,
-		now.UnixNano(), repositoryID, repositoryID, cutoff, cutoff); err != nil {
+ OR current_job IN (SELECT id FROM jobs WHERE state IN (`+terminalStates+`) AND finished_at<=?)))`,
+		now.UnixNano(), repositoryID, repositoryID, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err
 	}
 	retired := `SELECT run_key FROM github_runs WHERE ` + obsolete + `

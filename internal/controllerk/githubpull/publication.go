@@ -142,66 +142,55 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		input.Output.Title = "Not run: docs/version-only change"
 		input.Output.Summary = run.Skipped
 	} else if job.State.Terminal() {
-		decision, err := p.options.Store.GitHubInfraRetryDecision(ctx, job.ID)
-		if err != nil {
-			return input, err
+		input.Status = "completed"
+		input.CompletedAt = job.FinishedAt
+		input.Output.Title = "Mac evidence " + string(job.State)
+		input.Output.Summary = "Controller execution is terminal. Only verified signed evidence may report success."
+		switch job.State {
+		case model.Cancelled:
+			input.Conclusion = "cancelled"
+		case model.TimedOut:
+			input.Conclusion = "timed_out"
+		case model.Expired:
+			input.Conclusion = "action_required"
+		default:
+			input.Conclusion = "failure"
 		}
-		if decision == store.InfraRetryDecisionPending {
-			input.Status = "in_progress"
-			input.StartedAt = job.StartedAt
-			input.Output.Title = "Mac evidence runner launch refused"
-			input.Output.Summary = "Runner launch refused; deciding on one automatic rerun."
-		} else {
-			input.Status = "completed"
-			input.CompletedAt = job.FinishedAt
-			input.Output.Title = "Mac evidence " + string(job.State)
-			input.Output.Summary = "Controller execution is terminal. Only verified signed evidence may report success."
-			switch job.State {
-			case model.Cancelled:
-				input.Conclusion = "cancelled"
-			case model.TimedOut:
-				input.Conclusion = "timed_out"
-			case model.Expired:
+		var completion struct {
+			Receipt json.RawMessage `json:"receipt"`
+		}
+		if len(job.Result) > 0 && json.Unmarshal(job.Result, &completion) == nil && len(completion.Receipt) > 0 && len(completion.Receipt) <= 32768 {
+			digest, err := receipt.PublicDigest(completion.Receipt)
+			if err == nil {
+				packet.Receipt = completion.Receipt
+				packet.ReceiptDigest = digest
+			} else {
+				// Never redact or re-sign committed evidence. Legacy full receipts
+				// remain private and need a new execution to publish a compact core.
 				input.Conclusion = "action_required"
-			default:
-				input.Conclusion = "failure"
+				input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
 			}
-			var completion struct {
-				Receipt json.RawMessage `json:"receipt"`
-			}
-			if len(job.Result) > 0 && json.Unmarshal(job.Result, &completion) == nil && len(completion.Receipt) > 0 && len(completion.Receipt) <= 32768 {
-				digest, err := receipt.PublicDigest(completion.Receipt)
-				if err == nil {
-					packet.Receipt = completion.Receipt
-					packet.ReceiptDigest = digest
-				} else {
-					// Never redact or re-sign committed evidence. Legacy full receipts
-					// remain private and need a new execution to publish a compact core.
-					input.Conclusion = "action_required"
-					input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
+		}
+		if job.State == model.Succeeded {
+			input.Conclusion = "action_required"
+			if len(packet.Receipt) > 0 && p.options.VerifyReceipt(job, run.RepositoryID, packet.Receipt) == nil {
+				// The verifier proves the signature/policy; the publisher independently
+				// binds its durable request-to-attempt mapping to those signed identities.
+				var envelope struct {
+					Payload struct {
+						JobID     string               `json:"job_id"`
+						AttemptID string               `json:"attempt_id"`
+						Tests     receipt.TestEvidence `json:"tests"`
+					} `json:"payload"`
+				}
+				if json.Unmarshal(packet.Receipt, &envelope) == nil && envelope.Payload.JobID == job.ID && envelope.Payload.AttemptID == run.AttemptID {
+					input.Conclusion = "success"
+					input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(envelope.Payload.Tests)
 				}
 			}
-			if job.State == model.Succeeded {
-				input.Conclusion = "action_required"
-				if len(packet.Receipt) > 0 && p.options.VerifyReceipt(job, run.RepositoryID, packet.Receipt) == nil {
-					// The verifier proves the signature/policy; the publisher independently
-					// binds its durable request-to-attempt mapping to those signed identities.
-					var envelope struct {
-						Payload struct {
-							JobID     string               `json:"job_id"`
-							AttemptID string               `json:"attempt_id"`
-							Tests     receipt.TestEvidence `json:"tests"`
-						} `json:"payload"`
-					}
-					if json.Unmarshal(packet.Receipt, &envelope) == nil && envelope.Payload.JobID == job.ID && envelope.Payload.AttemptID == run.AttemptID {
-						input.Conclusion = "success"
-						input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(envelope.Payload.Tests)
-					}
-				}
-				if input.Conclusion != "success" {
-					if input.Output.Summary == "Controller execution is terminal. Only verified signed evidence may report success." {
-						input.Output.Summary = "Execution reported success but complete signed evidence could not be verified."
-					}
+			if input.Conclusion != "success" {
+				if input.Output.Summary == "Controller execution is terminal. Only verified signed evidence may report success." {
+					input.Output.Summary = "Execution reported success but complete signed evidence could not be verified."
 				}
 			}
 		}
@@ -298,7 +287,8 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 		return 0, err
 	}
 	if reason != "" {
-		return p.terminalizeRetired(ctx, run, reason)
+		p.skipped(run, reason)
+		return run.CheckID, nil
 	}
 	input, err := p.checkInput(ctx, run)
 	if err != nil {
@@ -344,64 +334,6 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 		input.HeadSHA = ""
 		check, err = p.options.Client.UpdateCheck(ctx, run.Repository, id, input)
 	}
-	if err != nil {
-		return 0, err
-	}
-	if check.ID <= 0 || check.AppID != p.options.Client.AppID() || check.Name != input.Name || check.HeadSHA != run.SHA || check.ExternalID != input.ExternalID {
-		return 0, fmt.Errorf("GitHub check response failed identity verification")
-	}
-	return check.ID, nil
-}
-
-// terminalizeRetired updates an already-published non-terminal check for a
-// retired run (e.g. policy revision bump or supersede) after verifying its
-// check identity, so an in-progress check is never stranded. It never creates
-// a new check for a retired run.
-func (p *Poller) terminalizeRetired(ctx context.Context, run store.GitHubRun, reason string) (int64, error) {
-	policy, ok := p.runPolicy(run)
-	if !ok || (policy.OwnerScoped() && p.discovered[run.RepositoryID] != run.Repository) || (run.CheckID == 0 && run.JobID == "") {
-		p.skipped(run, reason)
-		return run.CheckID, nil
-	}
-	input, err := p.checkInput(ctx, run)
-	if err != nil {
-		return 0, err
-	}
-	if input.Status != "completed" {
-		p.skipped(run, reason)
-		return run.CheckID, nil
-	}
-	var existing githubapi.Check
-	found := false
-	if run.CheckID > 0 {
-		check, err := p.options.Client.Check(ctx, run.Repository, run.CheckID)
-		if err != nil {
-			var remote *githubapi.Error
-			if !errors.As(err, &remote) || remote.Status != 404 {
-				return 0, err
-			}
-		} else if check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID {
-			existing, found = check, true
-		}
-	}
-	if !found && run.JobID != "" {
-		checks, err := p.options.Client.Checks(ctx, run.Repository, run.SHA)
-		if err != nil {
-			return 0, err
-		}
-		for _, check := range checks {
-			if check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID && check.ID > existing.ID {
-				existing, found = check, true
-			}
-		}
-	}
-	if !found || existing.Status == "completed" {
-		p.skipped(run, reason)
-		return run.CheckID, nil
-	}
-	input.Name = existing.Name
-	input.HeadSHA = ""
-	check, err := p.options.Client.UpdateCheck(ctx, run.Repository, existing.ID, input)
 	if err != nil {
 		return 0, err
 	}

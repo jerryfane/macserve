@@ -853,8 +853,7 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 	var failures []error
 	eligibleHeads := make(map[string]bool)
 	currentKeys := make(map[string]bool)
-	heldBackKeys := make(map[string]bool)
-	permittedKeys := make(map[string]bool)
+	holdbacks := make(map[string]holdbackOutcome)
 	for _, pull := range pulls {
 		if eligible(policy, pull) {
 			eligibleHeads[pull.HeadSHA] = true
@@ -877,7 +876,7 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 				return atHead(pull, run, err)
 			}
 			if run.Shard != "" && allowed {
-				failure, err := p.admitMatrix(ctx, policy, pull, run, input, observed, currentKeys, heldBackKeys, permittedKeys, now)
+				failure, err := p.admitMatrix(ctx, policy, pull, run, input, observed, currentKeys, holdbacks, now)
 				if err != nil {
 					return atHead(pull, run, err)
 				}
@@ -897,11 +896,11 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 			}
 		}
 	}
-	for key := range heldBackKeys {
-		if permittedKeys[key] {
+	for key, outcome := range holdbacks {
+		if outcome != holdbackHeld {
 			continue
 		}
-		if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, key, now); err != nil {
+		if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, key); err != nil {
 			return err
 		}
 	}
@@ -1004,7 +1003,24 @@ func policyRuns(policy githubwire.Policy) []githubwire.MatrixEntry {
 // (admitConsumer).
 // failure is a store refusal the poll reports and continues past; err ends
 // the repository's poll.
-func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, input store.GitHubAdmission, observed map[string]bool, currentKeys, heldBackKeys, permittedKeys map[string]bool, now time.Time) (failure, err error) {
+// holdbackOutcome tracks a run key's matrix holdback state across all eligible
+// PRs sharing that run key in a poll cycle. Precedence is ordered so any
+// permitting PR overrides a held-back sibling: permitted > held > none.
+type holdbackOutcome uint8
+
+const (
+	holdbackNone holdbackOutcome = iota
+	holdbackHeld
+	holdbackPermitted
+)
+
+func recordHoldback(outcomes map[string]holdbackOutcome, key string, outcome holdbackOutcome) {
+	if outcome > outcomes[key] {
+		outcomes[key] = outcome
+	}
+}
+
+func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, input store.GitHubAdmission, observed map[string]bool, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failure, err error) {
 	key := input.Run.Key
 	if policy.HoldsBack(entry.Tier, pull.Draft, pull.Labels) {
 		existing, err := p.options.Store.GitHubRun(ctx, key)
@@ -1014,11 +1030,11 @@ func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull
 		if err != nil {
 			return nil, err
 		}
-		heldBackKeys[key] = true
+		recordHoldback(holdbacks, key, holdbackHeld)
 		currentKeys[key] = currentKeys[key] || existing.Blocked == ""
 		return nil, nil
 	}
-	permittedKeys[key] = true
+	recordHoldback(holdbacks, key, holdbackPermitted)
 	config, err := p.repoConfig(ctx, policy, pull.HeadSHA, observed)
 	if err != nil {
 		return nil, err
@@ -1160,7 +1176,7 @@ func (p *Poller) admitConsumer(ctx context.Context, policy githubwire.Policy, pu
 	}
 	if err == nil && existing.JobID != "" {
 		if s.blocked != "" {
-			if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, input.Run.Key, now); err != nil {
+			if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, input.Run.Key); err != nil {
 				return failure, err
 			}
 		}
