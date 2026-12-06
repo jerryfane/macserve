@@ -63,7 +63,7 @@ func succeededProducer(t *testing.T, f *runtimeFixture, content string) model.Pr
 		t.Fatal(err)
 	}
 	result.Observation.Recipe = &model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run}
-	if err := f.controller.complete(ctx, producer.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(ctx, producer.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if done, err := f.db.Get(ctx, producer.Job.ID); err != nil || done.State != model.Succeeded {

@@ -250,6 +250,9 @@ func (s *Store) initialize(ctx context.Context) error {
 
 // A failed job's infrastructure retry hint (for example, runner_launch_refused),
 // persisted in the same lease-bound completion write as its terminal verdict.
+// Studio runs v0.1.79 (SchemaVersion 9), which never emitted runner_launch_refused
+// as a cancel source; v0.1.80 and v0.1.81 were never deployed, so v10 requires
+// no legacy-compatibility mapping for retired cancel sources.
 const infraRetrySchema = `
 ALTER TABLE jobs ADD COLUMN infra_retry TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=10;

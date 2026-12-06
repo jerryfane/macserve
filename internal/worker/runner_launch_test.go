@@ -32,6 +32,7 @@ BSErrorCodeDescription = InvalidResponse;
 ** TEST EXECUTE FAILED **
 `
 	const preventLaunchName = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to "prevent launch" assertion)`
+	const requestToOpenName = `Failed to install or launch the test runner. (Underlying Error: The request to open "com.example.app.uitests.xctrunner" failed. The request was denied by service delegate (SBMainWorkspace). Failure Reason: Launch prevented due to "prevent launch" assertion)`
 	const springBoardName = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler))`
 
 	pseudoSummary := &evidence.Summary{
@@ -243,6 +244,21 @@ BSErrorCodeDescription = InvalidResponse;
 			output:   realLog,
 			summary:  pseudoSummary,
 			want:     true,
+		},
+		{
+			name:     "positive request to open framing",
+			kind:     model.SimulatorUITest,
+			exitCode: 65,
+			output:   realLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: requestToOpenName, Outcome: "failed", Attempt: 1},
+				},
+			},
+			want: true,
 		},
 		{
 			name:     "positive different bundle id",
@@ -834,4 +850,58 @@ func TestReview239Execute(t *testing.T) {
 			t.Fatalf("got state=%s infra_retry=%q reason=%q err=%v, want failed without hint", result.State, result.InfraRetry, result.Reason, err)
 		}
 	})
+}
+
+func TestReview241RunnerDiagnosticBoundaries(t *testing.T) {
+	const preventLaunchName = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner. Failure Reason: Launch prevented due to "prevent launch" assertion)`
+	writeMarkers := func(stderr io.Writer) {
+		_, _ = io.WriteString(stderr, "AppUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.example.app.uitests.xctrunner.\n")
+		_, _ = io.WriteString(stderr, "Failure Reason: Launch prevented due to \"prevent launch\" assertion\n** TEST EXECUTE FAILED **\n")
+	}
+
+	suiteReportWithFailure := func(extra string) string {
+		return fmt.Sprintf(`{"testPlanConfigurations":[],"devices":[],"testNodes":[{"nodeType":"UI test bundle","name":"AppUITests","result":"Failed","children":[{"nodeType":"Test Suite","name":"Suite","result":"Failed","children":[{"nodeType":"Failure Message","name":%q},{"nodeType":"Test Case","name":"testPassed()","nodeIdentifier":"AppUITests/Suite/testPassed()","result":"Passed"},{"nodeType":"Test Case","name":%q,"nodeIdentifier":"AppUITests/Suite/Failed to install or launch the test runner","result":"Failed"}]}]}]}`, extra, preventLaunchName)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		extraFailure string
+	}{
+		{
+			name:         "underlying_error_code_signature",
+			extraFailure: "Underlying Error: Code signature verification failed",
+		},
+		{
+			name:         "simulator_failed_to_launch_code_signature",
+			extraFailure: "Simulator device failed to launch com.example.other.uitests.xctrunner because its code signature could not be verified",
+		},
+		{
+			name:         "underlying_error_provisioning_profile",
+			extraFailure: "Underlying Error: Provisioning profile does not match signing identity",
+		},
+		{
+			name:         "failed_to_install_heading_with_signing_error",
+			extraFailure: "Failed to install or launch the test runner. (Underlying Error: Code signature verification failed)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{tests: suiteReportWithFailure(tc.extraFailure)}
+			runner.hook = func(_ context.Context, c Command, _, stderr io.Writer) (bool, ProcessResult, error) {
+				if slices.Contains(c.Args, "test-without-building") {
+					if bundle := argValue(c.Args, "-resultBundlePath"); bundle != "" {
+						_ = os.MkdirAll(bundle, 0700)
+					}
+					writeMarkers(stderr)
+					return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+				}
+				return false, ProcessResult{}, nil
+			}
+			engine := engineFixture(t, runner)
+			source, data := checkoutFixture(t, map[string]string{".macserve.json": parallelConfig})
+			result, err := engine.Execute(context.Background(), parallelUITestJob(t, ""), source, bytes.NewReader(data), nil, nil)
+			if result.State != model.Failed || result.InfraRetry != "" {
+				t.Fatalf("got state=%s infra_retry=%q err=%v, want failed without hint", result.State, result.InfraRetry, err)
+			}
+		})
+	}
 }

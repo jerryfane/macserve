@@ -80,7 +80,7 @@ func TestInfraRetryInJobViewAndList(t *testing.T) {
 	if err := f.db.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.FinishWithInfraRetry(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testTime); err != nil {
+	if err := f.db.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testTime); err != nil {
 		t.Fatal(err)
 	}
 	plain := f.submit(t, "plain")

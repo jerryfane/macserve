@@ -67,7 +67,7 @@ func completeJob(t *testing.T, f *fixture, job model.Job, state model.State) {
 		t.Fatal(err)
 	}
 	result, _ := json.Marshal(controller.Completion{Result: worker.Result{State: state, CleanupOK: true, Artifacts: []evidence.Artifact{}}})
-	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, state, result, true, "done", testTime); err != nil {
+	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, state, result, true, "done", "", testTime); err != nil {
 		t.Fatal(err)
 	}
 }

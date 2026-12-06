@@ -1004,6 +1004,9 @@ func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull
 		if err != nil {
 			return nil, err
 		}
+		if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, key); err != nil {
+			return nil, err
+		}
 		currentKeys[key] = existing.Blocked == ""
 		return nil, nil
 	}
@@ -1147,6 +1150,11 @@ func (p *Poller) admitConsumer(ctx context.Context, policy githubwire.Policy, pu
 		return nil, err
 	}
 	if err == nil && existing.JobID != "" {
+		if s.blocked != "" {
+			if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, input.Run.Key); err != nil {
+				return failure, err
+			}
+		}
 		// A service-ended attempt stays current until the products are
 		// ready, when an ensure admission reruns it.
 		return failure, nil

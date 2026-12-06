@@ -890,6 +890,9 @@ func (c *Client) loadPending(name string) (pending, error) {
 	}
 	defer f.Close()
 	dec := json.NewDecoder(io.LimitReader(f, (64<<20)+1))
+	// Studio runs v0.1.79 (SchemaVersion 9), which never wrote the retired
+	// runner_launch_refused pending field; v0.1.80 and v0.1.81 were never
+	// deployed, so strict unknown-field rejection needs no legacy compat path.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&value); err != nil {
 		return value, err

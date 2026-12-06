@@ -145,7 +145,7 @@ func (c *Controller) handler() http.Handler {
 			respond(w, r, nil, err)
 			return
 		}
-		respond(w, r, nil, c.completeWithInfraRetry(r.Context(), job, completion.Result, completion.Seal, completion.InfraRetry))
+		respond(w, r, nil, c.complete(r.Context(), job, completion.Result, completion.Seal, completion.InfraRetry))
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authenticated, _ := r.Context().Value(peerKey{}).(bool)

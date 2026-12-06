@@ -33,7 +33,7 @@ func TestCancelRecordsFirstCauseOnly(t *testing.T) {
 		t.Fatalf("second request replaced the cause: %+v %v", again.CancelReason, err)
 	}
 	requireError(t, s.Transition(ctx, job.ID, job.LeaseToken, model.Cancelling, model.Finalizing, "cleanup", at), nil)
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "cancellation requested", at), nil)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "cancellation requested", "", at), nil)
 	if got := getJob(t, s, job.ID); got.Reason != "cancellation requested" || !reflect.DeepEqual(got.CancelReason, want) {
 		t.Fatalf("finish lost the cause: %q %+v", got.Reason, got.CancelReason)
 	}

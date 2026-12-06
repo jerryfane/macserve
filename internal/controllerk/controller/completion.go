@@ -149,11 +149,7 @@ func (c *Controller) recordStalled(ctx context.Context, job model.Job, completio
 	return err
 }
 
-func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope) error {
-	return c.completeWithInfraRetry(ctx, job, result, seal, "")
-}
-
-func (c *Controller) completeWithInfraRetry(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry) error {
+func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry) error {
 	ctx, cancel := context.WithTimeout(ctx, c.options.DeliveryTimeout)
 	defer cancel()
 	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
@@ -246,7 +242,7 @@ func (c *Controller) completeWithInfraRetry(ctx context.Context, job model.Job, 
 			persistedHint = infraRetry
 		}
 		c.mu.Lock()
-		err = c.options.Store.FinishWithInfraRetry(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, persistedHint, c.options.Now())
+		err = c.options.Store.Finish(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, persistedHint, c.options.Now())
 		if err == nil {
 			delete(c.productsRefused, job.ID)
 		}

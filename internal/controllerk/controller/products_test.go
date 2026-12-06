@@ -68,7 +68,7 @@ func TestBuildForTestingProductsStoredInProductsPool(t *testing.T) {
 	}
 	result := f.result(t, lease)
 	result.Artifacts = append(result.Artifacts, products)
-	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	file, artifact, err := f.controller.Artifact(context.Background(), lease.Job.ID, products.ID)
@@ -228,7 +228,7 @@ func TestProductsPoolEvictionCountsDownloads(t *testing.T) {
 	downloaded := f.artifact(t, lease.Job, profiles.TestProductsArtifact, []byte("downloaded"))
 	result := f.result(t, lease)
 	result.Artifacts = append(result.Artifacts, downloaded)
-	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	later := pooledProduct(t, f, "stored later", "other-producer", f.now.Add(time.Hour))
@@ -315,7 +315,7 @@ func completedProducer(t *testing.T, f *runtimeFixture, content string) (model.J
 	products := f.artifact(t, lease.Job, profiles.TestProductsArtifact, []byte(content))
 	result := f.result(t, lease)
 	result.Artifacts = append(result.Artifacts, products)
-	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	return lease.Job, products

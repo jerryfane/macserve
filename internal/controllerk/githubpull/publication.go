@@ -142,66 +142,70 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		input.Output.Title = "Not run: docs/version-only change"
 		input.Output.Summary = run.Skipped
 	} else if job.State.Terminal() {
-		input.Status = "completed"
-		input.CompletedAt = job.FinishedAt
-		input.Output.Title = "Mac evidence " + string(job.State)
-		input.Output.Summary = "Controller execution is terminal. Only verified signed evidence may report success."
-		switch job.State {
-		case model.Cancelled:
-			input.Conclusion = "cancelled"
-		case model.TimedOut:
-			input.Conclusion = "timed_out"
-		case model.Expired:
-			input.Conclusion = "action_required"
-		default:
-			input.Conclusion = "failure"
-		}
+		pendingRetry := false
 		if job.State == model.Failed && job.InfraRetry != "" {
-			awaiting, err := p.options.Store.GitHubAwaitingInfraRetry(ctx, run, job, p.options.Now().UTC())
+			decision, err := p.options.Store.GitHubInfraRetryDecision(ctx, job.ID)
 			if err != nil {
 				return input, err
 			}
-			if awaiting {
+			pendingRetry = decision == store.InfraRetryDecisionPending
+		}
+		if pendingRetry {
+			input.Status = "in_progress"
+			input.StartedAt = job.StartedAt
+			input.Output.Title = "Mac evidence runner launch refused"
+			input.Output.Summary = "Runner launch refused; deciding on one automatic rerun."
+		} else {
+			input.Status = "completed"
+			input.CompletedAt = job.FinishedAt
+			input.Output.Title = "Mac evidence " + string(job.State)
+			input.Output.Summary = "Controller execution is terminal. Only verified signed evidence may report success."
+			switch job.State {
+			case model.Cancelled:
 				input.Conclusion = "cancelled"
-				input.Output.Title = "Mac evidence runner launch refused"
-				input.Output.Summary = "The simulator refused to launch the XCTest runner; one automatic rerun follows."
-			}
-		}
-		var completion struct {
-			Receipt json.RawMessage `json:"receipt"`
-		}
-		if len(job.Result) > 0 && json.Unmarshal(job.Result, &completion) == nil && len(completion.Receipt) > 0 && len(completion.Receipt) <= 32768 {
-			digest, err := receipt.PublicDigest(completion.Receipt)
-			if err == nil {
-				packet.Receipt = completion.Receipt
-				packet.ReceiptDigest = digest
-			} else {
-				// Never redact or re-sign committed evidence. Legacy full receipts
-				// remain private and need a new execution to publish a compact core.
+			case model.TimedOut:
+				input.Conclusion = "timed_out"
+			case model.Expired:
 				input.Conclusion = "action_required"
-				input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
+			default:
+				input.Conclusion = "failure"
 			}
-		}
-		if job.State == model.Succeeded {
-			input.Conclusion = "action_required"
-			if len(packet.Receipt) > 0 && p.options.VerifyReceipt(job, run.RepositoryID, packet.Receipt) == nil {
-				// The verifier proves the signature/policy; the publisher independently
-				// binds its durable request-to-attempt mapping to those signed identities.
-				var envelope struct {
-					Payload struct {
-						JobID     string               `json:"job_id"`
-						AttemptID string               `json:"attempt_id"`
-						Tests     receipt.TestEvidence `json:"tests"`
-					} `json:"payload"`
-				}
-				if json.Unmarshal(packet.Receipt, &envelope) == nil && envelope.Payload.JobID == job.ID && envelope.Payload.AttemptID == run.AttemptID {
-					input.Conclusion = "success"
-					input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(envelope.Payload.Tests)
+			var completion struct {
+				Receipt json.RawMessage `json:"receipt"`
+			}
+			if len(job.Result) > 0 && json.Unmarshal(job.Result, &completion) == nil && len(completion.Receipt) > 0 && len(completion.Receipt) <= 32768 {
+				digest, err := receipt.PublicDigest(completion.Receipt)
+				if err == nil {
+					packet.Receipt = completion.Receipt
+					packet.ReceiptDigest = digest
+				} else {
+					// Never redact or re-sign committed evidence. Legacy full receipts
+					// remain private and need a new execution to publish a compact core.
+					input.Conclusion = "action_required"
+					input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
 				}
 			}
-			if input.Conclusion != "success" {
-				if input.Output.Summary == "Controller execution is terminal. Only verified signed evidence may report success." {
-					input.Output.Summary = "Execution reported success but complete signed evidence could not be verified."
+			if job.State == model.Succeeded {
+				input.Conclusion = "action_required"
+				if len(packet.Receipt) > 0 && p.options.VerifyReceipt(job, run.RepositoryID, packet.Receipt) == nil {
+					// The verifier proves the signature/policy; the publisher independently
+					// binds its durable request-to-attempt mapping to those signed identities.
+					var envelope struct {
+						Payload struct {
+							JobID     string               `json:"job_id"`
+							AttemptID string               `json:"attempt_id"`
+							Tests     receipt.TestEvidence `json:"tests"`
+						} `json:"payload"`
+					}
+					if json.Unmarshal(packet.Receipt, &envelope) == nil && envelope.Payload.JobID == job.ID && envelope.Payload.AttemptID == run.AttemptID {
+						input.Conclusion = "success"
+						input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(envelope.Payload.Tests)
+					}
+				}
+				if input.Conclusion != "success" {
+					if input.Output.Summary == "Controller execution is terminal. Only verified signed evidence may report success." {
+						input.Output.Summary = "Execution reported success but complete signed evidence could not be verified."
+					}
 				}
 			}
 		}

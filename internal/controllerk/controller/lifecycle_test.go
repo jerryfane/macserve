@@ -89,7 +89,7 @@ func TestCleanupAndDeliveryRetainTerminalEvidence(t *testing.T) {
 			result.FinishedAt = c.options.Now()
 			proof := f.artifact(t, lease.Job, "cleanup.log", []byte("bounded cleanup proof"))
 			result.Artifacts = append(result.Artifacts, proof)
-			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 				t.Fatal(err)
 			}
 			job, err = f.db.Get(context.Background(), lease.Job.ID)
@@ -590,7 +590,7 @@ func TestSourceCleanupDebtSurvivesRegistrationAndRestart(t *testing.T) {
 		t.Fatalf("active source intent blocked its own lease: %+v %v", service, err)
 	}
 	result := f.result(t, lease)
-	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	completed, err := f.db.Get(context.Background(), lease.Job.ID)
@@ -682,7 +682,7 @@ func TestSourceRecoveryCannotClearWorkerUncertainty(t *testing.T) {
 	lease := f.lease(t, model.Build)
 	result := f.result(t, lease)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	provider.fail.Store(false)
@@ -708,7 +708,7 @@ func TestRetentionReclaimsUnderDiskPressureButHonorsOwnerPause(t *testing.T) {
 			f := newRuntime(t)
 			lease := f.lease(t, model.Build)
 			result := f.result(t, lease)
-			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 				t.Fatal(err)
 			}
 			f.offset.Store(int64(8 * 24 * time.Hour))

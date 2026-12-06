@@ -123,7 +123,7 @@ func signableJob(t *testing.T, f *runtimeFixture, client *fakeSignClient) model.
 		artifacts = append(artifacts, evidence.Artifact{ID: id, Name: name, MediaType: "application/octet-stream", SizeBytes: int64(len(data)), SHA256: id, ExpiresAt: f.now.Add(time.Hour)})
 	}
 	result, _ := json.Marshal(Completion{Result: worker.Result{State: model.Succeeded, CleanupOK: true, Artifacts: artifacts}, Receipt: json.RawMessage(`{"payload":{"job_id":"x"},"signature":{}}`)})
-	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, model.Succeeded, result, true, "done", f.now); err != nil {
+	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, model.Succeeded, result, true, "done", "", f.now); err != nil {
 		t.Fatal(err)
 	}
 	return job

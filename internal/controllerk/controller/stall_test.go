@@ -218,7 +218,7 @@ func TestLogLimitRejectionDuringCompletionPreventsSuccess(t *testing.T) {
 			State model.State `json:"state"`
 		}{value.State})
 	}
-	if err := f.controller.complete(context.Background(), lease.Job, f.result(t, lease), buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, f.result(t, lease), buildseal.Envelope{}, ""); err != nil {
 		t.Fatalf("completion: %v", err)
 	}
 	job, err := f.db.Get(context.Background(), lease.Job.ID)

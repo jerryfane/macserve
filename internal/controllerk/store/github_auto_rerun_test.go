@@ -222,9 +222,12 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	finishWithHint := func(epoch string, at time.Time) {
 		claimed := claimJob(t, s, epoch, at)
 		requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", at), nil)
-		requireError(t, s.FinishWithInfraRetry(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, at), nil)
+		requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, at), nil)
 	}
 	finishWithHint("epoch-1", testNow)
+	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionPending {
+		t.Fatalf("decision after hinted finish = %q, %v; want %q", dec, err, InfraRetryDecisionPending)
+	}
 	if due, err := s.GitHubRunDue(ctx, first.Key); err != nil || !due {
 		t.Fatalf("GitHubRunDue for failed-with-hint attempt = %v, %v; want true", due, err)
 	}
@@ -232,12 +235,82 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	if err != nil || rerun.JobID == first.JobID || rerun.Key != first.Key || getJob(t, s, rerun.JobID).State != model.Queued {
 		t.Fatalf("runner_launch_refused attempt not rerun: %+v %v", rerun, err)
 	}
+	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionRerun {
+		t.Fatalf("decision after automatic rerun = %q, %v; want %q", dec, err, InfraRetryDecisionRerun)
+	}
 	finishWithHint("epoch-1", testNow.Add(2*time.Minute))
+	if dec, err := s.GitHubInfraRetryDecision(ctx, rerun.JobID); err != nil || dec != InfraRetryDecisionDeclined {
+		t.Fatalf("decision for automatic rerun with hint = %q, %v; want %q", dec, err, InfraRetryDecisionDeclined)
+	}
 	if due, err := s.GitHubRunDue(ctx, first.Key); err != nil || due {
 		t.Fatalf("GitHubRunDue for failed automatic attempt = %v, %v; want false", due, err)
 	}
 	if kept, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(3*time.Minute)); err != nil || kept.JobID != rerun.JobID {
 		t.Fatalf("a failed automatic rerun with infra_retry was rerun again: %+v %v", kept, err)
+	}
+}
+
+// A v9 store produced by v0.1.79's schema (no infra_retry column on jobs, no
+// infra_retry_decision column on github_attempts) migrates cleanly to v10 and
+// keeps ordinary ensure behavior: failed and non-service-cancelled attempts
+// stand, while service-cancelled attempts still rerun.
+func TestV9StoreMigrationKeepsOrdinaryEnsureBehavior(t *testing.T) {
+	ctx := context.Background()
+	s, path := githubStore(t)
+
+	failedIn := githubFixture()
+	failedIn.Run.Key = "run-failed"
+	failedIn.Run.SHA = "1111111111111111111111111111111111111111"
+	failedIn.Admission.Request.SHA = failedIn.Run.SHA
+	failedRun, err := s.AdmitGitHub(ctx, failedIn, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimJob(t, s, "epoch-v9", testNow)
+	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "test failure", "", testNow), nil)
+
+	serviceCancelIn := githubFixture()
+	serviceCancelIn.Run.Key = "run-service-cancelled"
+	serviceCancelIn.Run.SHA = "2222222222222222222222222222222222222222"
+	serviceCancelIn.Admission.Request.SHA = serviceCancelIn.Run.SHA
+	serviceCancelRun, err := s.AdmitGitHub(ctx, serviceCancelIn, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelQueued(t, s, serviceCancelRun, model.CancelReason{Source: model.CancelHostReadiness, Blockers: []string{"disk"}}, testNow)
+
+	githubCancelIn := githubFixture()
+	githubCancelIn.Run.Key = "run-github-cancelled"
+	githubCancelIn.Run.SHA = "3333333333333333333333333333333333333333"
+	githubCancelIn.Admission.Request.SHA = githubCancelIn.Run.SHA
+	githubCancelRun, err := s.AdmitGitHub(ctx, githubCancelIn, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelQueued(t, s, githubCancelRun, model.CancelReason{Source: model.CancelGitHub, Detail: "superseded"}, testNow)
+
+	// Downgrade the DB to v0.1.79's v9 schema.
+	downgrade := `
+DROP TRIGGER IF EXISTS github_infra_retry_pending;
+ALTER TABLE github_attempts DROP COLUMN infra_retry_decision;
+` + undoInfraRetrySchema + "PRAGMA user_version=9;"
+	if _, err := s.db.ExecContext(ctx, downgrade); err != nil {
+		t.Fatal(err)
+	}
+	requireError(t, s.Close(), nil)
+
+	s = openStore(t, path, Options{})
+	requireError(t, s.InitializeGitHub(ctx), nil)
+
+	if got, err := s.AdmitGitHub(ctx, failedIn, testNow.Add(time.Minute)); err != nil || got.JobID != failedRun.JobID {
+		t.Fatalf("ensure on migrated ordinary failed attempt = %+v, %v; want kept %s", got, err, failedRun.JobID)
+	}
+	if got, err := s.AdmitGitHub(ctx, githubCancelIn, testNow.Add(time.Minute)); err != nil || got.JobID != githubCancelRun.JobID {
+		t.Fatalf("ensure on migrated github-cancelled attempt = %+v, %v; want kept %s", got, err, githubCancelRun.JobID)
+	}
+	if got, err := s.AdmitGitHub(ctx, serviceCancelIn, testNow.Add(time.Minute)); err != nil || got.JobID == serviceCancelRun.JobID {
+		t.Fatalf("ensure on migrated service-cancelled attempt = %+v, %v; want replacement for %s", got, err, serviceCancelRun.JobID)
 	}
 }
 
@@ -262,7 +335,7 @@ func TestInfraRetryMigrationFromVersion9(t *testing.T) {
 	}
 	claimed := claimJob(t, s, "epoch-1", testNow)
 	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
-	requireError(t, s.FinishWithInfraRetry(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testNow), nil)
 	if got := getJob(t, s, claimed.ID); got.State != model.Failed || got.InfraRetry != model.InfraRetryRunnerLaunchRefused {
 		t.Fatalf("post-migration finish: state=%s infra_retry=%q", got.State, got.InfraRetry)
 	}

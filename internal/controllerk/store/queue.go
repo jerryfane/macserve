@@ -491,17 +491,12 @@ func (s *Store) Cancel(ctx context.Context, id, reason string, cause model.Cance
 }
 
 // Finish stores the complete result envelope (including caller-supplied exit
-// metadata) together with the terminal state. Cleanup uncertainty quarantines
-// dispatch in the same transaction that releases the job's lane; sibling
-// lanes keep their leases until they finish.
-func (s *Store) Finish(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, now time.Time) error {
-	return s.FinishWithInfraRetry(ctx, id, lease, state, result, cleanupOK, reason, "", now)
-}
-
-// FinishWithInfraRetry is Finish with an optional infrastructure retry hint
-// persisted in the same lease-bound transaction. A non-empty hint is valid
-// only for a failed completion whose cleanup was confirmed.
-func (s *Store) FinishWithInfraRetry(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, infraRetry model.InfraRetry, now time.Time) error {
+// metadata) together with the terminal state and optional infrastructure retry
+// hint in the same lease-bound transaction. A non-empty hint is valid only for
+// a failed completion whose cleanup was confirmed. Cleanup uncertainty
+// quarantines dispatch in the same transaction that releases the job's lane;
+// sibling lanes keep their leases until they finish.
+func (s *Store) Finish(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, infraRetry model.InfraRetry, now time.Time) error {
 	if !model.Finalizing.CanTransition(state) || state == model.Succeeded && !cleanupOK {
 		return ErrTransition
 	}

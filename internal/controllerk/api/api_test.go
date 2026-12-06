@@ -257,7 +257,7 @@ func TestLogsPagingTerminalAndStreamResume(t *testing.T) {
 	if err := f.db.Transition(ctx, job.ID, job.LeaseToken, model.Cancelling, model.Finalizing, "stop", testTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "stop", testTime); err != nil {
+	if err := f.db.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "stop", "", testTime); err != nil {
 		t.Fatal(err)
 	}
 	w = perform(f.handler, "GET", "/v1/jobs/"+job.ID+"/logs?cursor="+page.Next, testToken, "", "")
@@ -331,7 +331,7 @@ func TestResultsRangesReceiptAndControl(t *testing.T) {
 	}
 	summary := &evidence.Summary{SchemaVersion: 1, ParserVersion: "test", ParseStatus: "complete", Tests: 2, Failed: 1, Skipped: 1, Cases: []evidence.TestCase{{ID: "suite/fail", Suite: "suite", Name: "fail", Outcome: "failed", Failures: []string{"expected <value>"}, Attempt: 1}, {ID: "suite/skip", Suite: "suite", Name: "skip", Outcome: "skipped", Attempt: 1}}}
 	result, _ := json.Marshal(controller.Completion{Result: worker.Result{State: model.Failed, CleanupOK: true, Summary: summary, Artifacts: []evidence.Artifact{{ID: "a_one", Name: "output.bin", SizeBytes: 10}}}})
-	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, model.Failed, result, true, "failed", testTime); err != nil {
+	if err := f.db.Finish(ctx, job.ID, claimed.LeaseToken, model.Failed, result, true, "failed", "", testTime); err != nil {
 		t.Fatal(err)
 	}
 	w := perform(f.handler, "GET", "/v1/jobs/"+job.ID+"/results/junit", testToken, "", "")
@@ -414,7 +414,7 @@ func TestExpiredLogPagesAndStreamsReturnGoneWithoutLosingJob(t *testing.T) {
 	if err := f.db.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "", testTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, json.RawMessage(`{"sealed":true}`), true, "", testTime); err != nil {
+	if err := f.db.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, json.RawMessage(`{"sealed":true}`), true, "", "", testTime); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.Prune(ctx, testTime.Add(7*24*time.Hour)); err != nil {
