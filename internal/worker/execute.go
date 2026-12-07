@@ -11,12 +11,14 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/evidence"
@@ -132,6 +134,11 @@ func (b *boundedBuffer) ReadFrom(r io.Reader) (int64, error) {
 // ios_archive job's uncharged archive evidence): FinalizationTimeout.
 const finalVerificationWindow = 90 * time.Second
 
+// finalBarrierRetryTimeout is the fresh, independent budget given to a single
+// retry of the final post-job accountQuiesce barrier when its initial attempt
+// fails solely due to deadline exhaustion (#233).
+const finalBarrierRetryTimeout = 30 * time.Second
+
 // DefaultCleanupTimeout is Options.CleanupTimeout when unset, and its
 // maximum.
 const DefaultCleanupTimeout = 2 * time.Minute
@@ -153,9 +160,60 @@ const DefaultCleanupTimeout = 2 * time.Minute
 // budget's, its ArchiveEvidenceTimeout window's (which the controller grants
 // besides) and the verification window's. A stalled run command's cleanup
 // (ErrStalled, the recipe command's) also waits for its stallKill first:
-// stallKillBound, once. 918.5 s. The controller's finalizing and cancelling
+// stallKillBound, once. 1038.5 s (including one bounded final-barrier retry
+// plus a fresh finalVerificationWindow when that retry recovers after the
+// initial window expired, #233). The controller's finalizing and cancelling
 // lease budgets are derived from it (#150 review r1).
-const FinalizationTimeout = DefaultCleanupTimeout + finalVerificationWindow + finalizationCommandCleanups*processCleanupBound + stallKillBound
+const FinalizationTimeout = DefaultCleanupTimeout + finalVerificationWindow + finalBarrierRetryTimeout + finalVerificationWindow + finalizationCommandCleanups*processCleanupBound + stallKillBound
+
+// finalBarrierDeadlineOnly reports whether err from the final post-job
+// accountQuiesce barrier is solely due to ctx's deadline expiring, with no
+// proven failure (contamination, drain, recovery error, signal error,
+// identity error, exit status, or any other non-deadline leaf) in the error
+// tree. When unsure, it returns false so the caller fails safe (#233).
+func finalBarrierDeadlineOnly(ctx context.Context, err error) bool {
+	if err == nil || ctx == nil || ctx.Err() != context.DeadlineExceeded {
+		return false
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrContamination) || errors.Is(err, ErrDrain) || errors.Is(err, ErrRecovery) {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return false
+	}
+	hasDeadline := false
+	var walk func(error) bool
+	walk = func(e error) bool {
+		if e == nil || e == ErrCleanup {
+			return true
+		}
+		if e == context.DeadlineExceeded {
+			hasDeadline = true
+			return true
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if !walk(child) {
+					return false
+				}
+			}
+			return true
+		}
+		if wrapped := errors.Unwrap(e); wrapped != nil {
+			return walk(wrapped)
+		}
+		return false
+	}
+	return walk(err) && hasDeadline
+}
 
 // finalizationCommandCleanups is how many command cleanups one finalization
 // path can wait for beyond its windows (see FinalizationTimeout).
@@ -312,6 +370,10 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			finalCancel()
 			finalCtx, finalCancel = context.WithDeadline(context.Background(), deadline.Add(spent))
 		}
+		resetFinal := func(budget time.Duration) {
+			finalCancel()
+			finalCtx, finalCancel = context.WithTimeout(context.Background(), budget)
+		}
 		if sink != nil {
 			if stageErr := sink.Stage(model.Finalizing); stageErr != nil {
 				returned = errors.Join(returned, stageErr)
@@ -384,10 +446,30 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// The final barrier, the account's verification and the workspace
 		// cleanup get at least finalVerificationWindow, however long the
 		// evidence steps took before them.
-		if deadline, _ := finalCtx.Deadline(); time.Until(deadline) < finalVerificationWindow {
-			uncharge(finalVerificationWindow - time.Until(deadline))
+		verifyWindow := e.finalVerificationBudget()
+		if e.finalVerificationOverride > 0 {
+			resetFinal(verifyWindow)
+		} else if deadline, _ := finalCtx.Deadline(); time.Until(deadline) < verifyWindow {
+			uncharge(verifyWindow - time.Until(deadline))
 		}
+		priorErr := errors.Join(runErr, testErr, returned)
+		priorClean := quietErr == nil && !errors.Is(priorErr, ErrCleanup) && !errors.Is(priorErr, ErrRecovery)
 		barrierErr := e.accountQuiesce(finalCtx, job.ID)
+		barrierDeadlineOnly := finalBarrierDeadlineOnly(finalCtx, barrierErr)
+		if priorClean && barrierDeadlineOnly {
+			retryBudget := e.finalBarrierRetryBudget()
+			log.Printf("worker job %s final barrier timed out (attempt 1/2); retrying with fresh %v budget: %v", job.ID, retryBudget, barrierErr)
+			retryCtx, retryCancel := context.WithTimeout(context.Background(), retryBudget)
+			barrierErr = e.accountQuiesce(retryCtx, job.ID)
+			barrierDeadlineOnly = finalBarrierDeadlineOnly(retryCtx, barrierErr)
+			retryCancel()
+			if barrierErr == nil {
+				// Attempt 1 expired finalCtx; refresh it so inspection and
+				// workspace cleanup after the recovered barrier never run on
+				// an expired context (#233).
+				resetFinal(e.finalVerificationBudget())
+			}
+		}
 		var residueErr error
 		// deferred is why the job's own successful cleanup was left to the
 		// idle Recover to verify (Engine.finishLane).
@@ -395,14 +477,13 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// held leaves the workspace and the manifest to the idle Recover
 		// (recoverOwned), which removes them after its full quiesce.
 		held := false
-		priorErr := errors.Join(runErr, testErr, returned)
-		if quietErr == nil && !errors.Is(priorErr, ErrCleanup) && !errors.Is(priorErr, ErrRecovery) && inspectionCut(barrierErr) != nil {
+		if priorClean && barrierDeadlineOnly {
 			// Every barrier before it (stopWriters, and those after
 			// evidence extraction and before collection) stopped and
-			// verified the job's processes; this one ran out of time. The
-			// job's cleanup stands, and the idle Recover's full quiesce
-			// judges whatever this barrier did not, before anything removes
-			// the workspace (#150).
+			// verified the job's processes; both attempts of this one ran
+			// out of time with no proven failure. The job's cleanup stands,
+			// and the idle Recover's full quiesce judges whatever this
+			// barrier did not, before anything removes the workspace (#150, #233).
 			log.Printf("worker job %s final barrier deferred to the idle check: %v", job.ID, barrierErr)
 			deferred, held, barrierErr = "final job-account barrier cut short after job "+job.ID, true, nil
 		}

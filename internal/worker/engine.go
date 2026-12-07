@@ -97,6 +97,24 @@ type Engine struct {
 	mounts func() ([]mounttable.Entry, error)
 	// pause waits d or until ctx ends (contextPause); tests replace it.
 	pause func(ctx context.Context, d time.Duration) error
+	// finalVerificationOverride and finalBarrierRetryOverride, when positive
+	// (tests only), override finalVerificationWindow and finalBarrierRetryTimeout.
+	finalVerificationOverride time.Duration
+	finalBarrierRetryOverride time.Duration
+}
+
+func (e *Engine) finalVerificationBudget() time.Duration {
+	if e.finalVerificationOverride > 0 {
+		return e.finalVerificationOverride
+	}
+	return finalVerificationWindow
+}
+
+func (e *Engine) finalBarrierRetryBudget() time.Duration {
+	if e.finalBarrierRetryOverride > 0 {
+		return e.finalBarrierRetryOverride
+	}
+	return finalBarrierRetryTimeout
 }
 
 // VerifiedTree returns the Git tree the engine computed from jobID's
