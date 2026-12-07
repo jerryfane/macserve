@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/hostguard"
 	"github.com/jerryfane/macserve/internal/worker"
 	"golang.org/x/sys/unix"
 )
@@ -16,40 +18,36 @@ import (
 // Regression for Studio 2026-12-07 (v0.1.82): inspect() wrapped the whole pass
 // in an 8 s timeout even when bg == nil (synchronous Inspect / Check used by
 // qualification snapshot/carry and CLI), so a job-home census taking longer
-// than 8 s failed closed while qualification held a 9-minute context.
+// than 8 s failed closed while qualification held a 9-minute context. Running
+// the census first and then sampling every readiness fact under a fresh 8 s
+// window avoids both census starvation and stale pre-census facts.
 func TestInspectSynchronousCensusBudget(t *testing.T) {
+	noopIdentity := func() error { return nil }
+	noopConsole := func() bool { return true }
 	noopMid := func(obs *Observation) error {
 		obs.BaselineValid = true
 		return nil
 	}
-	noopRecheck := func(context.Context) (syncReadiness, error) {
-		return syncReadiness{consoleAdmissible: true, consoleOwner: 501}, nil
-	}
 
-	t.Run("synchronous path gives census syncCensusBudget under caller ctx", func(t *testing.T) {
+	t.Run("synchronous path runs census first under syncCensusBudget then readiness under fresh inspectProbeBudget", func(t *testing.T) {
 		callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
 		defer cancel()
 
-		var baseRemaining, censusRemaining time.Duration
-		var baseCalls, midCalls, recheckCalls int
-		var postLive bool
-		o := Observation{ConsoleAdmissible: true}
+		var order []string
+		var censusRemaining, baseRemaining, postRemaining time.Duration
+		var baseDeadline, postDeadline time.Time
+		var o Observation
 		phase := inspectPhase{
-			consoleOwner: 501,
-			baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
-				d, ok := ctx.Deadline()
-				if !ok {
-					t.Fatal("baseline context has no deadline")
-				}
-				baseRemaining = time.Until(d)
-				baseCalls++
-				return "boot-1", nil, nil
+			identity: func() error {
+				order = append(order, "identity")
+				return nil
 			},
-			mid: func(obs *Observation) error {
-				midCalls++
-				return noopMid(obs)
+			console: func() bool {
+				order = append(order, "console")
+				return true
 			},
 			census: func(ctx context.Context, _ []string, _ string, _ uint32) (int64, int64, error) {
+				order = append(order, "census")
 				d, ok := ctx.Deadline()
 				if !ok {
 					t.Fatal("census context has no deadline")
@@ -57,32 +55,52 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				censusRemaining = time.Until(d)
 				return 4096, 0, nil
 			},
-			recheck: func(ctx context.Context) (syncReadiness, error) {
-				recheckCalls++
-				return noopRecheck(ctx)
+			baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+				order = append(order, "baseline")
+				d, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("baseline context has no deadline")
+				}
+				baseDeadline = d
+				baseRemaining = time.Until(d)
+				return "boot-1", nil, nil
+			},
+			mid: func(obs *Observation) error {
+				order = append(order, "mid")
+				return noopMid(obs)
 			},
 			postCensus: func(ctx context.Context) (CoexistenceState, error) {
-				postLive = ctx.Err() == nil
+				order = append(order, "postCensus")
+				d, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("post-census context has no deadline")
+				}
+				postDeadline = d
+				postRemaining = time.Until(d)
 				return CoexistenceState{}, nil
 			},
 		}
 		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
 			t.Fatalf("synchronous inspect failed: %v", err)
 		}
-		if baseRemaining <= inspectProbeBudget-time.Second || baseRemaining > inspectProbeBudget {
-			t.Fatalf("baseline remaining = %v, want (~%v)", baseRemaining, inspectProbeBudget)
+		wantOrder := []string{"identity", "census", "identity", "console", "baseline", "mid", "postCensus"}
+		if !reflect.DeepEqual(order, wantOrder) {
+			t.Fatalf("order = %v, want %v", order, wantOrder)
 		}
 		if censusRemaining <= inspectProbeBudget || censusRemaining > syncCensusBudget || censusRemaining < syncCensusBudget-time.Second {
 			t.Fatalf("synchronous census remaining = %v, want > %v and ~%v", censusRemaining, inspectProbeBudget, syncCensusBudget)
 		}
-		if baseCalls != 1 || midCalls != 1 || recheckCalls != 1 {
-			t.Fatalf("baseCalls=%d midCalls=%d recheckCalls=%d, want 1, 1, 1", baseCalls, midCalls, recheckCalls)
+		if baseRemaining <= inspectProbeBudget-time.Second || baseRemaining > inspectProbeBudget {
+			t.Fatalf("baseline remaining = %v, want (~%v)", baseRemaining, inspectProbeBudget)
 		}
-		if !postLive {
-			t.Fatal("post-census context expired")
+		if postRemaining <= inspectProbeBudget-time.Second || postRemaining > inspectProbeBudget {
+			t.Fatalf("post-census remaining = %v, want (~%v)", postRemaining, inspectProbeBudget)
 		}
-		if o.AccountedBytes != 4096 {
-			t.Fatalf("AccountedBytes = %d, want 4096", o.AccountedBytes)
+		if !baseDeadline.Equal(postDeadline) {
+			t.Fatalf("baseline deadline %v != post-census deadline %v", baseDeadline, postDeadline)
+		}
+		if !o.IdentityValid || !o.ConsoleAdmissible || !o.BaselineValid || o.AccountedBytes != 4096 {
+			t.Fatalf("unexpected observation: %+v", o)
 		}
 	})
 
@@ -92,11 +110,12 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		defer cancel()
 
 		var censusRemaining time.Duration
-		o := Observation{ConsoleAdmissible: true}
+		var o Observation
 		phase := inspectPhase{
-			consoleOwner: 501,
-			baseline:     func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid:          noopMid,
+			identity: noopIdentity,
+			console:  noopConsole,
+			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
+			mid:      noopMid,
 			census: func(ctx context.Context, _ []string, _ string, _ uint32) (int64, int64, error) {
 				d, ok := ctx.Deadline()
 				if !ok {
@@ -105,7 +124,6 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				censusRemaining = time.Until(d)
 				return 1024, 0, nil
 			},
-			recheck:    noopRecheck,
 			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
 		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
@@ -116,7 +134,7 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("synchronous census outlasting probe budget succeeds and leaves post-census ctx live", func(t *testing.T) {
+	t.Run("synchronous census outlasting probe budget gets fresh readiness budget afterward", func(t *testing.T) {
 		base := censusFixtureDir(t)
 		root := "/Users/macservejob"
 		if err := os.MkdirAll(filepath.Join(base, root), 0700); err != nil {
@@ -124,49 +142,46 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		}
 		censusFixtureFile(t, filepath.Join(base, root, "sim.dat"), 8192)
 
-		probeBudget := 10 * time.Millisecond
-		inCensus := make(chan struct{})
-		releaseCensus := make(chan struct{})
-		go func() {
-			<-inCensus
-			timer := time.NewTimer(2 * probeBudget)
-			defer timer.Stop()
-			<-timer.C
-			close(releaseCensus)
-		}()
-
+		probeBudget := 20 * time.Millisecond
 		callerCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		var postLive bool
 		var censusElapsed time.Duration
-		o := Observation{ConsoleAdmissible: true}
+		var censusEnd, readinessDeadline time.Time
+		var baseLive, postLive bool
+		var o Observation
 		phase := inspectPhase{
 			probeBudget:  probeBudget,
 			censusBudget: 5 * time.Second,
-			consoleOwner: 501,
-			baseline:     func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid:          noopMid,
+			identity:     noopIdentity,
+			console:      noopConsole,
 			census: func(ctx context.Context, roots []string, _ string, _ uint32) (int64, int64, error) {
 				started := time.Now()
 				blocked := false
 				slowStatat := func(fd int, name string, st *unix.Stat_t, flags int) error {
 					if name == "sim.dat" && !blocked {
 						blocked = true
-						close(inCensus)
+						timer := time.NewTimer(2 * probeBudget)
+						defer timer.Stop()
 						select {
 						case <-ctx.Done():
 							return ctx.Err()
-						case <-releaseCensus:
+						case <-timer.C:
 						}
 					}
 					return unix.Fstatat(fd, name, st, flags)
 				}
 				n, prod, err := census{base: base, statat: slowStatat}.account(ctx, roots)
-				censusElapsed = time.Since(started)
+				censusEnd = time.Now()
+				censusElapsed = censusEnd.Sub(started)
 				return n, prod, err
 			},
-			recheck: noopRecheck,
+			baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+				baseLive = ctx.Err() == nil
+				readinessDeadline, _ = ctx.Deadline()
+				return "boot-1", nil, nil
+			},
+			mid: noopMid,
 			postCensus: func(ctx context.Context) (CoexistenceState, error) {
 				postLive = ctx.Err() == nil
 				return CoexistenceState{}, nil
@@ -178,8 +193,11 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		if censusElapsed < probeBudget {
 			t.Fatalf("censusElapsed = %v, want >= probeBudget %v", censusElapsed, probeBudget)
 		}
-		if !postLive {
-			t.Fatal("post-census context expired after synchronous census")
+		if !baseLive || !postLive {
+			t.Fatalf("readiness context expired after slow census: baseLive=%v postLive=%v", baseLive, postLive)
+		}
+		if !readinessDeadline.After(censusEnd) {
+			t.Fatalf("readiness deadline %v not after censusEnd %v", readinessDeadline, censusEnd)
 		}
 		if o.AccountedBytes <= 0 {
 			t.Fatalf("AccountedBytes = %d, want > 0", o.AccountedBytes)
@@ -199,13 +217,24 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		callerCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		o := Observation{ConsoleAdmissible: true}
+		readinessCalled := false
+		var o Observation
 		phase := inspectPhase{
 			probeBudget:  10 * time.Millisecond,
 			censusBudget: 20 * time.Millisecond,
-			consoleOwner: 501,
-			baseline:     func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid:          noopMid,
+			identity:     noopIdentity,
+			console: func() bool {
+				readinessCalled = true
+				return true
+			},
+			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) {
+				readinessCalled = true
+				return "boot-1", nil, nil
+			},
+			mid: func(obs *Observation) error {
+				readinessCalled = true
+				return noopMid(obs)
+			},
 			census: func(ctx context.Context, roots []string, _ string, _ uint32) (int64, int64, error) {
 				slowStatat := func(fd int, name string, st *unix.Stat_t, flags int) error {
 					if name == "b" {
@@ -215,12 +244,17 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				}
 				return census{base: base, statat: slowStatat}.account(ctx, roots)
 			},
-			recheck:    noopRecheck,
-			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
+			postCensus: func(context.Context) (CoexistenceState, error) {
+				readinessCalled = true
+				return CoexistenceState{}, nil
+			},
 		}
 		_, err := phase.run(callerCtx, nil, &o, []string{root}, root, 6202, "", "", nil, nil)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if readinessCalled {
+			t.Fatal("readiness pass ran after census timed out")
 		}
 		msg := err.Error()
 		for _, want := range []string{"mutable census " + root, "context deadline exceeded after ", "entries walked)"} {
@@ -230,14 +264,17 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("daemon path uses Run probe deadline and skips synchronous post-census recheck", func(t *testing.T) {
+	t.Run("daemon path uses Run probe deadline and preserves main ordering", func(t *testing.T) {
 		bgCtx, bgCancel := context.WithCancel(context.Background())
 		defer bgCancel()
 		bg := newBackground(bgCtx)
+		var order []string
 		bg.baseline.run = func(context.Context, guiBaselineKey) (string, []worker.ProcessIdentity, error) {
+			order = append(order, "tracker-baseline")
 			return "boot-1", nil, nil
 		}
 		bg.census.run = func(context.Context, []string, string, uint32) (int64, int64, error) {
+			order = append(order, "tracker-census")
 			return 2048, 0, nil
 		}
 
@@ -247,18 +284,22 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		wantDeadline, _ := probeCtx.Deadline()
 
 		var postDeadline time.Time
-		var midCalls, recheckCalls int
 		var o Observation
 		phase := inspectPhase{
+			identity: func() error {
+				order = append(order, "identity")
+				return nil
+			},
+			console: func() bool {
+				order = append(order, "console")
+				return true
+			},
 			mid: func(obs *Observation) error {
-				midCalls++
+				order = append(order, "mid")
 				return noopMid(obs)
 			},
-			recheck: func(ctx context.Context) (syncReadiness, error) {
-				recheckCalls++
-				return noopRecheck(ctx)
-			},
 			postCensus: func(ctx context.Context) (CoexistenceState, error) {
+				order = append(order, "postCensus")
 				var ok bool
 				postDeadline, ok = ctx.Deadline()
 				if !ok {
@@ -270,14 +311,15 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		if _, err := phase.run(probeCtx, bg, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
 			t.Fatalf("daemon inspect failed: %v", err)
 		}
+		wantOrder := []string{"identity", "console", "tracker-baseline", "mid", "tracker-census", "postCensus"}
+		if !reflect.DeepEqual(order, wantOrder) {
+			t.Fatalf("daemon order = %v, want %v", order, wantOrder)
+		}
 		if !postDeadline.Equal(wantDeadline) {
 			t.Fatalf("daemon post-census deadline = %v, want caller deadline %v", postDeadline, wantDeadline)
 		}
-		if midCalls != 1 || recheckCalls != 0 {
-			t.Fatalf("daemon midCalls=%d recheckCalls=%d, want 1 and 0", midCalls, recheckCalls)
-		}
-		if o.AccountedBytes != 2048 {
-			t.Fatalf("AccountedBytes = %d, want 2048", o.AccountedBytes)
+		if !o.IdentityValid || !o.ConsoleAdmissible || o.AccountedBytes != 2048 {
+			t.Fatalf("unexpected daemon observation: %+v", o)
 		}
 	})
 
@@ -302,6 +344,7 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		var o Observation
 		phase := inspectPhase{
 			identity: func() error { return identityErr },
+			console:  noopConsole,
 			mid:      noopMid,
 			postCensus: func(context.Context) (CoexistenceState, error) {
 				return CoexistenceState{}, nil
@@ -317,53 +360,63 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		if trackerCalled {
 			t.Fatal("GUI-baseline tracker was consulted despite failed identity check")
 		}
+		if o.IdentityValid {
+			t.Fatal("IdentityValid set despite failed identity check")
+		}
 	})
 
-	t.Run("missing recheck callback on synchronous path fails closed", func(t *testing.T) {
+	t.Run("missing required callbacks fail closed without setting IdentityValid", func(t *testing.T) {
 		var o Observation
 		phase := inspectPhase{
+			console:    noopConsole,
 			baseline:   func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
 			mid:        noopMid,
 			census:     func(context.Context, []string, string, uint32) (int64, int64, error) { return 0, 0, nil },
 			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
 		if _, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err == nil {
-			t.Fatal("expected error when recheck callback is nil on synchronous path")
+			t.Fatal("expected error when identity callback is nil")
+		}
+		if o.IdentityValid {
+			t.Fatal("IdentityValid must not be set when identity callback did not run")
 		}
 	})
 }
 
-func TestInspectSynchronousRechecksPreCensusFacts(t *testing.T) {
+func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 	verifiedAt := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	const ownerUID uint32 = 501
 
 	type liveState struct {
-		exited            []worker.ProcessIdentity
-		identityErr       error
-		consoleAdmissible bool
-		consoleOwner      uint32
-		persistence       worker.PersistenceAttestationMetadata
+		exited       []worker.ProcessIdentity
+		baselineErr  error
+		identityErr  error
+		consoleOwner uint32
+		persistence  worker.PersistenceAttestationMetadata
 	}
 
 	baseState := func() liveState {
 		return liveState{
-			consoleAdmissible: true,
-			consoleOwner:      501,
-			persistence:       worker.PersistenceAttestationMetadata{Valid: true, LastVerified: verifiedAt},
+			consoleOwner: ownerUID,
+			persistence:  worker.PersistenceAttestationMetadata{Valid: true, LastVerified: verifiedAt},
 		}
 	}
 
-	runWithMutation := func(t *testing.T, mutate func(*liveState)) (Observation, int, error) {
+	runWithMutation := func(t *testing.T, mutate func(*liveState)) (Observation, error) {
 		t.Helper()
 		state := baseState()
-		o := Observation{ConsoleAdmissible: state.consoleAdmissible}
-		baseCalls := 0
+		var o Observation
 		phase := inspectPhase{
-			consoleOwner: state.consoleOwner,
 			identity: func() error {
 				return state.identityErr
 			},
+			console: func() bool {
+				return hostguard.ConsoleAdmissible(state.consoleOwner, ownerUID) == nil
+			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) {
-				baseCalls++
+				if state.baselineErr != nil {
+					return "", nil, state.baselineErr
+				}
 				exited := append([]worker.ProcessIdentity(nil), state.exited...)
 				return "boot-1", exited, nil
 			},
@@ -378,53 +431,62 @@ func TestInspectSynchronousRechecksPreCensusFacts(t *testing.T) {
 				}
 				return 1024, 0, nil
 			},
-			recheck: func(context.Context) (syncReadiness, error) {
-				if state.identityErr != nil {
-					return syncReadiness{}, state.identityErr
-				}
-				return syncReadiness{
-					consoleAdmissible: state.consoleAdmissible,
-					consoleOwner:      state.consoleOwner,
-					persistence:       state.persistence,
-				}, nil
-			},
 			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
 		_, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
-		return o, baseCalls, err
+		return o, err
 	}
 
 	t.Run("unchanged facts succeed", func(t *testing.T) {
-		o, baseCalls, err := runWithMutation(t, nil)
+		o, err := runWithMutation(t, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if baseCalls != 1 {
-			t.Fatalf("baseCalls = %d, want 1", baseCalls)
-		}
-		if !o.ConsoleAdmissible || !o.Persistence.Valid || o.AccountedBytes != 1024 {
+		if !o.IdentityValid || !o.ConsoleAdmissible || !o.BaselineValid || !o.Persistence.Valid || o.AccountedBytes != 1024 {
 			t.Fatalf("unexpected observation: %+v", o)
 		}
 	})
 
-	t.Run("extra self-exited baseline PID during census is accepted", func(t *testing.T) {
-		o, baseCalls, err := runWithMutation(t, func(s *liveState) {
-			s.exited = []worker.ProcessIdentity{{PID: 42, Start: "100"}}
+	t.Run("console switch between owner and login window during census succeeds", func(t *testing.T) {
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.consoleOwner = 0 // login window is admissible per hostguard.ConsoleAdmissible
+		})
+		if err != nil {
+			t.Fatalf("expected 501->0 console switch to succeed, got: %v", err)
+		}
+		if !o.ConsoleAdmissible {
+			t.Fatalf("ConsoleAdmissible = false, want true for login window (UID 0)")
+		}
+	})
+
+	t.Run("console flip to inadmissible during census reports ConsoleAdmissible=false", func(t *testing.T) {
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.consoleOwner = 6202 // foreground job account is inadmissible
+		})
+		if err != nil {
+			t.Fatalf("unexpected error (console admissibility is recorded, not refused): %v", err)
+		}
+		if o.ConsoleAdmissible {
+			t.Fatal("ConsoleAdmissible = true, want false after post-census flip to job account")
+		}
+	})
+
+	t.Run("extra self-exited baseline PID during census is accepted with fresh exited list", func(t *testing.T) {
+		wantExited := []worker.ProcessIdentity{{PID: 42, Start: "100"}}
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.exited = wantExited
 		})
 		if err != nil {
 			t.Fatalf("expected extra exited baseline PID to be accepted, got: %v", err)
 		}
-		if baseCalls != 1 {
-			t.Fatalf("baseCalls = %d, want 1 (baseline must not be re-run after census)", baseCalls)
-		}
-		if !o.BaselineValid || o.AccountedBytes != 1024 {
-			t.Fatalf("unexpected observation: %+v", o)
+		if !o.BaselineValid || !reflect.DeepEqual(o.BaselineExited, wantExited) {
+			t.Fatalf("BaselineValid=%v BaselineExited=%+v, want true and %+v", o.BaselineValid, o.BaselineExited, wantExited)
 		}
 	})
 
-	t.Run("periodic persistence refresh advancing LastVerified is accepted", func(t *testing.T) {
+	t.Run("periodic persistence refresh advancing LastVerified during census is accepted", func(t *testing.T) {
 		refreshedAt := verifiedAt.Add(2 * time.Minute)
-		o, _, err := runWithMutation(t, func(s *liveState) {
+		o, err := runWithMutation(t, func(s *liveState) {
 			s.persistence.LastVerified = refreshedAt
 		})
 		if err != nil {
@@ -435,32 +497,81 @@ func TestInspectSynchronousRechecksPreCensusFacts(t *testing.T) {
 		}
 	})
 
-	t.Run("caller ctx canceled during post-census recheck returns error", func(t *testing.T) {
+	t.Run("GUI baseline becoming invalid during census fails with BaselineValid=false", func(t *testing.T) {
+		baseErr := errors.New("job launchd domain environment drift")
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.baselineErr = baseErr
+		})
+		if !errors.Is(err, baseErr) {
+			t.Fatalf("err = %v, want %v", err, baseErr)
+		}
+		if o.BaselineValid {
+			t.Fatal("BaselineValid = true, want false when post-census baseline fails")
+		}
+	})
+
+	t.Run("persistence revocation during census reports revoked post-census state", func(t *testing.T) {
+		revokedAt := verifiedAt.Add(time.Minute)
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.persistence = worker.PersistenceAttestationMetadata{
+				Valid:        false,
+				NeedsReview:  true,
+				LastVerified: verifiedAt,
+				RevokedAt:    revokedAt,
+				Reason:       "unexpected persistence item",
+			}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error (persistence status is recorded in Observation): %v", err)
+		}
+		if o.Persistence.Valid || !o.Persistence.NeedsReview || !o.Persistence.RevokedAt.Equal(revokedAt) {
+			t.Fatalf("Persistence = %+v, want post-census revoked state", o.Persistence)
+		}
+	})
+
+	t.Run("persistence NeedsReview flip during census reports post-census state", func(t *testing.T) {
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.persistence.NeedsReview = true
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !o.Persistence.NeedsReview {
+			t.Fatalf("Persistence.NeedsReview = false, want true")
+		}
+	})
+
+	t.Run("broker identity failure developing during census fails closed", func(t *testing.T) {
+		idErr := errors.New("broker identity mismatch")
+		o, err := runWithMutation(t, func(s *liveState) {
+			s.identityErr = idErr
+		})
+		if !errors.Is(err, idErr) {
+			t.Fatalf("err = %v, want %v", err, idErr)
+		}
+		if o.IdentityValid {
+			t.Fatal("IdentityValid = true, want false when post-census identity fails")
+		}
+	})
+
+	t.Run("caller ctx canceled during readiness mid returns error without calling postCensus", func(t *testing.T) {
 		callerCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		o := Observation{ConsoleAdmissible: true}
+		var o Observation
 		postCalled := false
 		phase := inspectPhase{
-			consoleOwner: 501,
-			baseline:     func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
+			identity: func() error { return nil },
+			console:  func() bool { return true },
+			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
 			mid: func(obs *Observation) error {
 				obs.BaselineValid = true
-				obs.Persistence = worker.PersistenceAttestationMetadata{Valid: true, LastVerified: verifiedAt}
+				// Simulate cancellation arriving while native samplers run without ctx.
+				cancel()
 				return nil
 			},
 			census: func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
-			recheck: func(context.Context) (syncReadiness, error) {
-				// Simulate cancellation arriving while native samplers run without ctx.
-				cancel()
-				return syncReadiness{
-					consoleAdmissible: true,
-					consoleOwner:      501,
-					persistence:       worker.PersistenceAttestationMetadata{Valid: true, LastVerified: verifiedAt},
-				}, nil
-			},
 			postCensus: func(context.Context) (CoexistenceState, error) {
-				// Coexistence can return nil on a canceled ctx when PF is optional.
 				postCalled = true
 				return CoexistenceState{}, nil
 			},
@@ -470,60 +581,35 @@ func TestInspectSynchronousRechecksPreCensusFacts(t *testing.T) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		if postCalled {
-			t.Fatal("postCensus called after caller ctx was canceled during recheck")
+			t.Fatal("postCensus called after caller ctx was canceled during readiness mid")
 		}
 	})
 
-	cases := []struct {
-		name    string
-		mutate  func(*liveState)
-		wantErr string
-	}{
-		{
-			name:    "console admissibility loss during census fails closed",
-			mutate:  func(s *liveState) { s.consoleAdmissible = false; s.consoleOwner = 6202 },
-			wantErr: "console ownership changed during the census",
-		},
-		{
-			name:    "console owner switch during census fails closed",
-			mutate:  func(s *liveState) { s.consoleOwner = 0 },
-			wantErr: "console ownership changed during the census",
-		},
-		{
-			name: "persistence revocation during census fails closed",
-			mutate: func(s *liveState) {
-				s.persistence = worker.PersistenceAttestationMetadata{
-					Valid:        false,
-					NeedsReview:  true,
-					LastVerified: verifiedAt,
-					RevokedAt:    verifiedAt.Add(time.Minute),
-					Reason:       "unexpected persistence item",
-				}
-			},
-			wantErr: "persistence attestation changed during the census",
-		},
-		{
-			name: "persistence NeedsReview flip during census fails closed",
-			mutate: func(s *liveState) {
-				s.persistence.NeedsReview = true
-			},
-			wantErr: "persistence attestation changed during the census",
-		},
-		{
-			name:    "identity check error after census fails closed",
-			mutate:  func(s *liveState) { s.identityErr = errors.New("broker identity mismatch") },
-			wantErr: "readiness after the census: broker identity mismatch",
-		},
-	}
+	t.Run("caller ctx canceled during postCensus returns error even when postCensus returns nil", func(t *testing.T) {
+		callerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := runWithMutation(t, tc.mutate)
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("err = %v, want error containing %q", err, tc.wantErr)
-			}
-		})
-	}
+		var o Observation
+		phase := inspectPhase{
+			identity: func() error { return nil },
+			console:  func() bool { return true },
+			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
+			mid: func(obs *Observation) error {
+				obs.BaselineValid = true
+				return nil
+			},
+			census: func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
+			postCensus: func(context.Context) (CoexistenceState, error) {
+				// Coexistence can return nil on a canceled ctx when PF is optional.
+				cancel()
+				return CoexistenceState{}, nil
+			},
+		}
+		_, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func TestMutableAccountingDeadlineErrorIncludesDurationAndEntries(t *testing.T) {

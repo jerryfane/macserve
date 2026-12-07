@@ -147,26 +147,36 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, errors.New("unsupported job home")
 	}
 	o := Observation{JobUID: wc.JobUID, Profiles: map[string]string{}}
-	// Recorded, not refused: health stays publishable and is invalid while a
-	// foreground job session (or any non-owner account) owns the console.
-	var consoleOwner uint32
-	o.ConsoleAdmissible, consoleOwner = observeConsole(wc.OwnerUID)
-	baseline, err := protectedRead(wc.BaselinePath)
-	if err != nil {
-		return invalid, err
+	var baseline, persistence []byte
+	readProtected := func() error {
+		var err error
+		baseline, err = protectedRead(wc.BaselinePath)
+		if err != nil {
+			return err
+		}
+		o.BaselineSHA256 = digest(baseline)
+		persistence, err = protectedRead(wc.PersistencePath)
+		return err
 	}
-	o.BaselineSHA256 = digest(baseline)
-	persistence, err := protectedRead(wc.PersistencePath)
-	if err != nil {
-		return invalid, err
+	if bg != nil {
+		if err := readProtected(); err != nil {
+			return invalid, err
+		}
 	}
 	roots := []string{"/Library/macserve/var", account.HomeDir}
 	phase := inspectPhase{
-		consoleOwner: consoleOwner,
 		identity: func() error {
 			return hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID)
 		},
+		console: func() bool {
+			// Recorded, not refused: health stays publishable and is invalid while a
+			// foreground job session (or any non-owner account) owns the console.
+			return hostguard.CheckConsole(wc.OwnerUID) == nil
+		},
 		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
+			if err := readProtected(); err != nil {
+				return "", nil, err
+			}
 			return worker.ObserveGUIBaseline(baseCtx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
 		},
 		mid: func(obs *Observation) error {
@@ -198,21 +208,6 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return err
 		},
 		census: accountBytes,
-		recheck: func(context.Context) (syncReadiness, error) {
-			if err := hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID); err != nil {
-				return syncReadiness{}, err
-			}
-			admissible, owner := observeConsole(wc.OwnerUID)
-			status, statusErr := worker.PersistenceAttestationStatus(opts)
-			if statusErr != nil {
-				status.Valid = false
-			}
-			return syncReadiness{
-				consoleAdmissible: admissible,
-				consoleOwner:      owner,
-				persistence:       status,
-			}, nil
-		},
 		postCensus: func(postCtx context.Context) (CoexistenceState, error) {
 			// Protected records cannot be silently replaced between their digest and use.
 			for p, old := range map[string][]byte{wc.BaselinePath: baseline, wc.PersistencePath: persistence} {
@@ -232,46 +227,27 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	return o, nil
 }
 
-func observeConsole(ownerUID uint32) (admissible bool, consoleOwner uint32) {
-	uid, err := hostguard.ConsoleUID()
-	if err != nil {
-		return false, 0
-	}
-	if err := hostguard.ConsoleAdmissible(uid, ownerUID); err != nil {
-		return false, uid
-	}
-	return true, uid
-}
-
-// syncReadiness holds the pre-census readiness facts that a multi-minute
-// synchronous census window can invalidate and that gate approval.
-type syncReadiness struct {
-	consoleAdmissible bool
-	consoleOwner      uint32
-	persistence       worker.PersistenceAttestationMetadata
-}
-
 // inspectPhase runs the timed identity, baseline, readiness, census, and
 // post-census steps of inspect under the budgets for bg. Daemon probes
 // (bg != nil) run under Run's single inspectProbeBudget deadline because slow
 // observations run in background trackers; broker identity is validated before
 // consulting the GUI-baseline tracker so a tracker timeout cannot hide an
 // identity failure or consume the post-tracker probe reserve. Synchronous
-// callers (bg == nil: Inspect, Check, qualification snapshot/carry, CLI) bound
-// ObserveGUIBaseline to inspectProbeBudget, give the byte census
-// syncCensusBudget under the caller's ctx, recheck only the readiness facts
-// that the census window can invalidate (broker identity, console admissibility
-// and owner, persistence attestation validity/revocation), and let
-// ObserveCoexistence apply its own 8 s / 2 s command budgets.
+// callers (bg == nil: Inspect, Check, qualification snapshot/carry, CLI) check
+// broker identity before touching the job home, run the byte census first under
+// syncCensusBudget derived from the caller's ctx, and then run the entire
+// readiness pass (identity, console, protected reads, GUI baseline,
+// persistence/admission/profiles/memory pressure, protected-file rereads, and
+// coexistence) under a fresh inspectProbeBudget context derived from the caller
+// ctx so every returned readiness fact is sampled after the census.
 type inspectPhase struct {
 	probeBudget  time.Duration
 	censusBudget time.Duration
-	consoleOwner uint32
 	identity     func() error
+	console      func() bool
 	baseline     func(context.Context) (string, []worker.ProcessIdentity, error)
 	mid          func(*Observation) error
 	census       func(context.Context, []string, string, uint32) (int64, int64, error)
-	recheck      func(context.Context) (syncReadiness, error)
 	postCensus   func(context.Context) (CoexistenceState, error)
 }
 
@@ -285,11 +261,11 @@ func (p inspectPhase) run(
 	baselinePath, persistencePath string,
 	baselineBytes, persistenceBytes []byte,
 ) (CoexistenceState, error) {
-	if p.postCensus == nil {
-		return CoexistenceState{}, errors.New("inspection phase missing post-census check")
+	if p.identity == nil || p.console == nil || p.mid == nil || p.postCensus == nil {
+		return CoexistenceState{}, errors.New("inspection phase missing required callback")
 	}
-	if bg == nil && (p.baseline == nil || p.census == nil || p.recheck == nil) {
-		return CoexistenceState{}, errors.New("synchronous inspection phase missing baseline, census, or recheck callback")
+	if bg == nil && (p.baseline == nil || p.census == nil) {
+		return CoexistenceState{}, errors.New("synchronous inspection phase missing baseline or census callback")
 	}
 	probeBudget := p.probeBudget
 	if probeBudget <= 0 {
@@ -299,72 +275,61 @@ func (p inspectPhase) run(
 	if censusBudget <= 0 {
 		censusBudget = syncCensusBudget
 	}
-	if p.identity != nil {
-		if err := p.identity(); err != nil {
-			return CoexistenceState{}, err
-		}
-	}
-	o.IdentityValid = true
-	var err error
-	if bg != nil {
-		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, baselineBytes, persistenceBytes, jobUID)
-	} else {
-		baseCtx, baseCancel := context.WithTimeout(ctx, probeBudget)
-		o.Boot, o.BaselineExited, err = p.baseline(baseCtx)
-		baseCancel()
-	}
-	if err != nil {
+	if err := p.identity(); err != nil {
 		return CoexistenceState{}, err
 	}
-	if p.mid != nil {
+	var err error
+	if bg != nil {
+		o.IdentityValid = true
+		o.ConsoleAdmissible = p.console()
+		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, baselineBytes, persistenceBytes, jobUID)
+		if err != nil {
+			return CoexistenceState{}, err
+		}
 		if err = p.mid(o); err != nil {
 			return CoexistenceState{}, err
 		}
-	}
-	if bg != nil {
 		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, jobHome, jobUID)
-	} else {
-		censusCtx, censusCancel := context.WithTimeout(ctx, censusBudget)
-		o.AccountedBytes, o.ProductsBytes, err = p.census(censusCtx, roots, jobHome, jobUID)
-		censusCancel()
+		if err != nil {
+			return CoexistenceState{}, err
+		}
+		if err = ctx.Err(); err != nil {
+			return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
+		}
+		return p.postCensus(ctx)
 	}
+	censusCtx, censusCancel := context.WithTimeout(ctx, censusBudget)
+	o.AccountedBytes, o.ProductsBytes, err = p.census(censusCtx, roots, jobHome, jobUID)
+	censusCancel()
 	if err != nil {
 		return CoexistenceState{}, err
 	}
 	if err = ctx.Err(); err != nil {
 		return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
 	}
-	if bg == nil {
-		after, err := p.recheck(ctx)
-		if err != nil {
-			return CoexistenceState{}, fmt.Errorf("inspection: readiness after the census: %w", err)
-		}
-		before := syncReadiness{
-			consoleAdmissible: o.ConsoleAdmissible,
-			consoleOwner:      p.consoleOwner,
-			persistence:       o.Persistence,
-		}
-		if err := checkSyncReadiness(before, after); err != nil {
-			return CoexistenceState{}, err
-		}
-		o.Persistence = after.persistence
-		if err = ctx.Err(); err != nil {
-			return CoexistenceState{}, fmt.Errorf("inspection after the recheck: %w", err)
-		}
+	readinessCtx, readinessCancel := context.WithTimeout(ctx, probeBudget)
+	defer readinessCancel()
+	if err = p.identity(); err != nil {
+		return CoexistenceState{}, err
 	}
-	return p.postCensus(ctx)
-}
-
-func checkSyncReadiness(before, after syncReadiness) error {
-	if before.consoleAdmissible != after.consoleAdmissible || (before.consoleAdmissible && before.consoleOwner != after.consoleOwner) {
-		return errors.New("inspection: console ownership changed during the census")
+	o.IdentityValid = true
+	o.ConsoleAdmissible = p.console()
+	o.Boot, o.BaselineExited, err = p.baseline(readinessCtx)
+	if err != nil {
+		return CoexistenceState{}, err
 	}
-	if persistenceReady(before.persistence) != persistenceReady(after.persistence) {
-		return errors.New("inspection: persistence attestation changed during the census")
+	if err = p.mid(o); err != nil {
+		return CoexistenceState{}, err
 	}
-	return nil
-}
-
-func persistenceReady(p worker.PersistenceAttestationMetadata) bool {
-	return p.Valid && !p.NeedsReview && p.RevokedAt.IsZero()
+	if err = readinessCtx.Err(); err != nil {
+		return CoexistenceState{}, fmt.Errorf("inspection readiness: %w", err)
+	}
+	coexistence, err := p.postCensus(readinessCtx)
+	if err != nil {
+		return CoexistenceState{}, err
+	}
+	if err = readinessCtx.Err(); err != nil {
+		return CoexistenceState{}, fmt.Errorf("inspection after readiness: %w", err)
+	}
+	return coexistence, nil
 }
