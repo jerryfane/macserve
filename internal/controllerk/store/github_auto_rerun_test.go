@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"testing"
@@ -213,6 +214,15 @@ func TestGitHubStalledAttemptRerunsOnce(t *testing.T) {
 
 // #237 redesign: a failed attempt with infra_retry=runner_launch_refused gets
 // one automatic rerun; a failed automatic rerun with the hint stands.
+func githubInfraRetryDecision(ctx context.Context, s *Store, jobID string) (infraRetryDecision, error) {
+	var decision string
+	err := s.db.QueryRowContext(ctx, "SELECT infra_retry_decision FROM github_attempts WHERE job_id=?", jobID).Scan(&decision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return infraRetryDecisionNone, nil
+	}
+	return infraRetryDecision(decision), err
+}
+
 func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	ctx := context.Background()
 	s, _ := githubStore(t)
@@ -226,8 +236,8 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 		requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, at), nil)
 	}
 	finishWithHint("epoch-1", testNow)
-	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionPending {
-		t.Fatalf("decision after hinted finish = %q, %v; want %q", dec, err, InfraRetryDecisionPending)
+	if dec, err := githubInfraRetryDecision(ctx, s, first.JobID); err != nil || dec != infraRetryDecisionPending {
+		t.Fatalf("decision after hinted finish = %q, %v; want %q", dec, err, infraRetryDecisionPending)
 	}
 	if due, err := s.GitHubRunDue(ctx, first.Key); err != nil || !due {
 		t.Fatalf("GitHubRunDue for failed-with-hint attempt = %v, %v; want true", due, err)
@@ -236,12 +246,12 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	if err != nil || rerun.JobID == first.JobID || rerun.Key != first.Key || getJob(t, s, rerun.JobID).State != model.Queued {
 		t.Fatalf("runner_launch_refused attempt not rerun: %+v %v", rerun, err)
 	}
-	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionRerun {
-		t.Fatalf("decision after automatic rerun = %q, %v; want %q", dec, err, InfraRetryDecisionRerun)
+	if dec, err := githubInfraRetryDecision(ctx, s, first.JobID); err != nil || dec != infraRetryDecisionRerun {
+		t.Fatalf("decision after automatic rerun = %q, %v; want %q", dec, err, infraRetryDecisionRerun)
 	}
 	finishWithHint("epoch-1", testNow.Add(2*time.Minute))
-	if dec, err := s.GitHubInfraRetryDecision(ctx, rerun.JobID); err != nil || dec != InfraRetryDecisionDeclined {
-		t.Fatalf("decision for automatic rerun with hint = %q, %v; want %q", dec, err, InfraRetryDecisionDeclined)
+	if dec, err := githubInfraRetryDecision(ctx, s, rerun.JobID); err != nil || dec != infraRetryDecisionDeclined {
+		t.Fatalf("decision for automatic rerun with hint = %q, %v; want %q", dec, err, infraRetryDecisionDeclined)
 	}
 	if due, err := s.GitHubRunDue(ctx, first.Key); err != nil || due {
 		t.Fatalf("GitHubRunDue for failed automatic attempt = %v, %v; want false", due, err)
@@ -298,8 +308,8 @@ func TestGitHubInfraRetryConcurrentEnsureSingleReplacement(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM github_attempts WHERE run_key=?", first.Key).Scan(&totalAttempts); err != nil || totalAttempts != 2 {
 		t.Fatalf("attempt count = %d, %v; want 2", totalAttempts, err)
 	}
-	if dec, err := s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != InfraRetryDecisionRerun {
-		t.Fatalf("first attempt decision = %q, %v; want %q", dec, err, InfraRetryDecisionRerun)
+	if dec, err := githubInfraRetryDecision(ctx, s, first.JobID); err != nil || dec != infraRetryDecisionRerun {
+		t.Fatalf("first attempt decision = %q, %v; want %q", dec, err, infraRetryDecisionRerun)
 	}
 }
 

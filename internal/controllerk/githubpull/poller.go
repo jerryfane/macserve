@@ -1175,13 +1175,9 @@ func (p *Poller) admitConsumer(ctx context.Context, policy githubwire.Policy, pu
 		return nil, err
 	}
 	if err == nil && existing.JobID != "" {
-		if s.blocked != "" {
-			if _, err := p.options.Store.DeclineGitHubInfraRetry(ctx, input.Run.Key); err != nil {
-				return failure, err
-			}
-		}
-		// A service-ended attempt stays current until the products are
-		// ready, when an ensure admission reruns it.
+		// An ended attempt awaiting automatic rerun stays current (with any
+		// pending infra-retry decision intact) until products are ready, when
+		// an ensure admission reruns it.
 		return failure, nil
 	}
 	if s.blocked != "" {

@@ -149,15 +149,16 @@ func (c *Controller) recordStalled(ctx context.Context, job model.Job, completio
 	return err
 }
 
-func validateCompletion(job model.Job, result worker.Result, infraRetry model.InfraRetry, stalled bool) error {
-	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
+func validateCompletion(job model.Job, completion protocol.Completion) error {
+	result, infraRetry := completion.Result, completion.InfraRetry
+	if !completion.AdmissionRefused.Valid() || result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
 		return store.ErrInvalid
 	}
 	if infraRetry == model.InfraRetryRunnerLaunchRefused {
 		if job.Request.Kind != model.SimulatorUITest {
 			return store.ErrInvalid
 		}
-		if result.State != model.Failed && !(stalled && result.State == model.Cancelled) {
+		if result.State != model.Failed && !(completion.Stalled && result.State == model.Cancelled) {
 			return store.ErrInvalid
 		}
 	}
@@ -167,9 +168,6 @@ func validateCompletion(job model.Job, result worker.Result, infraRetry model.In
 func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry) error {
 	ctx, cancel := context.WithTimeout(ctx, c.options.DeliveryTimeout)
 	defer cancel()
-	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
-		return store.ErrInvalid
-	}
 	digest, err := completionDigest(result)
 	if err != nil {
 		return err
@@ -178,10 +176,6 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 	defer c.evidenceMu.Unlock()
 	job, err = c.options.Store.Get(ctx, job.ID)
 	if err != nil {
-		return err
-	}
-	jobStalled := job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelStalled
-	if err := validateCompletion(job, result, infraRetry, jobStalled); err != nil {
 		return err
 	}
 	if job.State.Terminal() {

@@ -492,6 +492,33 @@ func TestReview241RetryHintIntakeProbe(t *testing.T) {
 			t.Fatalf("reported-success job persisted infra_retry=%q, want empty", job.InfraRetry)
 		}
 	})
+
+	// #243: a failed build completion carrying both a valid admission refusal
+	// and the UI-only retry hint must be rejected with 400 before any lease
+	// mutation (preparing -> cancelling, source worker_admission).
+	t.Run("build_admission_refusal_with_ui_retry_hint_does_not_mutate_lease", func(t *testing.T) {
+		f := newRuntime(t)
+		lease := f.lease(t, model.Build)
+		result := f.result(t, lease)
+		code := 65
+		result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Failed, "acl census unavailable", true, &code
+		completion := map[string]any{
+			"result":            result,
+			"seal":              buildseal.Envelope{},
+			"admission_refused": protocol.AdmissionACLCensusUnavailable,
+			"infra_retry":       model.InfraRetryRunnerLaunchRefused,
+		}
+		if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusBadRequest {
+			t.Fatalf("completion status = %d, want 400", status)
+		}
+		job, err := f.db.Get(context.Background(), lease.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.State != model.Preparing || job.CancelRequested || job.CancelReason != nil || job.InfraRetry != "" {
+			t.Fatalf("rejected completion mutated lease: state=%s cancel_requested=%v cancel_reason=%+v infra_retry=%q", job.State, job.CancelRequested, job.CancelReason, job.InfraRetry)
+		}
+	})
 }
 
 func TestFinalizingHeartbeatsCannotExtendBound(t *testing.T) {
