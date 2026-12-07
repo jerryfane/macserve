@@ -19,10 +19,25 @@ const healthLifetime = 40 * time.Second
 // as lost maintenance.
 const DefaultProbeOutage = 10 * time.Minute
 
+// inspectProbeBudget bounds one daemon maintenance probe (bg != nil in
+// inspect). Slow observations run in background trackers (censusTracker,
+// guiBaselineTracker), so each probe stays short.
+const inspectProbeBudget = 8 * time.Second
+
 // censusBudget bounds one background byte census (see censusTracker). Under
 // heavy builds a census of the workspaces and job home has outlasted the 8 s
 // probe for minutes; it now keeps running instead of failing each probe.
 const censusBudget = 120 * time.Second
+
+// syncCensusBudget bounds the synchronous byte census used by Inspect and
+// Check (bg == nil in inspect: qualification snapshot/carry and the CLI). The
+// census walk is capped at 1,000,000 entries / depth 128 (account.go); on a
+// grown job home (e.g. simulator data under /Users/macservejob) under load,
+// walking up to 1,000,000 entries at ~5,500-10,000 entries/s takes 100-180 s
+// and outlasts the 8 s daemon probe budget. Three minutes covers the full
+// entry bound with headroom while staying well inside qualification's 9-minute
+// worker.PersistenceOperationTimeout and still failing boundedly if stalled.
+const syncCensusBudget = 3 * time.Minute
 
 // censusMaxAge is how long a completed successful census may stand in for one
 // still running. It is the worst-case age of the accounted bytes and of the
