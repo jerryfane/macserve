@@ -127,29 +127,13 @@ func (c *Controller) drainRefused(ctx context.Context, a *execution, current mod
 	return false, store.ErrLease
 }
 
-// workerStopCause resolves the single worker-initiated stop cause from a
-// completion at intake. Stalled takes precedence over RunnerLaunchRefused when
-// both are set.
-func workerStopCause(completion protocol.Completion) (model.CancelSource, string, bool) {
-	switch {
-	case completion.Stalled:
-		return model.CancelStalled, "worker ended the job: stalled", true
-	case completion.RunnerLaunchRefused:
-		return model.CancelRunnerLaunch, "worker ended the job: runner launch refused", true
-	default:
-		return "", "", false
-	}
-}
-
-// recordWorkerStop records a completion the worker reports as its own end of
-// the job (stalled or runner_launch_refused) as the controller's service
-// cancellation before complete judges it: the job ends cancelled by the
-// service, and pull mode reruns its head once (store's serviceEnded; #201,
-// #237). A job already terminal, or already cancelled for another cause, keeps
-// its record.
-func (c *Controller) recordWorkerStop(ctx context.Context, job model.Job, completion protocol.Completion) error {
-	source, event, ok := workerStopCause(completion)
-	if !ok || job.State.Terminal() {
+// recordStalled records a completion the worker reports as stalled as the
+// controller's service cancellation before complete judges it: the job ends
+// cancelled by the service, and pull mode reruns its head once (store's
+// serviceEnded; #201). A job already terminal, or already cancelled for
+// another cause, keeps its record.
+func (c *Controller) recordStalled(ctx context.Context, job model.Job, completion protocol.Completion) error {
+	if !completion.Stalled || job.State.Terminal() {
 		return nil
 	}
 	c.mu.Lock()
@@ -161,14 +145,29 @@ func (c *Controller) recordWorkerStop(ctx context.Context, job model.Job, comple
 	if err != nil {
 		return err
 	}
-	_, err = c.cancelJob(ctx, current, event, model.CancelReason{Source: source, Detail: completion.Result.Reason}, c.options.Now())
+	_, err = c.cancelJob(ctx, current, "worker ended the job: stalled", model.CancelReason{Source: model.CancelStalled, Detail: completion.Result.Reason}, c.options.Now())
 	return err
 }
 
-func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope) error {
+func validateCompletion(job model.Job, result worker.Result, infraRetry model.InfraRetry, stalled bool) error {
+	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
+		return store.ErrInvalid
+	}
+	if infraRetry == model.InfraRetryRunnerLaunchRefused {
+		if job.Request.Kind != model.SimulatorUITest {
+			return store.ErrInvalid
+		}
+		if result.State != model.Failed && !(stalled && result.State == model.Cancelled) {
+			return store.ErrInvalid
+		}
+	}
+	return nil
+}
+
+func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry) error {
 	ctx, cancel := context.WithTimeout(ctx, c.options.DeliveryTimeout)
 	defer cancel()
-	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 {
+	if result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
 		return store.ErrInvalid
 	}
 	digest, err := completionDigest(result)
@@ -179,6 +178,10 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 	defer c.evidenceMu.Unlock()
 	job, err = c.options.Store.Get(ctx, job.ID)
 	if err != nil {
+		return err
+	}
+	jobStalled := job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelStalled
+	if err := validateCompletion(job, result, infraRetry, jobStalled); err != nil {
 		return err
 	}
 	if job.State.Terminal() {
@@ -253,8 +256,12 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 		if err := encoder.Encode(completion); err != nil {
 			return err
 		}
+		persistedHint := model.InfraRetry("")
+		if result.State == model.Failed && normalized.State == model.Failed && normalized.CleanupOK {
+			persistedHint = infraRetry
+		}
 		c.mu.Lock()
-		err = c.options.Store.Finish(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, c.options.Now())
+		err = c.options.Store.Finish(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, persistedHint, c.options.Now())
 		if err == nil {
 			delete(c.productsRefused, job.ID)
 		}
@@ -314,30 +321,16 @@ func normalizeCancellation(result *worker.Result, job model.Job, now time.Time) 
 	if job.Deadline != nil && !now.Before(*job.Deadline) {
 		result.State = model.TimedOut
 		result.Reason = "job deadline exceeded"
-	} else if prefix, ok := workerStopReasonPrefix(job); ok {
-		// The worker's own reason names the stall limit or runner-launch refusal.
+	} else if job.CancelRequested && job.CancelReason != nil && job.CancelReason.Source == model.CancelStalled {
+		// The worker's own reason names the stall limit.
 		result.State = model.Cancelled
-		if !strings.HasPrefix(result.Reason, prefix) {
-			result.Reason = prefix
+		if !strings.HasPrefix(result.Reason, "stalled") {
+			result.Reason = "stalled"
 		}
 		result.Reason, _, _ = strings.Cut(result.Reason, "\n")
 	} else if job.CancelRequested {
 		result.State = model.Cancelled
 		result.Reason = "cancellation requested"
-	}
-}
-
-func workerStopReasonPrefix(job model.Job) (string, bool) {
-	if !job.CancelRequested || job.CancelReason == nil {
-		return "", false
-	}
-	switch job.CancelReason.Source {
-	case model.CancelStalled:
-		return "stalled", true
-	case model.CancelRunnerLaunch:
-		return "runner launch refused", true
-	default:
-		return "", false
 	}
 }
 

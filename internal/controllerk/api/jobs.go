@@ -153,6 +153,10 @@ func jobView(job model.Job) map[string]any {
 	if job.CancelReason != nil {
 		view["cancel_reason"] = job.CancelReason
 	}
+	// Infrastructure retry hint recorded with a terminal failure; the receipt never carries it.
+	if job.InfraRetry != "" {
+		view["infra_retry"] = job.InfraRetry
+	}
 	if len(job.Result) > 0 {
 		var completion controller.Completion
 		if json.Unmarshal(job.Result, &completion) == nil {

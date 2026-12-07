@@ -79,17 +79,17 @@ const HeartbeatTimeout = 30 * time.Second
 // when the worker ended the job itself because its run command's output
 // stopped for its stall limit (worker.ErrStalled); the controller then
 // records the job cancelled by the service (model.CancelStalled), which
-// pull mode reruns once. RunnerLaunchRefused is set only when the worker
-// ended a simulator_ui_test job whose XCTest runner launch was refused by
-// the simulator (worker.ErrRunnerLaunchRefused); the controller then records
-// the job cancelled by the service (model.CancelRunnerLaunch), which pull
-// mode reruns once. Both ship the same way.
+// pull mode reruns once. InfraRetry is an optional retry hint recorded
+// alongside a failed completion (for example, model.InfraRetryRunnerLaunchRefused)
+// without altering the job's failed verdict, exit code, reason, logs or
+// receipt; the controller persists it in the same lease-bound completion
+// transaction and pull mode uses it to start at most one automatic rerun.
 type Completion struct {
-	Result              worker.Result      `json:"result"`
-	Seal                buildseal.Envelope `json:"seal"`
-	AdmissionRefused    AdmissionRefusal   `json:"admission_refused,omitempty"`
-	Stalled             bool               `json:"stalled,omitempty"`
-	RunnerLaunchRefused bool               `json:"runner_launch_refused,omitempty"`
+	Result           worker.Result      `json:"result"`
+	Seal             buildseal.Envelope `json:"seal"`
+	AdmissionRefused AdmissionRefusal   `json:"admission_refused,omitempty"`
+	Stalled          bool               `json:"stalled,omitempty"`
+	InfraRetry       model.InfraRetry   `json:"infra_retry,omitempty"`
 }
 
 // CompletionReply is the controller's answer (200) to a completion whose

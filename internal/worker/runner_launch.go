@@ -13,7 +13,11 @@ import (
 const (
 	runnerLaunchFailedMarker    = "Failed to install or launch the test runner"
 	runnerLaunchPreventedMarker = `Launch prevented due to "prevent launch" assertion`
-	runnerLaunchOverlap         = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker)) - 1
+	springBoardCrashPrefix      = "The system shell (SpringBoard:"
+	springBoardCrashSuffix      = ") probably crashed"
+	maxSpringBoardPIDDigits     = 10
+	maxSpringBoardCrashLen      = len(springBoardCrashPrefix) + maxSpringBoardPIDDigits + len(springBoardCrashSuffix)
+	runnerLaunchOverlap         = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker), maxSpringBoardCrashLen)
 )
 
 var (
@@ -22,10 +26,11 @@ var (
 )
 
 // classifyRunnerLaunchRefused reports whether a simulator_ui_test job that
-// ended with an ordinary non-zero exit and both runner-launch refusal markers
-// has test evidence consistent with no failure other than the refused runner
-// launch (#237). A nil summary counts only when noResultBundle proves no
-// results.xcresult was produced, distinct from an extractor failure.
+// ended with an ordinary non-zero exit and a known simulator runner-launch
+// failure signature has test evidence consistent with no failure other than
+// that runner-launch failure (#237). A nil summary counts only when
+// noResultBundle proves no results.xcresult was produced before invoking the
+// extractor, distinct from an extractor failure.
 func classifyRunnerLaunchRefused(kind model.Kind, exitCode int, hasMarkers bool, summary *evidence.Summary, noResultBundle bool) bool {
 	if kind != model.SimulatorUITest || exitCode <= 0 || !hasMarkers {
 		return false
@@ -52,23 +57,236 @@ func classifyRunnerLaunchRefused(kind model.Kind, exitCode int, hasMarkers bool,
 	return true
 }
 
-func isRunnerLaunchDiagnostic(msg string) bool {
-	return strings.Contains(msg, runnerLaunchFailedMarker) || strings.Contains(msg, runnerLaunchPreventedMarker)
+func hasPrefixAt[S ~string | ~[]byte](s S, pos int, prefix string) bool {
+	if len(s)-pos < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if s[pos+i] != prefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
-func isContainerRollupMessage(c evidence.TestCase, msg string) bool {
-	if c.ID == "" {
-		return false
+func matchSpringBoardCrashAt[S ~string | ~[]byte](s S, start int) (end int, ok bool) {
+	if !hasPrefixAt(s, start, springBoardCrashPrefix) {
+		return 0, false
 	}
-	suffix := " " + c.ID + " failed"
-	if !strings.HasSuffix(msg, suffix) {
-		return false
+	pos := start + len(springBoardCrashPrefix)
+	digits := 0
+	for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' && digits < maxSpringBoardPIDDigits {
+		pos++
+		digits++
 	}
-	switch strings.TrimSuffix(msg, suffix) {
-	case "Test Plan", "Unit test bundle", "UI test bundle", "Test Suite", "Device", "Test Plan Configuration", "Arguments":
+	if digits > 0 && hasPrefixAt(s, pos, springBoardCrashSuffix) {
+		return pos + len(springBoardCrashSuffix), true
+	}
+	return 0, false
+}
+
+func findSpringBoardCrash[S ~string | ~[]byte](s S) (start, end int, ok bool) {
+	limit := len(s) - (len(springBoardCrashPrefix) + 1 + len(springBoardCrashSuffix))
+	for i := 0; i <= limit; i++ {
+		if s[i] != springBoardCrashPrefix[0] {
+			continue
+		}
+		if end, ok := matchSpringBoardCrashAt(s, i); ok {
+			return i, end, true
+		}
+	}
+	return 0, 0, false
+}
+
+func isDiagnosticDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ';', ',', '.', '(', ')', '{', '}', '"', '\'':
 		return true
 	default:
 		return false
+	}
+}
+
+func trimDiagnosticDelimiters(s string) string {
+	i := 0
+	for i < len(s) && isDiagnosticDelimiter(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+func atClauseBoundary(s string, pos int) bool {
+	return pos == len(s) || isDiagnosticDelimiter(s[pos])
+}
+
+func matchExactClause(s, clause string) (int, bool) {
+	if strings.HasPrefix(s, clause) && atClauseBoundary(s, len(clause)) {
+		return len(clause), true
+	}
+	return 0, false
+}
+
+func isBundleIDChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+}
+
+func isBundleIDAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func consumeBundleID(s string) (int, bool) {
+	i := 0
+	for i < len(s) && isBundleIDChar(s[i]) {
+		i++
+	}
+	for i > 0 && s[i-1] == '.' {
+		i--
+	}
+	if i == 0 || !isBundleIDAlnum(s[0]) || !isBundleIDAlnum(s[i-1]) {
+		return 0, false
+	}
+	return i, true
+}
+
+func matchSimulatorLaunchFraming(s string) (int, bool) {
+	const prefix = "Simulator device failed to launch "
+	if !strings.HasPrefix(s, prefix) {
+		return 0, false
+	}
+	n, ok := consumeBundleID(s[len(prefix):])
+	if !ok {
+		return 0, false
+	}
+	end := len(prefix) + n
+	if !atClauseBoundary(s, end) {
+		return 0, false
+	}
+	return end, true
+}
+
+func matchRequestToOpenFraming(s string) (int, bool) {
+	const prefix = "The request to open "
+	if !strings.HasPrefix(s, prefix) {
+		return 0, false
+	}
+	pos := len(prefix)
+	quoted := pos < len(s) && s[pos] == '"'
+	if quoted {
+		pos++
+	}
+	n, ok := consumeBundleID(s[pos:])
+	if !ok {
+		return 0, false
+	}
+	pos += n
+	if quoted {
+		if pos >= len(s) || s[pos] != '"' {
+			return 0, false
+		}
+		pos++
+	}
+	const suffix = " failed"
+	if !strings.HasPrefix(s[pos:], suffix) {
+		return 0, false
+	}
+	end := pos + len(suffix)
+	if !atClauseBoundary(s, end) {
+		return 0, false
+	}
+	return end, true
+}
+
+var (
+	runnerDiagnosticLabels = []string{
+		"Underlying Error:",
+		"Failure Reason:",
+		"NSLocalizedFailureReason =",
+		"NSLocalizedDescription =",
+	}
+	runnerDiagnosticSupportingClauses = []string{
+		runnerLaunchFailedMarker,
+		"The request was denied by service delegate (SBMainWorkspace)",
+		"The request was denied by service delegate",
+		"XPC error received on message reply handler",
+		"BSErrorCodeDescription = RequestDenied",
+		"BSErrorCodeDescription = InvalidResponse",
+		"BSErrorCodeDescription = OperationFailed",
+		"Error Domain=FBSOpenApplicationServiceErrorDomain",
+		"Domain = FBSOpenApplicationServiceErrorDomain",
+		"FBSOpenApplicationServiceErrorDomain",
+		"Code = 4",
+		"Code = 5",
+		"Code=4",
+		"Code=5",
+	}
+)
+
+// inspectRunnerLaunchDiagnostic reports whether msg consists solely of
+// complete, known simulator runner-launch diagnostic clauses (never a compound
+// message or arbitrary underlying error such as a signing or provisioning
+// failure) and whether it carries one of the two specific markers
+// (prevent-launch assertion or SpringBoard crash).
+func inspectRunnerLaunchDiagnostic(msg string) (ok bool, hasSpecific bool) {
+	s := msg
+	sawClause := false
+	expectClause := false
+	for {
+		s = trimDiagnosticDelimiters(s)
+		if s == "" {
+			return sawClause && !expectClause, hasSpecific
+		}
+		if n, matched := matchExactClause(s, runnerLaunchPreventedMarker); matched {
+			sawClause = true
+			hasSpecific = true
+			expectClause = false
+			s = s[n:]
+			continue
+		}
+		if end, matched := matchSpringBoardCrashAt(s, 0); matched && atClauseBoundary(s, end) {
+			sawClause = true
+			hasSpecific = true
+			expectClause = false
+			s = s[end:]
+			continue
+		}
+		matchedLabel := false
+		for _, label := range runnerDiagnosticLabels {
+			if n, matched := matchExactClause(s, label); matched {
+				expectClause = true
+				s = s[n:]
+				matchedLabel = true
+				break
+			}
+		}
+		if matchedLabel {
+			continue
+		}
+		if n, matched := matchSimulatorLaunchFraming(s); matched {
+			sawClause = true
+			expectClause = false
+			s = s[n:]
+			continue
+		}
+		if n, matched := matchRequestToOpenFraming(s); matched {
+			sawClause = true
+			expectClause = false
+			s = s[n:]
+			continue
+		}
+		matchedSupporting := false
+		for _, clause := range runnerDiagnosticSupportingClauses {
+			if n, matched := matchExactClause(s, clause); matched {
+				sawClause = true
+				expectClause = false
+				s = s[n:]
+				matchedSupporting = true
+				break
+			}
+		}
+		if matchedSupporting {
+			continue
+		}
+		return false, false
 	}
 }
 
@@ -77,33 +295,46 @@ func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
 		if !strings.Contains(c.Name, runnerLaunchFailedMarker) {
 			return false
 		}
+		nameOK, sawSpecific := inspectRunnerLaunchDiagnostic(c.Name)
+		if !nameOK {
+			return false
+		}
 		for _, msg := range c.Failures {
-			if !isRunnerLaunchDiagnostic(msg) {
+			msgOK, msgSpecific := inspectRunnerLaunchDiagnostic(msg)
+			if !msgOK {
 				return false
 			}
+			if msgSpecific {
+				sawSpecific = true
+			}
 		}
-		return true
+		return sawSpecific
 	}
-	sawLaunchMarker := false
+	sawSpecific := false
 	for _, msg := range c.Failures {
-		if strings.Contains(msg, runnerLaunchFailedMarker) {
-			sawLaunchMarker = true
+		if c.RollupMessage != "" && msg == c.RollupMessage {
 			continue
 		}
-		if isRunnerLaunchDiagnostic(msg) || isContainerRollupMessage(c, msg) {
-			continue
+		msgOK, msgSpecific := inspectRunnerLaunchDiagnostic(msg)
+		if !msgOK {
+			return false
 		}
-		return false
+		if msgSpecific {
+			sawSpecific = true
+		}
 	}
-	return sawLaunchMarker
+	return sawSpecific
 }
 
-// runnerLaunchScanner tracks whether both runner-launch refusal markers have
-// appeared across wrapped output streams of a simulator_ui_test run command.
+// runnerLaunchScanner tracks whether a simulator_ui_test run command's output
+// contained the runner-launch failure heading together with one of the two
+// specific simulator failure markers (prevent-launch assertion or SpringBoard
+// crash).
 type runnerLaunchScanner struct {
-	mu            sync.Mutex
-	seenFailed    bool
-	seenPrevented bool
+	mu                   sync.Mutex
+	seenFailed           bool
+	seenPrevented        bool
+	seenSpringBoardCrash bool
 }
 
 func (s *runnerLaunchScanner) wrap(w io.Writer) io.Writer {
@@ -113,13 +344,13 @@ func (s *runnerLaunchScanner) wrap(w io.Writer) io.Writer {
 func (s *runnerLaunchScanner) matched() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.seenFailed && s.seenPrevented
+	return s.seenFailed && (s.seenPrevented || s.seenSpringBoardCrash)
 }
 
 func (s *runnerLaunchScanner) observe(stream *runnerLaunchStream, data []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stream.observe(data, &s.seenFailed, &s.seenPrevented)
+	stream.observe(data, &s.seenFailed, &s.seenPrevented, &s.seenSpringBoardCrash)
 }
 
 type runnerLaunchWriter struct {
@@ -136,16 +367,16 @@ func (w *runnerLaunchWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// runnerLaunchStream scans one output stream incrementally for the two
-// runner-launch refusal markers, reusing fixed overlap storage across writes.
+// runnerLaunchStream scans one output stream incrementally for the
+// runner-launch markers, reusing fixed overlap storage across writes.
 type runnerLaunchStream struct {
 	tail    [runnerLaunchOverlap]byte
 	tailLen int
 	window  [2 * runnerLaunchOverlap]byte
 }
 
-func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented *bool) {
-	if len(data) == 0 || (*seenFailed && *seenPrevented) {
+func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented, seenSpringBoardCrash *bool) {
+	if len(data) == 0 || (*seenFailed && (*seenPrevented || *seenSpringBoardCrash)) {
 		return
 	}
 	if s.tailLen > 0 {
@@ -159,6 +390,9 @@ func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented *boo
 		if !*seenPrevented && bytes.Contains(window, runnerLaunchPreventedBytes) {
 			*seenPrevented = true
 		}
+		if !*seenSpringBoardCrash {
+			_, _, *seenSpringBoardCrash = findSpringBoardCrash(window)
+		}
 	}
 	if !*seenFailed && bytes.Contains(data, runnerLaunchFailedBytes) {
 		*seenFailed = true
@@ -166,7 +400,10 @@ func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented *boo
 	if !*seenPrevented && bytes.Contains(data, runnerLaunchPreventedBytes) {
 		*seenPrevented = true
 	}
-	if *seenFailed && *seenPrevented {
+	if !*seenSpringBoardCrash {
+		_, _, *seenSpringBoardCrash = findSpringBoardCrash(data)
+	}
+	if *seenFailed && (*seenPrevented || *seenSpringBoardCrash) {
 		s.tailLen = 0
 		return
 	}

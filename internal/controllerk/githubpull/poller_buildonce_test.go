@@ -49,7 +49,7 @@ func (f *ownerFixture) finishJob(t *testing.T, id string, state model.State, res
 	if err = f.s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "test execution finished", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.s.Finish(ctx, job.ID, job.LeaseToken, state, result, true, "test terminal", f.options.Now()); err != nil {
+	if err = f.s.Finish(ctx, job.ID, job.LeaseToken, state, result, true, "test terminal", "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

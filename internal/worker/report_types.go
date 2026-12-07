@@ -94,6 +94,11 @@ type Result struct {
 	// job's own charge (its lane's processes when lanes run concurrently).
 	HostPeakMemoryMiB int64        `json:"host_peak_memory_mib,omitempty"`
 	Concurrency       *Concurrency `json:"concurrency,omitempty"`
+	// InfraRetry is an optional infrastructure retry hint computed by the
+	// worker for a failed job (e.g. model.InfraRetryRunnerLaunchRefused). It is
+	// omitted from JSON so build seals and signed receipts stay byte-identical;
+	// workerclient sends it beside Result in protocol.Completion.InfraRetry.
+	InfraRetry model.InfraRetry `json:"-"`
 }
 
 // Attribution names how the broker decided which job-UID processes were the

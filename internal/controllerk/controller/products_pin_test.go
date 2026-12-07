@@ -49,7 +49,7 @@ func TestProductsPoolKeepsProductsOfUnfinishedConsumers(t *testing.T) {
 		t.Fatal(err)
 	}
 	result.Observation.Recipe = &model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run}
-	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(ctx, lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	ref := model.ProductsRef{ProducerJobID: lease.Job.ID, SHA256: consumed.SHA256, Xctestrun: result.Observation.Xctestrun}

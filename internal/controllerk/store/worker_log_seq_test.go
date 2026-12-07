@@ -117,7 +117,7 @@ func TestWorkerLogSeqMigrationFromVersion7(t *testing.T) {
 	s = openStore(t, path, Options{})
 	var version int
 	requireError(t, s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version), nil)
-	if version != SchemaVersion || SchemaVersion != 9 {
+	if version != SchemaVersion {
 		t.Fatalf("user_version = %d, SchemaVersion = %d", version, SchemaVersion)
 	}
 	for range 2 {

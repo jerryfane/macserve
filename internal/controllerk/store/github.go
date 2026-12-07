@@ -85,14 +85,11 @@ const (
 //     github:<repository id>, never an API principal, so every API cancel of
 //     one is an operator's), or
 //   - stalled (the worker ended it because its run command's output
-//     stopped for its stall limit, #201), or
-//   - runner_launch_refused (the worker ended a simulator_ui_test job whose
-//     XCTest runner launch was refused by the simulator with a "prevent
-//     launch" assertion and no other test failures, #237),
+//     stopped for its stall limit, #201),
 //
-// in the last three cases unless the attempt was itself an automatic rerun
-// (automatic): cancelling the service's own rerun, or a rerun that stalls or
-// hits runner-launch refusal again, keeps the head cancelled.
+// in the last two cases unless the attempt was itself an automatic rerun
+// (automatic): cancelling the service's own rerun, or a rerun that stalls
+// again, keeps the head cancelled.
 //
 // Never github (supersession or ineligibility), deadline or log_limit, nor an
 // attempt interrupted without a cancel request (a lost worker or a fenced
@@ -106,10 +103,123 @@ func serviceEnded(job model.Job, automatic bool) bool {
 		return true
 	case model.CancelClient:
 		return job.CancelReason.Principal != job.Principal && !automatic
-	case model.CancelStalled, model.CancelRunnerLaunch:
+	case model.CancelStalled:
 		return !automatic
 	}
 	return false
+}
+
+// InfraRetryDecision is the durable, single-decision disposition of a failed
+// GitHub attempt that carried an infrastructure retry hint.
+type InfraRetryDecision string
+
+const (
+	InfraRetryDecisionNone     InfraRetryDecision = ""
+	InfraRetryDecisionPending  InfraRetryDecision = "pending"
+	InfraRetryDecisionRerun    InfraRetryDecision = "rerun"
+	InfraRetryDecisionDeclined InfraRetryDecision = "declined"
+)
+
+const maxRerunsPerHour = 2
+
+// infraRetryJobEligible reports whether a job's terminal completion carries a
+// retryable infrastructure hint with confirmed cleanup.
+func infraRetryJobEligible(job model.Job) bool {
+	return job.State == model.Failed && job.CleanupOK && job.InfraRetry == model.InfraRetryRunnerLaunchRefused
+}
+
+// rerunQuotaUsedTx counts reruns of kind for runKey within the rolling
+// one-hour window ending at now. Both admission and the infra-retry decision
+// use this single calculation.
+func rerunQuotaUsedTx(ctx context.Context, tx *sql.Tx, runKey string, kind int, now time.Time) (int, error) {
+	var count int
+	err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM github_attempts WHERE run_key=? AND rerun=? AND created_at>?", runKey, kind, now.Add(-time.Hour).UnixNano()).Scan(&count)
+	return count, err
+}
+
+// GitHubInfraRetryDecision returns the recorded infra-retry decision for a
+// GitHub attempt, or InfraRetryDecisionNone if the job is not a GitHub attempt
+// or had no retry hint.
+func (s *Store) GitHubInfraRetryDecision(ctx context.Context, jobID string) (InfraRetryDecision, error) {
+	var decision string
+	err := s.db.QueryRowContext(ctx, "SELECT infra_retry_decision FROM github_attempts WHERE job_id=?", jobID).Scan(&decision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return InfraRetryDecisionNone, nil
+	}
+	return InfraRetryDecision(decision), err
+}
+
+// initInfraRetryDecisionTx initializes a GitHub attempt's durable retry
+// decision in the same transaction that commits a failed completion carrying
+// the runner_launch_refused hint, using the shared Go eligibility and quota
+// rules. Stores that never ran InitializeGitHub are unaffected.
+func initInfraRetryDecisionTx(ctx context.Context, tx *sql.Tx, job model.Job, now time.Time) error {
+	if !infraRetryJobEligible(job) {
+		return nil
+	}
+	var hasGitHub bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_attempts')").Scan(&hasGitHub); err != nil || !hasGitHub {
+		return err
+	}
+	var runKey string
+	var kind int
+	var existing string
+	err := tx.QueryRowContext(ctx, "SELECT run_key, rerun, infra_retry_decision FROM github_attempts WHERE job_id=?", job.ID).Scan(&runKey, &kind, &existing)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && existing != string(InfraRetryDecisionNone)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	decision := InfraRetryDecisionDeclined
+	if kind != attemptAutomatic {
+		used, err := rerunQuotaUsedTx(ctx, tx, runKey, attemptAutomatic, now)
+		if err != nil {
+			return err
+		}
+		if used < maxRerunsPerHour {
+			decision = InfraRetryDecisionPending
+		}
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE github_attempts SET infra_retry_decision=? WHERE job_id=? AND infra_retry_decision=?", string(decision), job.ID, string(InfraRetryDecisionNone))
+	return err
+}
+
+// declineInfraRetry atomically transitions a pending attempt to declined. Every
+// path that declines a pending infra-retry decision calls this function.
+func declineInfraRetry(ctx context.Context, tx *sql.Tx, jobID string) (bool, error) {
+	res, err := tx.ExecContext(ctx, "UPDATE github_attempts SET infra_retry_decision=? WHERE job_id=? AND infra_retry_decision=?", string(InfraRetryDecisionDeclined), jobID, string(InfraRetryDecisionPending))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// DeclineGitHubInfraRetry atomically transitions runKey's current attempt from
+// pending to declined. It reports whether a pending decision was declined.
+func (s *Store) DeclineGitHubInfraRetry(ctx context.Context, runKey string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var jobID string
+	err = tx.QueryRowContext(ctx, `SELECT r.current_job
+ FROM github_runs r
+ JOIN github_attempts a ON a.job_id=r.current_job
+ WHERE r.run_key=? AND a.infra_retry_decision=?`, runKey, string(InfraRetryDecisionPending)).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	declined, err := declineInfraRetry(ctx, tx, jobID)
+	if err != nil || !declined {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // InitializeGitHub is additive for existing private-API stores. The triggers
@@ -136,9 +246,24 @@ func (s *Store) InitializeGitHub(ctx context.Context) error {
 			}
 		}
 	}
+	// Attempts admitted before durable infra-retry decisions have none.
+	var hasDecision bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('github_attempts') WHERE name='infra_retry_decision')").Scan(&hasDecision); err != nil {
+		return err
+	}
+	if !hasDecision {
+		if _, err = tx.ExecContext(ctx, "ALTER TABLE github_attempts ADD COLUMN infra_retry_decision TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
 	// A waiting run's check names its producer's current job: each new job
 	// of the producer run republishes it.
 	if _, err = tx.ExecContext(ctx, githubAwaitsTrigger); err != nil {
+		return err
+	}
+	// Retry decisions are initialized in Go inside Store.Finish; drop any
+	// legacy SQL trigger from earlier schemas.
+	if _, err = tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS github_infra_retry_pending"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -153,7 +278,8 @@ CREATE TABLE IF NOT EXISTS github_runs (
 );
 CREATE TABLE IF NOT EXISTS github_attempts (
  job_id TEXT PRIMARY KEY, run_key TEXT NOT NULL REFERENCES github_runs(run_key),
- attempt_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, rerun INTEGER NOT NULL
+ attempt_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, rerun INTEGER NOT NULL,
+ infra_retry_decision TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS github_requests (
  repository_id INTEGER NOT NULL, comment_id INTEGER NOT NULL,
@@ -286,6 +412,8 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 	}
 	create := r.JobID == ""
 	kind := attemptInitial
+	prevJobID := r.JobID
+	pendingInfraRetry := false
 	if !create {
 		job, err := getTx(ctx, tx, r.JobID)
 		if errors.Is(err, ErrNotFound) {
@@ -299,14 +427,16 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			return GitHubRun{}, err
 		}
 		var current int
-		if err = tx.QueryRowContext(ctx, "SELECT rerun FROM github_attempts WHERE job_id=?", r.JobID).Scan(&current); err != nil {
+		var decision string
+		if err = tx.QueryRowContext(ctx, "SELECT rerun,infra_retry_decision FROM github_attempts WHERE job_id=?", r.JobID).Scan(&current, &decision); err != nil {
 			return GitHubRun{}, err
 		}
+		pendingInfraRetry = decision == string(InfraRetryDecisionPending)
 		if input.Mode == "rerun" && job.State.Terminal() {
 			create, kind = true, attemptRerun
 		} else if input.Mode == "rebuild" && job.State.Terminal() {
 			create, kind = true, attemptRebuild
-		} else if input.Mode == "ensure" && serviceEnded(job, current == attemptAutomatic) {
+		} else if input.Mode == "ensure" && (serviceEnded(job, current == attemptAutomatic) || pendingInfraRetry) {
 			create, kind = true, attemptAutomatic
 		}
 	}
@@ -318,7 +448,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			return GitHubRun{}, err
 		}
 		if publishing && kind == attemptAutomatic {
-			// The next poll retries the automatic rerun.
+			// The next poll retries the automatic rerun decision.
 			create, kind = false, attemptInitial
 		} else if publishing {
 			return GitHubRun{}, ErrFull
@@ -327,13 +457,20 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 	if kind != attemptInitial {
 		// Requested reruns (comment mode=rerun, owner API) and automatic reruns
 		// are bounded separately, each at two per run per hour.
-		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM github_attempts WHERE run_key=? AND rerun=? AND created_at>?", r.Key, kind, now.Add(-time.Hour).UnixNano()).Scan(&count); err != nil {
+		count, err = rerunQuotaUsedTx(ctx, tx, r.Key, kind, now)
+		if err != nil {
 			return GitHubRun{}, err
 		}
-		if count >= 2 && kind == attemptAutomatic {
-			// Over the bound the service-cancelled attempt stays current.
+		if count >= maxRerunsPerHour && kind == attemptAutomatic {
+			// Over the bound the current attempt stands. For a hinted attempt
+			// the quota refusal is final so a later poll never reruns it.
 			create, kind = false, attemptInitial
-		} else if count >= 2 {
+			if pendingInfraRetry {
+				if _, err = declineInfraRetry(ctx, tx, prevJobID); err != nil {
+					return GitHubRun{}, err
+				}
+			}
+		} else if count >= maxRerunsPerHour {
 			return GitHubRun{}, ErrRerunLimit
 		}
 	}
@@ -355,6 +492,17 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 		}
 		if err != nil {
 			return GitHubRun{}, err
+		}
+		if pendingInfraRetry {
+			if kind == attemptAutomatic {
+				if _, err = tx.ExecContext(ctx, "UPDATE github_attempts SET infra_retry_decision=? WHERE job_id=? AND infra_retry_decision=?", string(InfraRetryDecisionRerun), prevJobID, string(InfraRetryDecisionPending)); err != nil {
+					return GitHubRun{}, err
+				}
+			} else {
+				if _, err = declineInfraRetry(ctx, tx, prevJobID); err != nil {
+					return GitHubRun{}, err
+				}
+			}
 		}
 		r.JobID = job.ID
 		r.AttemptID = attempt
@@ -645,9 +793,11 @@ func (s *Store) BlockGitHub(ctx context.Context, r GitHubRun, reason string, now
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE github_runs SET blocked=?,skipped='',awaits='' WHERE run_key=?", reason, r.Key)
 		if err == nil && old.JobID != "" {
-			cancelled, err = getTx(ctx, tx, old.JobID)
-			if err == nil {
-				err = cancelTx(ctx, tx, cancelled, reason, model.CancelReason{Source: model.CancelGitHub, Detail: reason}, now)
+			if _, err = declineInfraRetry(ctx, tx, old.JobID); err == nil {
+				cancelled, err = getTx(ctx, tx, old.JobID)
+				if err == nil {
+					err = cancelTx(ctx, tx, cancelled, reason, model.CancelReason{Source: model.CancelGitHub, Detail: reason}, now)
+				}
 			}
 		}
 	}
@@ -939,6 +1089,34 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 	}
 	for key, eligible := range keys {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO github_current_runs(repository_id,run_key,eligible) VALUES(?,?,?)", repositoryID, key, eligible); err != nil {
+			return err
+		}
+	}
+	// Decline any pending infra-retry decision on runs that are no longer
+	// current or eligible (superseded, closed, policy-removed, or blocked).
+	pendingRows, err := tx.QueryContext(ctx, `SELECT r.current_job
+ FROM github_runs r
+ JOIN github_attempts a ON a.job_id=r.current_job
+ WHERE r.repository_id=? AND a.infra_retry_decision=?
+ AND r.run_key NOT IN (SELECT run_key FROM github_current_runs WHERE repository_id=? AND eligible=1)`,
+		repositoryID, string(InfraRetryDecisionPending), repositoryID)
+	if err != nil {
+		return err
+	}
+	var toDecline []string
+	for pendingRows.Next() {
+		var jobID string
+		if err = pendingRows.Scan(&jobID); err != nil {
+			pendingRows.Close()
+			return err
+		}
+		toDecline = append(toDecline, jobID)
+	}
+	if err = errors.Join(pendingRows.Err(), pendingRows.Close()); err != nil {
+		return err
+	}
+	for _, jobID := range toDecline {
+		if _, err = declineInfraRetry(ctx, tx, jobID); err != nil {
 			return err
 		}
 	}

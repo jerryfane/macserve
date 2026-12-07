@@ -99,7 +99,7 @@ func TestPublicationKeepsSmallPrivateManifestOutOfChecks(t *testing.T) {
 			}
 			completion := append([]byte(`{"receipt":`), raw...)
 			completion = append(completion, '}')
-			if err := f.s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, completion, true, "finished", finished); err != nil {
+			if err := f.s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, completion, true, "finished", "", finished); err != nil {
 				t.Fatal(err)
 			}
 			f.advance(11 * time.Second)

@@ -52,7 +52,7 @@ func TestResultEnvelopeLimitIsAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	tooLarge := json.RawMessage(`"` + strings.Repeat("x", 31) + `"`)
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, tooLarge, false, "oversized", testNow), ErrResultLimit)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, tooLarge, false, "oversized", "", testNow), ErrResultLimit)
 	if got := getJob(t, s, job.ID); got.State != model.Finalizing || len(got.Result) != 0 {
 		t.Fatalf("oversized result partly committed: %+v", got)
 	}
@@ -61,7 +61,7 @@ func TestResultEnvelopeLimitIsAtomic(t *testing.T) {
 		t.Fatalf("rejected envelope changed quarantine: %+v %v", state, err)
 	}
 	exact := json.RawMessage(`"` + strings.Repeat("x", 30) + `"`)
-	if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, exact, true, "", testNow); err != nil {
+	if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, exact, true, "", "", testNow); err != nil {
 		t.Fatal(err)
 	}
 	if got := getJob(t, s, job.ID); got.State != model.Succeeded || string(got.Result) != string(exact) {

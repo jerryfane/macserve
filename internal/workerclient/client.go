@@ -476,17 +476,17 @@ func (c *Client) Run(ctx context.Context) (returned error) {
 // and SourceTree are the worker's own lease resolution and computed source
 // tree; Seal is the signed build seal over them and the result. A pending
 // file written before seals existed has none and is sealed on delivery.
-// AdmissionRefused, Stalled and RunnerLaunchRefused are protocol.Completion's.
+// AdmissionRefused, Stalled and InfraRetry are protocol.Completion's.
 type pending struct {
-	Epoch               string                    `json:"epoch"`
-	Lease               protocol.Lease            `json:"lease"`
-	Result              worker.Result             `json:"result"`
-	Resolution          *buildseal.Resolution     `json:"resolution,omitempty"`
-	SourceTree          string                    `json:"source_tree,omitempty"`
-	Seal                *buildseal.Envelope       `json:"seal,omitempty"`
-	AdmissionRefused    protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
-	Stalled             bool                      `json:"stalled,omitempty"`
-	RunnerLaunchRefused bool                      `json:"runner_launch_refused,omitempty"`
+	Epoch            string                    `json:"epoch"`
+	Lease            protocol.Lease            `json:"lease"`
+	Result           worker.Result             `json:"result"`
+	Resolution       *buildseal.Resolution     `json:"resolution,omitempty"`
+	SourceTree       string                    `json:"source_tree,omitempty"`
+	Seal             *buildseal.Envelope       `json:"seal,omitempty"`
+	AdmissionRefused protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
+	Stalled          bool                      `json:"stalled,omitempty"`
+	InfraRetry       model.InfraRetry          `json:"infra_retry,omitempty"`
 	// file is the name it was loaded from; empty for a new completion.
 	file string
 }
@@ -690,11 +690,10 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	if executed && cause == nil && errors.Is(err, worker.ErrStalled) {
 		saved.Stalled = true
 	}
-	// The engine ended the job itself because the simulator refused to launch
-	// the XCTest runner app (worker.ErrRunnerLaunchRefused), and nothing else
-	// cancelled it first (#237).
-	if executed && cause == nil && errors.Is(err, worker.ErrRunnerLaunchRefused) {
-		saved.RunnerLaunchRefused = true
+	// The engine classified a failed job's infrastructure retry hint
+	// (e.g. simulator runner-launch refusal) without changing its failed state.
+	if executed && cause == nil && result.State == model.Failed && result.CleanupOK && result.InfraRetry != "" {
+		saved.InfraRetry = result.InfraRetry
 	}
 	seal, err := c.seal(saved)
 	if err != nil {
@@ -891,6 +890,9 @@ func (c *Client) loadPending(name string) (pending, error) {
 	}
 	defer f.Close()
 	dec := json.NewDecoder(io.LimitReader(f, (64<<20)+1))
+	// Studio runs v0.1.79 (SchemaVersion 9), which never wrote the retired
+	// runner_launch_refused pending field; v0.1.80 and v0.1.81 were never
+	// deployed, so strict unknown-field rejection needs no legacy compat path.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&value); err != nil {
 		return value, err
@@ -977,7 +979,7 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 	if reply != nil {
 		into = reply
 	}
-	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, RunnerLaunchRefused: saved.RunnerLaunchRefused}, into)
+	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, InfraRetry: saved.InfraRetry}, into)
 	if err != nil && status != http.StatusGone {
 		return err
 	}

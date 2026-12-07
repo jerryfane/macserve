@@ -15,12 +15,12 @@ func TestLeaseAndStateMachineBoundaries(t *testing.T) {
 	s, _ := newStore(t, Options{})
 	queued := enqueueJob(t, s, "principal", "key", testNow)
 	requireError(t, s.Transition(ctx, queued.ID, "", model.Queued, model.Preparing, "", testNow), ErrTransition)
-	requireError(t, s.Finish(ctx, queued.ID, "", model.Succeeded, nil, true, "", testNow), ErrLease)
+	requireError(t, s.Finish(ctx, queued.ID, "", model.Succeeded, nil, true, "", "", testNow), ErrLease)
 	job := claimJob(t, s, "epoch", testNow)
 	requireError(t, s.Transition(ctx, job.ID, "wrong", model.Preparing, model.Running, "", testNow), ErrLease)
 	requireError(t, s.Transition(ctx, job.ID, job.LeaseToken, model.Running, model.Finalizing, "", testNow), ErrTransition)
 	requireError(t, s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Succeeded, "", testNow), ErrTransition)
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", testNow), ErrTransition)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", "", testNow), ErrTransition)
 	if err := s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Running, "executing", testNow.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -29,21 +29,21 @@ func TestLeaseAndStateMachineBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireError(t, s.Transition(ctx, job.ID, job.LeaseToken, model.Finalizing, model.Succeeded, "", testNow), ErrTransition)
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Expired, nil, true, "", testNow), ErrTransition)
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, json.RawMessage(`{"broken":`), true, "", testNow), ErrInvalid)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Expired, nil, true, "", "", testNow), ErrTransition)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, json.RawMessage(`{"broken":`), true, "", "", testNow), ErrInvalid)
 	if got := getJob(t, s, job.ID); got.State != model.Finalizing || got.Result != nil || got.FinishedAt != nil {
 		t.Fatal("invalid finish partially committed")
 	}
 	result := json.RawMessage(`{"exit_code":17,"signal":null}`)
 	end := testNow.Add(3 * time.Second)
-	if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, result, true, "command failed", end); err != nil {
+	if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, result, true, "command failed", "", end); err != nil {
 		t.Fatal(err)
 	}
 	terminal := getJob(t, s, job.ID)
 	if terminal.State != model.Failed || !terminal.CleanupOK || string(terminal.Result) != string(result) || terminal.FinishedAt == nil || !terminal.FinishedAt.Equal(end) || !terminal.UpdatedAt.Equal(end) {
 		t.Fatalf("terminal result not atomic: %+v", terminal)
 	}
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "rewrite", end), ErrTransition)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "rewrite", "", end), ErrTransition)
 	requireError(t, s.Transition(ctx, job.ID, job.LeaseToken, model.Finalizing, model.Cancelling, "rewrite", end), ErrTransition)
 	cancelled, err := s.Cancel(ctx, job.ID, "late cancellation", model.CancelReason{Source: model.CancelClient, Principal: "owner"}, end.Add(time.Hour))
 	if err != nil || !reflect.DeepEqual(cancelled, terminal) {
@@ -96,8 +96,8 @@ func TestCancellationAtEveryNonterminalStage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", testNow), ErrTransition)
-			if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "cancelled", testNow.Add(4*time.Second)); err != nil {
+			requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", "", testNow), ErrTransition)
+			if err := s.Finish(ctx, job.ID, job.LeaseToken, model.Cancelled, nil, true, "cancelled", "", testNow.Add(4*time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			if got := getJob(t, s, job.ID); got.State != model.Cancelled || !got.CancelRequested {
@@ -159,7 +159,7 @@ func TestCancelActivePauseDuringFinalization(t *testing.T) {
 	if got.State != model.Finalizing || !got.CancelRequested {
 		t.Fatal("pause broke finalization")
 	}
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", testNow), ErrTransition)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, true, "", "", testNow), ErrTransition)
 }
 
 func TestCleanupFailureQuarantineSurvivesReopen(t *testing.T) {
@@ -274,11 +274,11 @@ func TestSuccessRequiresVerifiedCleanup(t *testing.T) {
 	if err := s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "", testNow); err != nil {
 		t.Fatal(err)
 	}
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, false, "", testNow), ErrTransition)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, nil, false, "", "", testNow), ErrTransition)
 	if got := getJob(t, s, job.ID); got.State != model.Finalizing {
 		t.Fatalf("incomplete cleanup published %q", got.State)
 	}
-	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, nil, false, "cleanup failed", testNow), nil)
+	requireError(t, s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, nil, false, "cleanup failed", "", testNow), nil)
 	state, err := s.ServiceState(ctx)
 	if err != nil || !state.Quarantined {
 		t.Fatalf("cleanup failure did not quarantine: %+v, %v", state, err)

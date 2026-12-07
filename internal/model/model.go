@@ -519,6 +519,26 @@ type Job struct {
 	// version 6, have none. It is job-record metadata only: receipts never
 	// carry it.
 	CancelReason *CancelReason `json:"cancel_reason,omitempty"`
+	// InfraRetry is a read-only infrastructure retry hint persisted with a
+	// terminal failed job (for example, "runner_launch_refused"). It never
+	// alters the job's state, exit code, reason, logs or signed receipt; pull
+	// mode uses it to start at most one automatic rerun when eligible.
+	InfraRetry InfraRetry `json:"infra_retry,omitempty"`
+}
+
+// InfraRetry names an infrastructure retry hint recorded with a failed job.
+type InfraRetry string
+
+const (
+	// InfraRetryRunnerLaunchRefused records that a simulator_ui_test job's
+	// XCTest runner launch was refused by the simulator with a "prevent
+	// launch" assertion and no other failure was observed.
+	InfraRetryRunnerLaunchRefused InfraRetry = "runner_launch_refused"
+)
+
+// Valid reports whether r is empty or a known infrastructure retry hint.
+func (r InfraRetry) Valid() bool {
+	return r == "" || r == InfraRetryRunnerLaunchRefused
 }
 
 // Exclusive reports whether job runs only while no other job is active and
@@ -559,16 +579,11 @@ const (
 	// recorded by the controller when that completion arrives
 	// (protocol.Completion.Stalled).
 	CancelStalled CancelSource = "stalled"
-	// CancelRunnerLaunch is the worker ending a simulator_ui_test job whose
-	// XCTest runner launch was refused by the simulator with a "prevent launch"
-	// assertion (worker.ErrRunnerLaunchRefused), recorded by the controller
-	// when that completion arrives (protocol.Completion.RunnerLaunchRefused).
-	CancelRunnerLaunch CancelSource = "runner_launch_refused"
 )
 
 func (s CancelSource) Valid() bool {
 	switch s {
-	case CancelClient, CancelAdminPause, CancelDeadline, CancelHostReadiness, CancelGateError, CancelLogLimit, CancelShutdown, CancelGitHub, CancelWorkerAdmission, CancelStalled, CancelRunnerLaunch:
+	case CancelClient, CancelAdminPause, CancelDeadline, CancelHostReadiness, CancelGateError, CancelLogLimit, CancelShutdown, CancelGitHub, CancelWorkerAdmission, CancelStalled:
 		return true
 	}
 	return false

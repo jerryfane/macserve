@@ -85,7 +85,7 @@ func (f *ownerFixture) finishRerun(t *testing.T, sha string, run store.GitHubRun
 	if err = f.s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "test execution finished", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, json.RawMessage(`{}`), true, "test terminal", f.options.Now()); err != nil {
+	if err = f.s.Finish(ctx, job.ID, job.LeaseToken, model.Succeeded, json.RawMessage(`{}`), true, "test terminal", "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f.advance(16 * time.Minute)

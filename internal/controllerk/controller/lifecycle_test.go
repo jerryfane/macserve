@@ -89,7 +89,7 @@ func TestCleanupAndDeliveryRetainTerminalEvidence(t *testing.T) {
 			result.FinishedAt = c.options.Now()
 			proof := f.artifact(t, lease.Job, "cleanup.log", []byte("bounded cleanup proof"))
 			result.Artifacts = append(result.Artifacts, proof)
-			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 				t.Fatal(err)
 			}
 			job, err = f.db.Get(context.Background(), lease.Job.ID)
@@ -321,29 +321,25 @@ func TestStalledCompletionEndsCancelledByService(t *testing.T) {
 	}
 }
 
-// #237: a completion the worker reports as its own end of a simulator_ui_test
-// job whose XCTest runner launch was refused ends cancelled with cancel source
-// runner_launch_refused, which pull mode reruns once, and keeps the reason
-// distinct from an operator's cancel. With its cleanup unconfirmed it fails
-// and fences the epoch, as any such completion does.
-func TestRunnerLaunchRefusedCompletionEndsCancelledByService(t *testing.T) {
-	const reason = `runner launch refused: Failed to install or launch the test runner; Launch prevented due to "prevent launch" assertion`
+// #237 redesign: a failed completion carrying infra_retry=runner_launch_refused
+// stays failed with its original reason and no cancellation record, persisting
+// the retry hint in the same lease-bound completion transaction. With cleanup
+// unconfirmed it stays failed without recording the hint.
+func TestRunnerLaunchRefusedCompletionEndsFailedWithInfraRetry(t *testing.T) {
+	const reason = "command failed: exit 65 signal "
 	for name, cleanup := range map[string]bool{"confirmed": true, "unconfirmed": false} {
 		t.Run(name, func(t *testing.T) {
 			f := newRuntime(t)
 			lease := f.lease(t, model.SimulatorUITest)
 			result := f.result(t, lease)
 			code := 65
-			result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Cancelled, reason, cleanup, &code
-			if !cleanup {
-				result.State = model.Failed
-			}
+			result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Failed, reason, cleanup, &code
 			for _, state := range []model.State{model.Running, model.Finalizing} {
 				if code := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); code != http.StatusNoContent {
 					t.Fatalf("stage %s: %d", state, code)
 				}
 			}
-			completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "runner_launch_refused": true}
+			completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "infra_retry": model.InfraRetryRunnerLaunchRefused}
 			if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusNoContent {
 				t.Fatalf("completion status %d", status)
 			}
@@ -351,21 +347,21 @@ func TestRunnerLaunchRefusedCompletionEndsCancelledByService(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if job.CancelReason == nil || job.CancelReason.Source != model.CancelRunnerLaunch || job.CancelReason.Detail != reason {
-				t.Fatalf("cancel reason %+v", job.CancelReason)
+			if job.CancelRequested || job.CancelReason != nil {
+				t.Fatalf("unexpected cancellation on failed completion: cancel_requested=%v cancel_reason=%+v", job.CancelRequested, job.CancelReason)
 			}
-			want, wantReason := model.Cancelled, reason
+			wantHint := model.InfraRetryRunnerLaunchRefused
 			if !cleanup {
-				want = model.Failed
+				wantHint = ""
 			}
-			if job.State != want || job.CleanupOK != cleanup || cleanup && job.Reason != wantReason {
-				t.Fatalf("job %s %q cleanup_ok %v, want %s", job.State, job.Reason, job.CleanupOK, want)
+			if job.State != model.Failed || job.CleanupOK != cleanup || (cleanup && job.Reason != reason) || job.InfraRetry != wantHint {
+				t.Fatalf("job state=%s reason=%q cleanup_ok=%v infra_retry=%q, want failed %q %v %q", job.State, job.Reason, job.CleanupOK, job.InfraRetry, reason, cleanup, wantHint)
 			}
 		})
 	}
 }
 
-func TestWorkerStopCauseStalledTakesPrecedenceOverRunnerLaunchRefused(t *testing.T) {
+func TestStalledTakesPrecedenceOverInfraRetry(t *testing.T) {
 	f := newRuntime(t)
 	lease := f.lease(t, model.SimulatorUITest)
 	result := f.result(t, lease)
@@ -377,10 +373,10 @@ func TestWorkerStopCauseStalledTakesPrecedenceOverRunnerLaunchRefused(t *testing
 		}
 	}
 	completion := map[string]any{
-		"result":                result,
-		"seal":                  buildseal.Envelope{},
-		"stalled":               true,
-		"runner_launch_refused": true,
+		"result":      result,
+		"seal":        buildseal.Envelope{},
+		"stalled":     true,
+		"infra_retry": model.InfraRetryRunnerLaunchRefused,
 	}
 	if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusNoContent {
 		t.Fatalf("completion status %d", status)
@@ -392,9 +388,110 @@ func TestWorkerStopCauseStalledTakesPrecedenceOverRunnerLaunchRefused(t *testing
 	if job.CancelReason == nil || job.CancelReason.Source != model.CancelStalled {
 		t.Fatalf("cancel reason %+v, want source %s", job.CancelReason, model.CancelStalled)
 	}
-	if job.State != model.Cancelled || job.Reason != result.Reason {
-		t.Fatalf("job %s %q, want cancelled %q", job.State, job.Reason, result.Reason)
+	if job.State != model.Cancelled || job.Reason != result.Reason || job.InfraRetry != "" {
+		t.Fatalf("job %s %q infra_retry=%q, want cancelled %q with empty hint", job.State, job.Reason, job.InfraRetry, result.Reason)
 	}
+}
+
+// Ported review-239 probe: a rejected completion (HTTP 400) never mutates the
+// job's cancel state or persists infra_retry before validation succeeds.
+func TestReview239RejectedCompletionDoesNotRecordWorkerStop(t *testing.T) {
+	for name, mutate := range map[string]func(*worker.Result, map[string]any){
+		"invalid_state": func(r *worker.Result, body map[string]any) {
+			r.State = model.State("invalid")
+			body["result"] = *r
+			body["infra_retry"] = model.InfraRetryRunnerLaunchRefused
+		},
+		"invalid_infra_retry": func(r *worker.Result, body map[string]any) {
+			r.State = model.Failed
+			body["result"] = *r
+			body["infra_retry"] = "bogus_hint"
+		},
+		"stalled_with_succeeded_and_infra_retry": func(r *worker.Result, body map[string]any) {
+			r.State = model.Succeeded
+			body["result"] = *r
+			body["stalled"] = true
+			body["infra_retry"] = model.InfraRetryRunnerLaunchRefused
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRuntime(t)
+			lease := f.lease(t, model.SimulatorUITest)
+			result := f.result(t, lease)
+			code := 65
+			result.Reason, result.CleanupOK, result.ExitCode = "bad completion", true, &code
+			for _, state := range []model.State{model.Running, model.Finalizing} {
+				if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+					t.Fatalf("stage %s: %d", state, status)
+				}
+			}
+			body := map[string]any{"seal": buildseal.Envelope{}}
+			mutate(&result, body)
+			if status := lifecycleRequest(t, f.controller, lease, "/complete", body); status != http.StatusBadRequest {
+				t.Fatalf("completion status %d, want 400", status)
+			}
+			job, err := f.db.Get(context.Background(), lease.Job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.State != model.Finalizing || job.CancelRequested || job.CancelReason != nil || job.InfraRetry != "" {
+				t.Fatalf("rejected completion mutated job: state=%s cancel_requested=%v cancel_reason=%+v infra_retry=%q", job.State, job.CancelRequested, job.CancelReason, job.InfraRetry)
+			}
+		})
+	}
+}
+
+// Ported review-241 probe: completion intake must bind runner_launch_refused
+// only to a simulator_ui_test job whose worker-reported state is failed.
+func TestReview241RetryHintIntakeProbe(t *testing.T) {
+	t.Run("non_ui_failed_build", func(t *testing.T) {
+		f := newRuntime(t)
+		lease := f.lease(t, model.Build)
+		result := f.result(t, lease)
+		code := 65
+		result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Failed, "build failed", true, &code
+		for _, state := range []model.State{model.Running, model.Finalizing} {
+			if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+				t.Fatalf("stage %s: %d", state, status)
+			}
+		}
+		completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "infra_retry": model.InfraRetryRunnerLaunchRefused}
+		if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusBadRequest {
+			t.Fatalf("non-UI failed completion with infra_retry status = %d, want 400", status)
+		}
+		job, err := f.db.Get(context.Background(), lease.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.InfraRetry != "" {
+			t.Fatalf("non-UI job persisted infra_retry=%q, want empty", job.InfraRetry)
+		}
+	})
+
+	t.Run("ui_reported_success_downgraded_to_failed", func(t *testing.T) {
+		f := newRuntime(t)
+		lease := f.lease(t, model.SimulatorUITest)
+		result := f.result(t, lease)
+		// Worker reports Succeeded with bad exit code so controller downgrades it to Failed.
+		code := 1
+		result.State, result.Reason, result.CleanupOK, result.ExitCode = model.Succeeded, "", true, &code
+		for _, state := range []model.State{model.Running, model.Finalizing} {
+			if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+				t.Fatalf("stage %s: %d", state, status)
+			}
+		}
+		completion := map[string]any{"result": result, "seal": buildseal.Envelope{}, "infra_retry": model.InfraRetryRunnerLaunchRefused}
+		if status := lifecycleRequest(t, f.controller, lease, "/complete", completion); status != http.StatusBadRequest {
+			t.Fatalf("reported-success completion with infra_retry status = %d, want 400", status)
+		}
+		job, err := f.db.Get(context.Background(), lease.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.InfraRetry != "" {
+			t.Fatalf("reported-success job persisted infra_retry=%q, want empty", job.InfraRetry)
+		}
+	})
 }
 
 func TestFinalizingHeartbeatsCannotExtendBound(t *testing.T) {
@@ -552,7 +649,7 @@ func TestSourceCleanupDebtSurvivesRegistrationAndRestart(t *testing.T) {
 		t.Fatalf("active source intent blocked its own lease: %+v %v", service, err)
 	}
 	result := f.result(t, lease)
-	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	completed, err := f.db.Get(context.Background(), lease.Job.ID)
@@ -644,7 +741,7 @@ func TestSourceRecoveryCannotClearWorkerUncertainty(t *testing.T) {
 	lease := f.lease(t, model.Build)
 	result := f.result(t, lease)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	provider.fail.Store(false)
@@ -670,7 +767,7 @@ func TestRetentionReclaimsUnderDiskPressureButHonorsOwnerPause(t *testing.T) {
 			f := newRuntime(t)
 			lease := f.lease(t, model.Build)
 			result := f.result(t, lease)
-			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}); err != nil {
+			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
 				t.Fatal(err)
 			}
 			f.offset.Store(int64(8 * 24 * time.Hour))
