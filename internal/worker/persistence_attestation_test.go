@@ -47,7 +47,7 @@ func attestFixture(t *testing.T, options Options, expected PersistenceManifest, 
 
 func TestPersistenceAttestationInitialResetAndHotNoFullScan(t *testing.T) {
 	options, expected := attestationFixture(t)
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || status.Valid || status.NeedsReview || status.Reason != "missing" {
 		t.Fatalf("initial status: %+v %v", status, err)
 	}
@@ -66,7 +66,7 @@ func TestPersistenceAttestationInitialResetAndHotNoFullScan(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("hot observations cached: %d", calls)
 	}
-	status, err = PersistenceAttestationStatus(options)
+	status, err = PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || !status.Valid || status.NeedsReview || status.LastVerified.IsZero() {
 		t.Fatalf("verified status: %+v %v", status, err)
 	}
@@ -77,7 +77,7 @@ func TestPersistenceAttestationMismatchAndUnavailableRevokeDurably(t *testing.T)
 		t.Run(strconv.FormatBool(unavailable), func(t *testing.T) {
 			options, expected := attestationFixture(t)
 			attestFixture(t, options, expected, false)
-			before, err := PersistenceAttestationStatus(options)
+			before, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,7 +95,7 @@ func TestPersistenceAttestationMismatchAndUnavailableRevokeDurably(t *testing.T)
 			if err == nil || errors.Is(err, ErrContamination) == unavailable {
 				t.Fatalf("scan failure classification: %v", err)
 			}
-			status, err := PersistenceAttestationStatus(options)
+			status, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil || status.Valid || !status.NeedsReview || status.RevokedAt.IsZero() || !status.LastVerified.Equal(before.LastVerified) {
 				t.Fatalf("durable revocation: %+v %v", status, err)
 			}
@@ -137,7 +137,7 @@ func TestPeriodicReverifyRevokesOnlyOnContaminationOrWhenAsked(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			options, expected := attestationFixture(t)
 			attestFixture(t, options, expected, false)
-			before, err := PersistenceAttestationStatus(options)
+			before, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +158,7 @@ func TestPeriodicReverifyRevokesOnlyOnContaminationOrWhenAsked(t *testing.T) {
 			if inconclusive := errors.Is(err, ErrPersistenceScanInconclusive); inconclusive == tc.wantRevoked {
 				t.Fatalf("ErrPersistenceScanInconclusive=%t with revoked=%t: %v", inconclusive, tc.wantRevoked, err)
 			}
-			status, err := PersistenceAttestationStatus(options)
+			status, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +194,7 @@ func TestPeriodicReverifyRevokesOnUnsafeDescendantRecordedAsProblem(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			options, expected := attestationFixture(t)
 			attestFixture(t, options, expected, false)
-			before, err := PersistenceAttestationStatus(options)
+			before, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,7 +219,7 @@ func TestPeriodicReverifyRevokesOnUnsafeDescendantRecordedAsProblem(t *testing.T
 			if err == nil {
 				t.Fatal("scan with a failed tree reported success")
 			}
-			status, statusErr := PersistenceAttestationStatus(options)
+			status, statusErr := PersistenceAttestationStatus(context.Background(), options)
 			if statusErr != nil {
 				t.Fatal(statusErr)
 			}
@@ -251,7 +251,7 @@ func TestPersistenceAttestationPublicationCannotRaceRevocation(t *testing.T) {
 	if err == nil {
 		t.Fatal("scan begun before revocation republished authority")
 	}
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || status.Valid || status.Reason != "mismatch" {
 		t.Fatalf("raced revocation not retained: %+v %v", status, err)
 	}
@@ -284,7 +284,7 @@ func TestHotAdmissionBracketsAttestationAndAcceptedBinding(t *testing.T) {
 			if err == nil {
 				t.Fatal("stale attestation authorized admission")
 			}
-			status, statusErr := PersistenceAttestationStatus(options)
+			status, statusErr := PersistenceAttestationStatus(context.Background(), options)
 			if statusErr != nil || status.Valid || !status.NeedsReview || status.RevokedAt.IsZero() {
 				t.Fatalf("authority failure did not durably revoke: %+v %v", status, statusErr)
 			}
@@ -421,7 +421,7 @@ func TestHotAdmissionLegacyRefusalRevokesWithoutClearingQuarantine(t *testing.T)
 	if err != nil || string(data) != "keep-quarantine" {
 		t.Fatalf("attestation touched quarantine: %q %v", data, err)
 	}
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || status.Valid || status.Reason != "mismatch" {
 		t.Fatalf("legacy mismatch not revoked: %+v %v", status, err)
 	}
@@ -449,7 +449,7 @@ func TestPersistenceAttestationBindsBootAndBuild(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			status, err := PersistenceAttestationStatus(options)
+			status, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil || status.Valid || status.Reason != "authority_changed" {
 				t.Fatalf("stale binding reported healthy: %+v %v", status, err)
 			}
@@ -474,7 +474,7 @@ func TestPersistenceAttestationCanceledScanCannotPublish(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrContamination) {
 		t.Fatalf("canceled scan classification: %v", err)
 	}
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || status.Valid || !status.NeedsReview || status.Reason != "inspection_unavailable" {
 		t.Fatalf("canceled scan published: %+v %v", status, err)
 	}
@@ -517,5 +517,30 @@ func TestEngineCleanupBudgetRemainsIndependentOfFullScan(t *testing.T) {
 	engine := engineFixture(t, &fakeRunner{})
 	if engine.options.CleanupTimeout != 2*time.Minute || engine.options.CleanupTimeout <= persistenceAdmissionTimeout {
 		t.Fatalf("cleanup must retain 120s for cheap admission and existing finalization: %v", engine.options.CleanupTimeout)
+	}
+}
+
+func TestPersistenceAttestationStatusRespectsCallerContext(t *testing.T) {
+	options, expected := attestationFixture(t)
+	attestFixture(t, options, expected, true)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	status, err := PersistenceAttestationStatus(canceledCtx, options)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled status read err = %v, want context.Canceled", err)
+	}
+	if status.Valid {
+		t.Fatalf("canceled status read returned Valid=true: %+v", status)
+	}
+
+	expiredCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	status, err = PersistenceAttestationStatus(expiredCtx, options)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired status read err = %v, want context.DeadlineExceeded", err)
+	}
+	if status.Valid {
+		t.Fatalf("expired status read returned Valid=true: %+v", status)
 	}
 }

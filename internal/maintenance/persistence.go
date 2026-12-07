@@ -26,6 +26,12 @@ const (
 	persistenceInconclusiveLimit = 3
 )
 
+func workerPersistenceOptions(wc workerclient.Config) worker.Options {
+	return worker.Options{Root: wc.Root, ExportRoot: wc.ExportRoot, WorkspaceRoot: wc.WorkspaceRoot,
+		JobUID: wc.JobUID, JobGID: wc.JobGID, OwnerUID: wc.OwnerUID, ControllerUID: wc.ControllerUID,
+		HelperPath: wc.HelperPath, BaselinePath: wc.BaselinePath, PersistencePath: wc.PersistencePath}
+}
+
 func persistenceOptions(c Config) (worker.Options, error) {
 	if err := hostguard.RootConfig(c.WorkerConfig); err != nil {
 		return worker.Options{}, err
@@ -34,9 +40,7 @@ func persistenceOptions(c Config) (worker.Options, error) {
 	if err != nil {
 		return worker.Options{}, err
 	}
-	return worker.Options{Root: wc.Root, ExportRoot: wc.ExportRoot, WorkspaceRoot: wc.WorkspaceRoot,
-		JobUID: wc.JobUID, JobGID: wc.JobGID, OwnerUID: wc.OwnerUID, ControllerUID: wc.ControllerUID,
-		HelperPath: wc.HelperPath, BaselinePath: wc.BaselinePath, PersistencePath: wc.PersistencePath}, nil
+	return workerPersistenceOptions(wc), nil
 }
 
 // VerifyPersistence performs the explicit full qualification scan, separately
@@ -142,7 +146,7 @@ func monitorPersistence(ctx context.Context, path string, scanLog io.Writer) {
 	for {
 		if current, err := LoadConfig(path); err == nil {
 			if opts, err := persistenceOptions(current); err == nil {
-				status, statusErr := worker.PersistenceAttestationStatus(opts)
+				status, statusErr := worker.PersistenceAttestationStatus(ctx, opts)
 				m.schedule(ctx, time.Now(), opts, status, statusErr)
 			}
 		}

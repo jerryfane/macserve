@@ -47,7 +47,9 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 	invalid := func(cause string) error {
 		o := Observation{}
 		if opts, err := persistenceOptions(c); err == nil {
-			o.Persistence, err = worker.PersistenceAttestationStatus(opts)
+			// Also runs in defer after Run's ctx is canceled so shutdown health
+			// still preserves LastVerified within its own 5 s cap.
+			o.Persistence, err = worker.PersistenceAttestationStatus(context.Background(), opts)
 			if err != nil {
 				o.Persistence.Valid = false
 			}
@@ -88,7 +90,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 			}
 			probes.outage = time.Duration(current.ProbeOutageSeconds) * time.Second
 			report.outage = probes.outage
-			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			probeCtx, cancel := context.WithTimeout(ctx, inspectProbeBudget)
 			h, err = observe(probeCtx, current, bg)
 			cancel()
 		}

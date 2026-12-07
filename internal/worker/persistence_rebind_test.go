@@ -46,7 +46,7 @@ func TestRebindBuildOnlyBuildDiffers(t *testing.T) {
 	options, expected := attestationFixture(t)
 	attestFixture(t, options, expected, false)
 	editAttestation(t, options, func(r *persistenceAttestation) { r.Binding.Build = "previous-build" })
-	if status, err := PersistenceAttestationStatus(options); err != nil || status.Valid || status.Reason != "authority_changed" {
+	if status, err := PersistenceAttestationStatus(context.Background(), options); err != nil || status.Valid || status.Reason != "authority_changed" {
 		t.Fatalf("build change not reported before rebind: %+v %v", status, err)
 	}
 	calls := 0
@@ -60,7 +60,7 @@ func TestRebindBuildOnlyBuildDiffers(t *testing.T) {
 	if err != nil || !record.Valid || record.Binding.Build != persistenceAttestationBuild {
 		t.Fatalf("rebind did not publish the live build: %+v %v", record, err)
 	}
-	if status, err := PersistenceAttestationStatus(options); err != nil || !status.Valid || status.NeedsReview {
+	if status, err := PersistenceAttestationStatus(context.Background(), options); err != nil || !status.Valid || status.NeedsReview {
 		t.Fatalf("rebound status: %+v %v", status, err)
 	}
 	// An unchanged binding is a plain full scan.
@@ -171,7 +171,7 @@ func TestRebindBuildScanMismatchRevokes(t *testing.T) {
 	if err == nil {
 		t.Fatal("mismatched scan rebound")
 	}
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || status.Valid || !status.NeedsReview || status.Reason != "mismatch" {
 		t.Fatalf("mismatched rebind not revoked: %+v %v", status, err)
 	}

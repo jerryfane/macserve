@@ -125,7 +125,7 @@ func TestHotAdmissionPositiveEvidenceRevokesAndQuarantines(t *testing.T) {
 			if err := engine.admission(context.Background()); !errors.Is(err, ErrContamination) {
 				t.Fatalf("positive evidence lost contamination sentinel: %v", err)
 			}
-			status, err := PersistenceAttestationStatus(options)
+			status, err := PersistenceAttestationStatus(context.Background(), options)
 			if err != nil || status.Valid || !status.NeedsReview || status.Reason != "mismatch" {
 				t.Fatalf("positive mismatch did not revoke: %+v %v", status, err)
 			}
