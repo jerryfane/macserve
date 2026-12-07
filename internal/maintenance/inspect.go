@@ -122,8 +122,6 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, err
 	}
 	c = loaded
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	for _, p := range []string{c.ControllerConfig, c.WorkerConfig} {
 		if err := hostguard.RootConfig(p); err != nil {
 			return invalid, err
@@ -163,68 +161,129 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	if err != nil {
 		return invalid, err
 	}
-	if bg != nil {
-		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, wc.BaselinePath, wc.PersistencePath, baseline, persistence, wc.JobUID)
-	} else {
-		o.Boot, o.BaselineExited, err = worker.ObserveGUIBaseline(ctx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
-	}
-	if err != nil {
-		return invalid, err
-	}
-	o.BaselineValid = true
-	opts, err := persistenceOptions(c)
-	if err != nil {
-		return invalid, err
-	}
-	o.Persistence, err = worker.PersistenceAttestationStatus(opts)
-	if err != nil {
-		// Missing/unreadable evidence is never readiness. Preserve the last
-		// successful timestamp, when available, without claiming a fresh scan.
-		o.Persistence.Valid = false
-	}
-	// Recorded, not refused: health stays valid and the controller's gate
-	// reports a worker that keeps refusing admission inconclusively.
-	o.AdmissionInconclusive, err = worker.ReadAdmissionInconclusive(wc.Root)
-	if err != nil {
-		return invalid, err
-	}
-	if err = hostguard.RootConfig(cc.ProfilesFile); err != nil {
-		return invalid, err
-	}
-	registry, err := profiles.Load(cc.ProfilesFile)
-	if err != nil {
-		return invalid, err
-	}
-	// Profile digests are sha256 of each normalized profile's JSON; template
-	// digests are sha256 of each normalized template's JSON.
-	o.Profiles = registry.Digests()
-	o.MemoryPressure, err = memoryPressure()
-	if err != nil {
-		return invalid, err
-	}
 	roots := []string{"/Library/macserve/var", account.HomeDir}
-	if bg != nil {
-		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, account.HomeDir, wc.JobUID)
-	} else {
-		o.AccountedBytes, o.ProductsBytes, err = accountBytes(ctx, roots, account.HomeDir, wc.JobUID)
+	phase := inspectPhase{
+		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
+			return worker.ObserveGUIBaseline(baseCtx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
+		},
+		mid: func() error {
+			o.BaselineValid = true
+			opts, err := persistenceOptions(c)
+			if err != nil {
+				return err
+			}
+			o.Persistence, err = worker.PersistenceAttestationStatus(opts)
+			if err != nil {
+				// Missing/unreadable evidence is never readiness. Preserve the last
+				// successful timestamp, when available, without claiming a fresh scan.
+				o.Persistence.Valid = false
+			}
+			// Recorded, not refused: health stays valid and the controller's gate
+			// reports a worker that keeps refusing admission inconclusively.
+			o.AdmissionInconclusive, err = worker.ReadAdmissionInconclusive(wc.Root)
+			if err != nil {
+				return err
+			}
+			if err = hostguard.RootConfig(cc.ProfilesFile); err != nil {
+				return err
+			}
+			registry, err := profiles.Load(cc.ProfilesFile)
+			if err != nil {
+				return err
+			}
+			// Profile digests are sha256 of each normalized profile's JSON; template
+			// digests are sha256 of each normalized template's JSON.
+			o.Profiles = registry.Digests()
+			o.MemoryPressure, err = memoryPressure()
+			return err
+		},
+		census: accountBytes,
+		postCensus: func(postCtx context.Context) (CoexistenceState, error) {
+			// Protected records cannot be silently replaced between their digest and use.
+			for p, old := range map[string][]byte{wc.BaselinePath: baseline, wc.PersistencePath: persistence} {
+				b, err := protectedRead(p)
+				if err != nil || !bytes.Equal(b, old) {
+					return CoexistenceState{}, fmt.Errorf("approval input changed: %s", p)
+				}
+			}
+			return ObserveCoexistence(postCtx, c)
+		},
 	}
-	if err != nil {
-		return invalid, err
-	}
-	if err = ctx.Err(); err != nil {
-		return invalid, fmt.Errorf("inspection after the census: %w", err)
-	}
-	// Protected records cannot be silently replaced between their digest and use.
-	for p, old := range map[string][]byte{wc.BaselinePath: baseline, wc.PersistencePath: persistence} {
-		b, err := protectedRead(p)
-		if err != nil || !bytes.Equal(b, old) {
-			return invalid, fmt.Errorf("approval input changed: %s", p)
-		}
-	}
-	coexistence, err := ObserveCoexistence(ctx, c)
+	coexistence, err := phase.run(ctx, bg, &o, roots, account.HomeDir, wc.JobUID, wc.BaselinePath, wc.PersistencePath, baseline, persistence)
 	if err != nil {
 		return invalid, err
 	}
 	o.Coexistence = &coexistence
 	return o, nil
+}
+
+// inspectPhase runs the timed baseline, census, and post-census steps of
+// inspect under the budgets for bg. Daemon probes (bg != nil) keep the 8 s
+// inspectProbeBudget for the whole pass because slow observations run in
+// background trackers. Synchronous callers (bg == nil: Inspect, Check,
+// qualification snapshot/carry, CLI) bound ObserveGUIBaseline to
+// inspectProbeBudget, give the byte census syncCensusBudget under the caller's
+// ctx, and let ObserveCoexistence apply its own 8 s / 2 s command budgets.
+type inspectPhase struct {
+	probeBudget  time.Duration
+	censusBudget time.Duration
+	baseline     func(context.Context) (string, []worker.ProcessIdentity, error)
+	mid          func() error
+	census       func(context.Context, []string, string, uint32) (int64, int64, error)
+	postCensus   func(context.Context) (CoexistenceState, error)
+}
+
+func (p inspectPhase) run(
+	ctx context.Context,
+	bg *background,
+	o *Observation,
+	roots []string,
+	jobHome string,
+	jobUID uint32,
+	baselinePath, persistencePath string,
+	baselineBytes, persistenceBytes []byte,
+) (CoexistenceState, error) {
+	probeBudget := p.probeBudget
+	if probeBudget <= 0 {
+		probeBudget = inspectProbeBudget
+	}
+	censusBudget := p.censusBudget
+	if censusBudget <= 0 {
+		censusBudget = syncCensusBudget
+	}
+	if bg != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, probeBudget)
+		defer cancel()
+	}
+	var err error
+	if bg != nil {
+		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, baselineBytes, persistenceBytes, jobUID)
+	} else {
+		baseCtx, baseCancel := context.WithTimeout(ctx, probeBudget)
+		o.Boot, o.BaselineExited, err = p.baseline(baseCtx)
+		baseCancel()
+	}
+	if err != nil {
+		return CoexistenceState{}, err
+	}
+	if p.mid != nil {
+		if err = p.mid(); err != nil {
+			return CoexistenceState{}, err
+		}
+	}
+	if bg != nil {
+		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, jobHome, jobUID)
+	} else {
+		censusCtx, censusCancel := context.WithTimeout(ctx, censusBudget)
+		o.AccountedBytes, o.ProductsBytes, err = p.census(censusCtx, roots, jobHome, jobUID)
+		censusCancel()
+	}
+	if err != nil {
+		return CoexistenceState{}, err
+	}
+	if err = ctx.Err(); err != nil {
+		return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
+	}
+	return p.postCensus(ctx)
 }

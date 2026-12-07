@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jerryfane/macserve/internal/mounttable"
 	"github.com/jerryfane/macserve/internal/worker"
@@ -60,6 +61,7 @@ type census struct {
 	// openat is unix.Openat when nil.
 	openat     func(int, string, int, uint32) (int, error)
 	mounts     func() ([]mounttable.Entry, error)
+	now        func() time.Time
 	jobHome    string
 	workspaces string
 	jobUID     uint32
@@ -114,6 +116,11 @@ func (c census) acceptedMount(dev uint64, at string) (mounttable.Entry, error) {
 }
 
 func (c census) account(ctx context.Context, roots []string) (int64, int64, error) {
+	now := c.now
+	if now == nil {
+		now = time.Now
+	}
+	started := now()
 	// Raw x/sys calls, unlike package os, do not retry EINTR. On macOS opening a
 	// sandboxed container directory can be interrupted by the Go runtime's
 	// preemption signal; that is a transient condition, not a census failure.
@@ -307,6 +314,9 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		}
 		unix.Close(fd)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return -1, -1, fmt.Errorf("mutable census %s: %w after %v (%d entries walked)", root, err, formatCensusDuration(now().Sub(started)), entries)
+			}
 			return -1, -1, fmt.Errorf("mutable census %s: %w", root, err)
 		}
 	}
@@ -322,7 +332,23 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 			}
 		}
 	}
-	return total, pool, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return -1, -1, fmt.Errorf("mutable census: %w after %v (%d entries walked)", err, formatCensusDuration(now().Sub(started)), entries)
+		}
+		return -1, -1, err
+	}
+	return total, pool, nil
+}
+
+func formatCensusDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	if d >= time.Second {
+		return d.Round(time.Second)
+	}
+	return d.Round(time.Millisecond)
 }
 
 // errAcceptedMountChanged reports that an accepted mount (acceptedMount)
