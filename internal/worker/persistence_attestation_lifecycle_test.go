@@ -101,7 +101,7 @@ func TestPersistenceFullScanSerializesAcrossProcesses(t *testing.T) {
 	if firstErr != nil {
 		t.Fatalf("contending invocation damaged active scan: %v", firstErr)
 	}
-	status, err := PersistenceAttestationStatus(options)
+	status, err := PersistenceAttestationStatus(context.Background(), options)
 	if err != nil || !status.Valid || status.NeedsReview {
 		t.Fatalf("lock contention revoked healthy authority: %+v %v", status, err)
 	}
@@ -160,7 +160,7 @@ func TestPersistenceAttestationReasonPrecedence(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		status, err := PersistenceAttestationStatus(options)
+		status, err := PersistenceAttestationStatus(context.Background(), options)
 		if err != nil || status.Valid || !status.NeedsReview || status.Reason != "mismatch" {
 			t.Fatalf("positive mismatch lost to a weaker reason: %+v %v", status, err)
 		}
@@ -245,7 +245,7 @@ func TestPersistenceEightStatusReadsDoNotWaitForPublisher(t *testing.T) {
 			if tick == 7 {
 				probe.OwnerUID++
 			}
-			status, err := PersistenceAttestationStatus(probe)
+			status, err := PersistenceAttestationStatus(context.Background(), probe)
 			if err != nil {
 				finished <- fmt.Errorf("tick %d: %w", tick, err)
 				return

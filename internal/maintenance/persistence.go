@@ -146,7 +146,7 @@ func monitorPersistence(ctx context.Context, path string, scanLog io.Writer) {
 	for {
 		if current, err := LoadConfig(path); err == nil {
 			if opts, err := persistenceOptions(current); err == nil {
-				status, statusErr := worker.PersistenceAttestationStatus(opts)
+				status, statusErr := worker.PersistenceAttestationStatus(ctx, opts)
 				m.schedule(ctx, time.Now(), opts, status, statusErr)
 			}
 		}

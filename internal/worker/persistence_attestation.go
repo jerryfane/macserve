@@ -258,9 +258,10 @@ func writeAttestation(root *os.Root, record persistenceAttestation) error {
 // PersistenceAttestationStatus reads protected atomic snapshots without waiting
 // for either writer lock. Bracketing the authority binding detects concurrent
 // publication; an unstable snapshot refuses readiness rather than retrying.
-// Age alone never grants or revokes admission.
-func PersistenceAttestationStatus(options Options) (PersistenceAttestationMetadata, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// Age alone never grants or revokes admission. Each read is capped at 5 s under
+// ctx so caller cancellation or an earlier deadline interrupts it.
+func PersistenceAttestationStatus(ctx context.Context, options Options) (PersistenceAttestationMetadata, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var status PersistenceAttestationMetadata
 	err := withAttestationRoot(ctx, options, func(_ *os.Root) error {

@@ -65,7 +65,7 @@ func observe(ctx context.Context, c Config, bg *background) (health.Health, erro
 	if err != nil {
 		return invalid, err
 	}
-	status, statusErr := worker.PersistenceAttestationStatus(opts)
+	status, statusErr := worker.PersistenceAttestationStatus(ctx, opts)
 	if statusErr != nil {
 		status.Valid = false
 	}
@@ -147,22 +147,6 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, errors.New("unsupported job home")
 	}
 	o := Observation{JobUID: wc.JobUID, Profiles: map[string]string{}}
-	var baseline, persistence []byte
-	readProtected := func() error {
-		var err error
-		baseline, err = protectedRead(wc.BaselinePath)
-		if err != nil {
-			return err
-		}
-		o.BaselineSHA256 = digest(baseline)
-		persistence, err = protectedRead(wc.PersistencePath)
-		return err
-	}
-	if bg != nil {
-		if err := readProtected(); err != nil {
-			return invalid, err
-		}
-	}
 	roots := []string{"/Library/macserve/var", account.HomeDir}
 	phase := inspectPhase{
 		identity: func() error {
@@ -173,20 +157,31 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			// foreground job session (or any non-owner account) owns the console.
 			return hostguard.CheckConsole(wc.OwnerUID) == nil
 		},
-		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
-			if err := readProtected(); err != nil {
-				return "", nil, err
+		readProtected: func() (protectedInputs, error) {
+			baseline, err := protectedRead(wc.BaselinePath)
+			if err != nil {
+				return protectedInputs{}, err
 			}
+			persistence, err := protectedRead(wc.PersistencePath)
+			if err != nil {
+				return protectedInputs{}, err
+			}
+			return protectedInputs{baseline: baseline, persistence: persistence}, nil
+		},
+		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
 			return worker.ObserveGUIBaseline(baseCtx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
 		},
-		mid: func(obs *Observation) error {
+		mid: func(midCtx context.Context, obs *Observation) error {
 			var err error
 			obs.BaselineValid = true
-			obs.Persistence, err = worker.PersistenceAttestationStatus(opts)
+			obs.Persistence, err = worker.PersistenceAttestationStatus(midCtx, opts)
 			if err != nil {
 				// Missing/unreadable evidence is never readiness. Preserve the last
 				// successful timestamp, when available, without claiming a fresh scan.
 				obs.Persistence.Valid = false
+				if midCtx.Err() != nil {
+					return midCtx.Err()
+				}
 			}
 			// Recorded, not refused: health stays valid and the controller's gate
 			// reports a worker that keeps refusing admission inconclusively.
@@ -208,9 +203,9 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return err
 		},
 		census: accountBytes,
-		postCensus: func(postCtx context.Context) (CoexistenceState, error) {
+		postCensus: func(postCtx context.Context, inputs protectedInputs) (CoexistenceState, error) {
 			// Protected records cannot be silently replaced between their digest and use.
-			for p, old := range map[string][]byte{wc.BaselinePath: baseline, wc.PersistencePath: persistence} {
+			for p, old := range map[string][]byte{wc.BaselinePath: inputs.baseline, wc.PersistencePath: inputs.persistence} {
 				b, err := protectedRead(p)
 				if err != nil || !bytes.Equal(b, old) {
 					return CoexistenceState{}, fmt.Errorf("approval input changed: %s", p)
@@ -219,12 +214,20 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return ObserveCoexistence(postCtx, c)
 		},
 	}
-	coexistence, err := phase.run(ctx, bg, &o, roots, account.HomeDir, wc.JobUID, wc.BaselinePath, wc.PersistencePath, baseline, persistence)
+	coexistence, err := phase.run(ctx, bg, &o, roots, account.HomeDir, wc.JobUID, wc.BaselinePath, wc.PersistencePath)
 	if err != nil {
 		return invalid, err
 	}
 	o.Coexistence = &coexistence
 	return o, nil
+}
+
+// protectedInputs holds the protected baseline and persistence bytes read
+// before baseline observation so both paths pass them explicitly to the
+// post-census reread check (and to the daemon GUI-baseline tracker).
+type protectedInputs struct {
+	baseline    []byte
+	persistence []byte
 }
 
 // inspectPhase runs the timed identity, baseline, readiness, census, and
@@ -235,20 +238,20 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 // identity failure or consume the post-tracker probe reserve. Synchronous
 // callers (bg == nil: Inspect, Check, qualification snapshot/carry, CLI) check
 // broker identity before touching the job home, run the byte census first under
-// syncCensusBudget derived from the caller's ctx, and then run the entire
-// readiness pass (identity, console, protected reads, GUI baseline,
-// persistence/admission/profiles/memory pressure, protected-file rereads, and
-// coexistence) under a fresh inspectProbeBudget context derived from the caller
-// ctx so every returned readiness fact is sampled after the census.
+// syncCensusBudget derived from the caller's ctx, and then run the readiness
+// pass with per-stage budgets derived from the caller's ctx: ObserveGUIBaseline
+// gets inspectProbeBudget, PersistenceAttestationStatus keeps its own 5 s cap,
+// and ObserveCoexistence applies its own 8 s / 2 s command budgets.
 type inspectPhase struct {
-	probeBudget  time.Duration
-	censusBudget time.Duration
-	identity     func() error
-	console      func() bool
-	baseline     func(context.Context) (string, []worker.ProcessIdentity, error)
-	mid          func(*Observation) error
-	census       func(context.Context, []string, string, uint32) (int64, int64, error)
-	postCensus   func(context.Context) (CoexistenceState, error)
+	probeBudget   time.Duration
+	censusBudget  time.Duration
+	identity      func() error
+	console       func() bool
+	readProtected func() (protectedInputs, error)
+	baseline      func(context.Context) (string, []worker.ProcessIdentity, error)
+	mid           func(context.Context, *Observation) error
+	census        func(context.Context, []string, string, uint32) (int64, int64, error)
+	postCensus    func(context.Context, protectedInputs) (CoexistenceState, error)
 }
 
 func (p inspectPhase) run(
@@ -259,9 +262,8 @@ func (p inspectPhase) run(
 	jobHome string,
 	jobUID uint32,
 	baselinePath, persistencePath string,
-	baselineBytes, persistenceBytes []byte,
 ) (CoexistenceState, error) {
-	if p.identity == nil || p.console == nil || p.mid == nil || p.postCensus == nil {
+	if p.identity == nil || p.console == nil || p.readProtected == nil || p.mid == nil || p.postCensus == nil {
 		return CoexistenceState{}, errors.New("inspection phase missing required callback")
 	}
 	if bg == nil && (p.baseline == nil || p.census == nil) {
@@ -282,11 +284,16 @@ func (p inspectPhase) run(
 	if bg != nil {
 		o.IdentityValid = true
 		o.ConsoleAdmissible = p.console()
-		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, baselineBytes, persistenceBytes, jobUID)
+		inputs, err := p.readProtected()
 		if err != nil {
 			return CoexistenceState{}, err
 		}
-		if err = p.mid(o); err != nil {
+		o.BaselineSHA256 = digest(inputs.baseline)
+		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, inputs.baseline, inputs.persistence, jobUID)
+		if err != nil {
+			return CoexistenceState{}, err
+		}
+		if err = p.mid(ctx, o); err != nil {
 			return CoexistenceState{}, err
 		}
 		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, jobHome, jobUID)
@@ -296,7 +303,7 @@ func (p inspectPhase) run(
 		if err = ctx.Err(); err != nil {
 			return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
 		}
-		return p.postCensus(ctx)
+		return p.postCensus(ctx, inputs)
 	}
 	censusCtx, censusCancel := context.WithTimeout(ctx, censusBudget)
 	o.AccountedBytes, o.ProductsBytes, err = p.census(censusCtx, roots, jobHome, jobUID)
@@ -307,28 +314,36 @@ func (p inspectPhase) run(
 	if err = ctx.Err(); err != nil {
 		return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
 	}
-	readinessCtx, readinessCancel := context.WithTimeout(ctx, probeBudget)
-	defer readinessCancel()
 	if err = p.identity(); err != nil {
 		return CoexistenceState{}, err
 	}
 	o.IdentityValid = true
 	o.ConsoleAdmissible = p.console()
-	o.Boot, o.BaselineExited, err = p.baseline(readinessCtx)
+	inputs, err := p.readProtected()
 	if err != nil {
 		return CoexistenceState{}, err
 	}
-	if err = p.mid(o); err != nil {
+	o.BaselineSHA256 = digest(inputs.baseline)
+	baseCtx, baseCancel := context.WithTimeout(ctx, probeBudget)
+	o.Boot, o.BaselineExited, err = p.baseline(baseCtx)
+	baseCancel()
+	if err != nil {
 		return CoexistenceState{}, err
 	}
-	if err = readinessCtx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return CoexistenceState{}, fmt.Errorf("inspection readiness: %w", err)
 	}
-	coexistence, err := p.postCensus(readinessCtx)
+	if err = p.mid(ctx, o); err != nil {
+		return CoexistenceState{}, err
+	}
+	if err = ctx.Err(); err != nil {
+		return CoexistenceState{}, fmt.Errorf("inspection readiness: %w", err)
+	}
+	coexistence, err := p.postCensus(ctx, inputs)
 	if err != nil {
 		return CoexistenceState{}, err
 	}
-	if err = readinessCtx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return CoexistenceState{}, fmt.Errorf("inspection after readiness: %w", err)
 	}
 	return coexistence, nil

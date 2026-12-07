@@ -8,9 +8,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/hostguard"
+	"github.com/jerryfane/macserve/internal/pfctl"
 	"github.com/jerryfane/macserve/internal/worker"
 	"golang.org/x/sys/unix"
 )
@@ -24,18 +26,24 @@ import (
 func TestInspectSynchronousCensusBudget(t *testing.T) {
 	noopIdentity := func() error { return nil }
 	noopConsole := func() bool { return true }
-	noopMid := func(obs *Observation) error {
+	noopProtected := func() (protectedInputs, error) {
+		return protectedInputs{baseline: []byte("baseline-bytes"), persistence: []byte("persistence-bytes")}, nil
+	}
+	noopMid := func(_ context.Context, obs *Observation) error {
 		obs.BaselineValid = true
 		return nil
 	}
 
-	t.Run("synchronous path runs census first under syncCensusBudget then readiness under fresh inspectProbeBudget", func(t *testing.T) {
+	t.Run("synchronous path runs census first under syncCensusBudget then readiness with per-stage budgets", func(t *testing.T) {
 		callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
 		defer cancel()
+		callerDeadline, _ := callerCtx.Deadline()
 
+		wantInputs := protectedInputs{baseline: []byte("post-census-baseline"), persistence: []byte("post-census-persistence")}
 		var order []string
-		var censusRemaining, baseRemaining, postRemaining time.Duration
-		var baseDeadline, postDeadline time.Time
+		var censusRemaining, baseRemaining time.Duration
+		var midDeadline, postDeadline time.Time
+		var gotInputs protectedInputs
 		var o Observation
 		phase := inspectPhase{
 			identity: func() error {
@@ -45,6 +53,10 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 			console: func() bool {
 				order = append(order, "console")
 				return true
+			},
+			readProtected: func() (protectedInputs, error) {
+				order = append(order, "readProtected")
+				return wantInputs, nil
 			},
 			census: func(ctx context.Context, _ []string, _ string, _ uint32) (int64, int64, error) {
 				order = append(order, "census")
@@ -61,29 +73,33 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				if !ok {
 					t.Fatal("baseline context has no deadline")
 				}
-				baseDeadline = d
 				baseRemaining = time.Until(d)
 				return "boot-1", nil, nil
 			},
-			mid: func(obs *Observation) error {
+			mid: func(ctx context.Context, obs *Observation) error {
 				order = append(order, "mid")
-				return noopMid(obs)
+				var ok bool
+				midDeadline, ok = ctx.Deadline()
+				if !ok {
+					t.Fatal("mid context has no deadline")
+				}
+				return noopMid(ctx, obs)
 			},
-			postCensus: func(ctx context.Context) (CoexistenceState, error) {
+			postCensus: func(ctx context.Context, inputs protectedInputs) (CoexistenceState, error) {
 				order = append(order, "postCensus")
-				d, ok := ctx.Deadline()
+				gotInputs = inputs
+				var ok bool
+				postDeadline, ok = ctx.Deadline()
 				if !ok {
 					t.Fatal("post-census context has no deadline")
 				}
-				postDeadline = d
-				postRemaining = time.Until(d)
 				return CoexistenceState{}, nil
 			},
 		}
-		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
+		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", ""); err != nil {
 			t.Fatalf("synchronous inspect failed: %v", err)
 		}
-		wantOrder := []string{"identity", "census", "identity", "console", "baseline", "mid", "postCensus"}
+		wantOrder := []string{"identity", "census", "identity", "console", "readProtected", "baseline", "mid", "postCensus"}
 		if !reflect.DeepEqual(order, wantOrder) {
 			t.Fatalf("order = %v, want %v", order, wantOrder)
 		}
@@ -93,11 +109,17 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		if baseRemaining <= inspectProbeBudget-time.Second || baseRemaining > inspectProbeBudget {
 			t.Fatalf("baseline remaining = %v, want (~%v)", baseRemaining, inspectProbeBudget)
 		}
-		if postRemaining <= inspectProbeBudget-time.Second || postRemaining > inspectProbeBudget {
-			t.Fatalf("post-census remaining = %v, want (~%v)", postRemaining, inspectProbeBudget)
+		if !midDeadline.Equal(callerDeadline) {
+			t.Fatalf("mid deadline %v != caller deadline %v", midDeadline, callerDeadline)
 		}
-		if !baseDeadline.Equal(postDeadline) {
-			t.Fatalf("baseline deadline %v != post-census deadline %v", baseDeadline, postDeadline)
+		if !postDeadline.Equal(callerDeadline) {
+			t.Fatalf("post-census deadline %v != caller deadline %v", postDeadline, callerDeadline)
+		}
+		if !reflect.DeepEqual(gotInputs, wantInputs) {
+			t.Fatalf("postCensus inputs = %+v, want %+v", gotInputs, wantInputs)
+		}
+		if o.BaselineSHA256 != digest(wantInputs.baseline) {
+			t.Fatalf("BaselineSHA256 = %q, want %q", o.BaselineSHA256, digest(wantInputs.baseline))
 		}
 		if !o.IdentityValid || !o.ConsoleAdmissible || !o.BaselineValid || o.AccountedBytes != 4096 {
 			t.Fatalf("unexpected observation: %+v", o)
@@ -112,10 +134,11 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		var censusRemaining time.Duration
 		var o Observation
 		phase := inspectPhase{
-			identity: noopIdentity,
-			console:  noopConsole,
-			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid:      noopMid,
+			identity:      noopIdentity,
+			console:       noopConsole,
+			readProtected: noopProtected,
+			baseline:      func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
+			mid:           noopMid,
 			census: func(ctx context.Context, _ []string, _ string, _ uint32) (int64, int64, error) {
 				d, ok := ctx.Deadline()
 				if !ok {
@@ -124,9 +147,9 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				censusRemaining = time.Until(d)
 				return 1024, 0, nil
 			},
-			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
-		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
+		if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", ""); err != nil {
 			t.Fatalf("synchronous inspect failed: %v", err)
 		}
 		if censusRemaining <= 0 || censusRemaining > callerBudget {
@@ -134,7 +157,61 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("synchronous census outlasting probe budget gets fresh readiness budget afterward", func(t *testing.T) {
+	t.Run("synchronous census outlasting probe budget gets fresh readiness budgets afterward", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
+			defer cancel()
+			callerDeadline, _ := callerCtx.Deadline()
+
+			var censusEnd, baseDeadline, postDeadline time.Time
+			var baseLive, postLive bool
+			var o Observation
+			phase := inspectPhase{
+				identity:      noopIdentity,
+				console:       noopConsole,
+				readProtected: noopProtected,
+				census: func(ctx context.Context, _ []string, _ string, _ uint32) (int64, int64, error) {
+					timer := time.NewTimer(inspectProbeBudget + 4*time.Second)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return 0, 0, ctx.Err()
+					case <-timer.C:
+					}
+					censusEnd = time.Now()
+					return 8192, 0, nil
+				},
+				baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+					baseLive = ctx.Err() == nil
+					baseDeadline, _ = ctx.Deadline()
+					return "boot-1", nil, nil
+				},
+				mid: noopMid,
+				postCensus: func(ctx context.Context, _ protectedInputs) (CoexistenceState, error) {
+					postLive = ctx.Err() == nil
+					postDeadline, _ = ctx.Deadline()
+					return CoexistenceState{}, nil
+				},
+			}
+			if _, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", ""); err != nil {
+				t.Fatalf("synchronous census outlasting probe budget failed: %v", err)
+			}
+			if !baseLive || !postLive {
+				t.Fatalf("readiness context expired after slow census: baseLive=%v postLive=%v", baseLive, postLive)
+			}
+			if got := baseDeadline.Sub(censusEnd); got != inspectProbeBudget {
+				t.Fatalf("baseline deadline after censusEnd = %v, want %v", got, inspectProbeBudget)
+			}
+			if !postDeadline.Equal(callerDeadline) {
+				t.Fatalf("post-census deadline = %v, want caller deadline %v", postDeadline, callerDeadline)
+			}
+			if o.AccountedBytes != 8192 {
+				t.Fatalf("AccountedBytes = %d, want 8192", o.AccountedBytes)
+			}
+		})
+	})
+
+	t.Run("synchronous real-directory census walks fixture with generous readiness slack", func(t *testing.T) {
 		base := censusFixtureDir(t)
 		root := "/Users/macservejob"
 		if err := os.MkdirAll(filepath.Join(base, root), 0700); err != nil {
@@ -142,62 +219,33 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		}
 		censusFixtureFile(t, filepath.Join(base, root, "sim.dat"), 8192)
 
-		probeBudget := 20 * time.Millisecond
 		callerCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		var censusElapsed time.Duration
-		var censusEnd, readinessDeadline time.Time
 		var baseLive, postLive bool
 		var o Observation
 		phase := inspectPhase{
-			probeBudget:  probeBudget,
-			censusBudget: 5 * time.Second,
-			identity:     noopIdentity,
-			console:      noopConsole,
+			identity:      noopIdentity,
+			console:       noopConsole,
+			readProtected: noopProtected,
 			census: func(ctx context.Context, roots []string, _ string, _ uint32) (int64, int64, error) {
-				started := time.Now()
-				blocked := false
-				slowStatat := func(fd int, name string, st *unix.Stat_t, flags int) error {
-					if name == "sim.dat" && !blocked {
-						blocked = true
-						timer := time.NewTimer(2 * probeBudget)
-						defer timer.Stop()
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case <-timer.C:
-						}
-					}
-					return unix.Fstatat(fd, name, st, flags)
-				}
-				n, prod, err := census{base: base, statat: slowStatat}.account(ctx, roots)
-				censusEnd = time.Now()
-				censusElapsed = censusEnd.Sub(started)
-				return n, prod, err
+				return census{base: base, statat: unix.Fstatat}.account(ctx, roots)
 			},
 			baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
 				baseLive = ctx.Err() == nil
-				readinessDeadline, _ = ctx.Deadline()
 				return "boot-1", nil, nil
 			},
 			mid: noopMid,
-			postCensus: func(ctx context.Context) (CoexistenceState, error) {
+			postCensus: func(ctx context.Context, _ protectedInputs) (CoexistenceState, error) {
 				postLive = ctx.Err() == nil
 				return CoexistenceState{}, nil
 			},
 		}
-		if _, err := phase.run(callerCtx, nil, &o, []string{root}, root, 6202, "", "", nil, nil); err != nil {
-			t.Fatalf("synchronous census outlasting probe budget failed: %v", err)
-		}
-		if censusElapsed < probeBudget {
-			t.Fatalf("censusElapsed = %v, want >= probeBudget %v", censusElapsed, probeBudget)
+		if _, err := phase.run(callerCtx, nil, &o, []string{root}, root, 6202, "", ""); err != nil {
+			t.Fatalf("real-directory synchronous inspect failed: %v", err)
 		}
 		if !baseLive || !postLive {
-			t.Fatalf("readiness context expired after slow census: baseLive=%v postLive=%v", baseLive, postLive)
-		}
-		if !readinessDeadline.After(censusEnd) {
-			t.Fatalf("readiness deadline %v not after censusEnd %v", readinessDeadline, censusEnd)
+			t.Fatalf("readiness context expired: baseLive=%v postLive=%v", baseLive, postLive)
 		}
 		if o.AccountedBytes <= 0 {
 			t.Fatalf("AccountedBytes = %d, want > 0", o.AccountedBytes)
@@ -227,13 +275,17 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				readinessCalled = true
 				return true
 			},
+			readProtected: func() (protectedInputs, error) {
+				readinessCalled = true
+				return noopProtected()
+			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) {
 				readinessCalled = true
 				return "boot-1", nil, nil
 			},
-			mid: func(obs *Observation) error {
+			mid: func(ctx context.Context, obs *Observation) error {
 				readinessCalled = true
-				return noopMid(obs)
+				return noopMid(ctx, obs)
 			},
 			census: func(ctx context.Context, roots []string, _ string, _ uint32) (int64, int64, error) {
 				slowStatat := func(fd int, name string, st *unix.Stat_t, flags int) error {
@@ -244,12 +296,12 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				}
 				return census{base: base, statat: slowStatat}.account(ctx, roots)
 			},
-			postCensus: func(context.Context) (CoexistenceState, error) {
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) {
 				readinessCalled = true
 				return CoexistenceState{}, nil
 			},
 		}
-		_, err := phase.run(callerCtx, nil, &o, []string{root}, root, 6202, "", "", nil, nil)
+		_, err := phase.run(callerCtx, nil, &o, []string{root}, root, 6202, "", "")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 		}
@@ -268,9 +320,12 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		bgCtx, bgCancel := context.WithCancel(context.Background())
 		defer bgCancel()
 		bg := newBackground(bgCtx)
+		wantInputs := protectedInputs{baseline: []byte("daemon-baseline"), persistence: []byte("daemon-persistence")}
 		var order []string
-		bg.baseline.run = func(context.Context, guiBaselineKey) (string, []worker.ProcessIdentity, error) {
+		var trackerKey guiBaselineKey
+		bg.baseline.run = func(_ context.Context, key guiBaselineKey) (string, []worker.ProcessIdentity, error) {
 			order = append(order, "tracker-baseline")
+			trackerKey = key
 			return "boot-1", nil, nil
 		}
 		bg.census.run = func(context.Context, []string, string, uint32) (int64, int64, error) {
@@ -284,6 +339,7 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		wantDeadline, _ := probeCtx.Deadline()
 
 		var postDeadline time.Time
+		var gotInputs protectedInputs
 		var o Observation
 		phase := inspectPhase{
 			identity: func() error {
@@ -294,12 +350,17 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				order = append(order, "console")
 				return true
 			},
-			mid: func(obs *Observation) error {
-				order = append(order, "mid")
-				return noopMid(obs)
+			readProtected: func() (protectedInputs, error) {
+				order = append(order, "readProtected")
+				return wantInputs, nil
 			},
-			postCensus: func(ctx context.Context) (CoexistenceState, error) {
+			mid: func(ctx context.Context, obs *Observation) error {
+				order = append(order, "mid")
+				return noopMid(ctx, obs)
+			},
+			postCensus: func(ctx context.Context, inputs protectedInputs) (CoexistenceState, error) {
 				order = append(order, "postCensus")
+				gotInputs = inputs
 				var ok bool
 				postDeadline, ok = ctx.Deadline()
 				if !ok {
@@ -308,17 +369,23 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 				return CoexistenceState{}, nil
 			},
 		}
-		if _, err := phase.run(probeCtx, bg, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err != nil {
+		if _, err := phase.run(probeCtx, bg, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", ""); err != nil {
 			t.Fatalf("daemon inspect failed: %v", err)
 		}
-		wantOrder := []string{"identity", "console", "tracker-baseline", "mid", "tracker-census", "postCensus"}
+		wantOrder := []string{"identity", "console", "readProtected", "tracker-baseline", "mid", "tracker-census", "postCensus"}
 		if !reflect.DeepEqual(order, wantOrder) {
 			t.Fatalf("daemon order = %v, want %v", order, wantOrder)
 		}
 		if !postDeadline.Equal(wantDeadline) {
 			t.Fatalf("daemon post-census deadline = %v, want caller deadline %v", postDeadline, wantDeadline)
 		}
-		if !o.IdentityValid || !o.ConsoleAdmissible || o.AccountedBytes != 2048 {
+		if !reflect.DeepEqual(gotInputs, wantInputs) {
+			t.Fatalf("daemon postCensus inputs = %+v, want %+v", gotInputs, wantInputs)
+		}
+		if trackerKey.baselineSHA256 != digest(wantInputs.baseline) || trackerKey.persistenceSHA256 != digest(wantInputs.persistence) {
+			t.Fatalf("daemon tracker key = %+v, want baseline=%q persistence=%q", trackerKey, digest(wantInputs.baseline), digest(wantInputs.persistence))
+		}
+		if !o.IdentityValid || !o.ConsoleAdmissible || o.BaselineSHA256 != digest(wantInputs.baseline) || o.AccountedBytes != 2048 {
 			t.Fatalf("unexpected daemon observation: %+v", o)
 		}
 	})
@@ -343,14 +410,15 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		identityErr := errors.New("job account must not belong to staff, admin or root groups")
 		var o Observation
 		phase := inspectPhase{
-			identity: func() error { return identityErr },
-			console:  noopConsole,
-			mid:      noopMid,
-			postCensus: func(context.Context) (CoexistenceState, error) {
+			identity:      func() error { return identityErr },
+			console:       noopConsole,
+			readProtected: noopProtected,
+			mid:           noopMid,
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) {
 				return CoexistenceState{}, nil
 			},
 		}
-		_, err := phase.run(probeCtx, bg, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
+		_, err := phase.run(probeCtx, bg, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
 		if !errors.Is(err, identityErr) {
 			t.Fatalf("err = %v, want identityErr %v", err, identityErr)
 		}
@@ -368,13 +436,14 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 	t.Run("missing required callbacks fail closed without setting IdentityValid", func(t *testing.T) {
 		var o Observation
 		phase := inspectPhase{
-			console:    noopConsole,
-			baseline:   func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid:        noopMid,
-			census:     func(context.Context, []string, string, uint32) (int64, int64, error) { return 0, 0, nil },
-			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
+			console:       noopConsole,
+			readProtected: noopProtected,
+			baseline:      func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
+			mid:           noopMid,
+			census:        func(context.Context, []string, string, uint32) (int64, int64, error) { return 0, 0, nil },
+			postCensus:    func(context.Context, protectedInputs) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
-		if _, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil); err == nil {
+		if _, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", ""); err == nil {
 			t.Fatal("expected error when identity callback is nil")
 		}
 		if o.IdentityValid {
@@ -413,6 +482,9 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 			console: func() bool {
 				return hostguard.ConsoleAdmissible(state.consoleOwner, ownerUID) == nil
 			},
+			readProtected: func() (protectedInputs, error) {
+				return protectedInputs{baseline: []byte("b"), persistence: []byte("p")}, nil
+			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) {
 				if state.baselineErr != nil {
 					return "", nil, state.baselineErr
@@ -420,7 +492,7 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 				exited := append([]worker.ProcessIdentity(nil), state.exited...)
 				return "boot-1", exited, nil
 			},
-			mid: func(obs *Observation) error {
+			mid: func(_ context.Context, obs *Observation) error {
 				obs.BaselineValid = true
 				obs.Persistence = state.persistence
 				return nil
@@ -431,9 +503,9 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 				}
 				return 1024, 0, nil
 			},
-			postCensus: func(context.Context) (CoexistenceState, error) { return CoexistenceState{}, nil },
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
-		_, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
+		_, err := phase.run(context.Background(), nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
 		return o, err
 	}
 
@@ -563,20 +635,23 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 		phase := inspectPhase{
 			identity: func() error { return nil },
 			console:  func() bool { return true },
+			readProtected: func() (protectedInputs, error) {
+				return protectedInputs{baseline: []byte("b"), persistence: []byte("p")}, nil
+			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid: func(obs *Observation) error {
+			mid: func(_ context.Context, obs *Observation) error {
 				obs.BaselineValid = true
 				// Simulate cancellation arriving while native samplers run without ctx.
 				cancel()
 				return nil
 			},
 			census: func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
-			postCensus: func(context.Context) (CoexistenceState, error) {
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) {
 				postCalled = true
 				return CoexistenceState{}, nil
 			},
 		}
-		_, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
+		_, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -593,19 +668,22 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 		phase := inspectPhase{
 			identity: func() error { return nil },
 			console:  func() bool { return true },
+			readProtected: func() (protectedInputs, error) {
+				return protectedInputs{baseline: []byte("b"), persistence: []byte("p")}, nil
+			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
-			mid: func(obs *Observation) error {
+			mid: func(_ context.Context, obs *Observation) error {
 				obs.BaselineValid = true
 				return nil
 			},
 			census: func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
-			postCensus: func(context.Context) (CoexistenceState, error) {
+			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) {
 				// Coexistence can return nil on a canceled ctx when PF is optional.
 				cancel()
 				return CoexistenceState{}, nil
 			},
 		}
-		_, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "", nil, nil)
+		_, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -651,4 +729,167 @@ func (c *fakeDeadlineContext) Err() error {
 		return context.DeadlineExceeded
 	}
 	return nil
+}
+
+func TestInspectSynchronousReadinessPerStageBudgets(t *testing.T) {
+	sleepCtx := func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	noopProtected := func() (protectedInputs, error) {
+		return protectedInputs{baseline: []byte("b"), persistence: []byte("p")}, nil
+	}
+
+	t.Run("3s baseline + 3.5s status + 1s service + slow PF succeeds with PF unavailable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, f := coexistenceInputs()
+			callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
+			defer cancel()
+
+			var o Observation
+			phase := inspectPhase{
+				identity:      func() error { return nil },
+				console:       func() bool { return true },
+				readProtected: noopProtected,
+				census:        func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
+				baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+					if err := sleepCtx(ctx, 3*time.Second); err != nil {
+						return "", nil, err
+					}
+					return "boot-1", nil, nil
+				},
+				mid: func(ctx context.Context, obs *Observation) error {
+					obs.BaselineValid = true
+					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+					defer statusCancel()
+					return sleepCtx(statusCtx, 3500*time.Millisecond)
+				},
+				postCensus: func(ctx context.Context, _ protectedInputs) (CoexistenceState, error) {
+					launchctl := func(cmdCtx context.Context, args ...string) (pfctl.Output, error) {
+						if err := sleepCtx(cmdCtx, time.Second); err != nil {
+							return pfctl.Output{}, err
+						}
+						return f.command(cmdCtx, args...)
+					}
+					pf := func(cmdCtx context.Context, args ...string) (pfctl.Output, error) {
+						<-cmdCtx.Done()
+						return pfctl.Output{}, cmdCtx.Err()
+					}
+					return observeCoexistenceWithCommands(ctx, c, pf, launchctl)
+				},
+			}
+			state, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
+			if err != nil {
+				t.Fatalf("expected per-stage budgets to succeed, got: %v", err)
+			}
+			if len(state.Services) != 1 || state.Services[0].PID != 123 || state.MainRulesStatus != "unavailable" {
+				t.Fatalf("unexpected coexistence state: %+v", state)
+			}
+		})
+	})
+
+	t.Run("3s baseline + 4s status + 1.5s healthy service read succeeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, f := coexistenceInputs()
+			callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
+			defer cancel()
+
+			var o Observation
+			phase := inspectPhase{
+				identity:      func() error { return nil },
+				console:       func() bool { return true },
+				readProtected: noopProtected,
+				census:        func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
+				baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+					if err := sleepCtx(ctx, 3*time.Second); err != nil {
+						return "", nil, err
+					}
+					return "boot-1", nil, nil
+				},
+				mid: func(ctx context.Context, obs *Observation) error {
+					obs.BaselineValid = true
+					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+					defer statusCancel()
+					return sleepCtx(statusCtx, 4*time.Second)
+				},
+				postCensus: func(ctx context.Context, _ protectedInputs) (CoexistenceState, error) {
+					launchctl := func(cmdCtx context.Context, args ...string) (pfctl.Output, error) {
+						if err := sleepCtx(cmdCtx, 1500*time.Millisecond); err != nil {
+							return pfctl.Output{}, err
+						}
+						return f.command(cmdCtx, args...)
+					}
+					return observeCoexistenceWithCommands(ctx, c, f.command, launchctl)
+				},
+			}
+			state, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
+			if err != nil {
+				t.Fatalf("expected per-stage budgets to succeed, got: %v", err)
+			}
+			if len(state.Services) != 1 || state.Services[0].PID != 123 || state.MainRulesStatus != "available" {
+				t.Fatalf("unexpected coexistence state: %+v", state)
+			}
+		})
+	})
+
+	t.Run("3s baseline + 3.5s status + 1s service + 900ms PF within 2s succeeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, f := coexistenceInputs()
+			callerCtx, cancel := context.WithTimeout(context.Background(), worker.PersistenceOperationTimeout)
+			defer cancel()
+
+			var o Observation
+			phase := inspectPhase{
+				identity:      func() error { return nil },
+				console:       func() bool { return true },
+				readProtected: noopProtected,
+				census:        func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
+				baseline: func(ctx context.Context) (string, []worker.ProcessIdentity, error) {
+					if err := sleepCtx(ctx, 3*time.Second); err != nil {
+						return "", nil, err
+					}
+					return "boot-1", nil, nil
+				},
+				mid: func(ctx context.Context, obs *Observation) error {
+					obs.BaselineValid = true
+					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+					defer statusCancel()
+					return sleepCtx(statusCtx, 3500*time.Millisecond)
+				},
+				postCensus: func(ctx context.Context, _ protectedInputs) (CoexistenceState, error) {
+					launchctl := func(cmdCtx context.Context, args ...string) (pfctl.Output, error) {
+						if err := sleepCtx(cmdCtx, time.Second); err != nil {
+							return pfctl.Output{}, err
+						}
+						return f.command(cmdCtx, args...)
+					}
+					pfCalls := 0
+					pf := func(cmdCtx context.Context, args ...string) (pfctl.Output, error) {
+						pfCalls++
+						if pfCalls == 1 {
+							if err := sleepCtx(cmdCtx, 900*time.Millisecond); err != nil {
+								return pfctl.Output{}, err
+							}
+						}
+						return f.command(cmdCtx, args...)
+					}
+					return observeCoexistenceWithCommands(ctx, c, pf, launchctl)
+				},
+			}
+			state, err := phase.run(callerCtx, nil, &o, []string{"/Users/macservejob"}, "/Users/macservejob", 6202, "", "")
+			if err != nil {
+				t.Fatalf("expected per-stage budgets to succeed, got: %v", err)
+			}
+			if len(state.Services) != 1 || state.Services[0].PID != 123 || state.MainRulesStatus != "available" {
+				t.Fatalf("unexpected coexistence state: %+v", state)
+			}
+		})
+	})
 }
