@@ -6,12 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"time"
 
@@ -119,22 +117,15 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	if c.path == "" {
 		return invalid, errors.New("inspection requires protected configuration")
 	}
-	maintConfig, err := protectedRead(c.path)
-	if err != nil {
-		return invalid, err
-	}
 	loaded, err := LoadConfig(c.path)
 	if err != nil {
 		return invalid, err
 	}
 	c = loaded
-	ctrlConfig, err := protectedRead(c.ControllerConfig)
-	if err != nil {
-		return invalid, err
-	}
-	workerConfig, err := protectedRead(c.WorkerConfig)
-	if err != nil {
-		return invalid, err
+	for _, p := range []string{c.ControllerConfig, c.WorkerConfig} {
+		if err := hostguard.RootConfig(p); err != nil {
+			return invalid, err
+		}
 	}
 	cc, err := controllerconfig.LoadConfig(c.ControllerConfig)
 	if err != nil {
@@ -147,6 +138,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	if cc.Root != "/Library/macserve/var/controller" || wc.Root != "/Library/macserve/var/broker" || wc.ExportRoot != "/Library/macserve/var/exports" || wc.WorkspaceRoot != workspaceRoot || cc.HealthFile != "/Library/macserve/health/current.json" || cc.JobUID != wc.JobUID || cc.OwnerUID != wc.OwnerUID || cc.Socket != wc.Socket {
 		return invalid, errors.New("unsupported maintenance deployment topology")
 	}
+	opts := workerPersistenceOptions(wc)
 	account, err := user.LookupId(strconv.FormatUint(uint64(wc.JobUID), 10))
 	if err != nil {
 		return invalid, err
@@ -155,6 +147,10 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, errors.New("unsupported job home")
 	}
 	o := Observation{JobUID: wc.JobUID, Profiles: map[string]string{}}
+	// Recorded, not refused: health stays publishable and is invalid while a
+	// foreground job session (or any non-owner account) owns the console.
+	var consoleOwner uint32
+	o.ConsoleAdmissible, consoleOwner = observeConsole(wc.OwnerUID)
 	baseline, err := protectedRead(wc.BaselinePath)
 	if err != nil {
 		return invalid, err
@@ -166,29 +162,16 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	}
 	roots := []string{"/Library/macserve/var", account.HomeDir}
 	phase := inspectPhase{
+		consoleOwner: consoleOwner,
+		identity: func() error {
+			return hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID)
+		},
 		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
 			return worker.ObserveGUIBaseline(baseCtx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
 		},
 		mid: func(obs *Observation) error {
-			if err := hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID); err != nil {
-				return err
-			}
-			curAccount, err := user.LookupId(strconv.FormatUint(uint64(wc.JobUID), 10))
-			if err != nil {
-				return err
-			}
-			if curAccount.HomeDir != account.HomeDir || curAccount.Username != account.Username {
-				return errors.New("inspection: job account changed during the census")
-			}
-			obs.IdentityValid = true
-			// Recorded, not refused: health stays publishable and is invalid while a
-			// foreground job session (or any non-owner account) owns the console.
-			obs.ConsoleAdmissible = hostguard.CheckConsole(wc.OwnerUID) == nil
+			var err error
 			obs.BaselineValid = true
-			opts, err := persistenceOptions(c)
-			if err != nil {
-				return err
-			}
 			obs.Persistence, err = worker.PersistenceAttestationStatus(opts)
 			if err != nil {
 				// Missing/unreadable evidence is never readiness. Preserve the last
@@ -215,15 +198,24 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return err
 		},
 		census: accountBytes,
+		recheck: func(context.Context) (syncReadiness, error) {
+			if err := hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID); err != nil {
+				return syncReadiness{}, err
+			}
+			admissible, owner := observeConsole(wc.OwnerUID)
+			status, statusErr := worker.PersistenceAttestationStatus(opts)
+			if statusErr != nil {
+				status.Valid = false
+			}
+			return syncReadiness{
+				consoleAdmissible: admissible,
+				consoleOwner:      owner,
+				persistence:       status,
+			}, nil
+		},
 		postCensus: func(postCtx context.Context) (CoexistenceState, error) {
 			// Protected records cannot be silently replaced between their digest and use.
-			for p, old := range map[string][]byte{
-				c.path:             maintConfig,
-				c.ControllerConfig: ctrlConfig,
-				c.WorkerConfig:     workerConfig,
-				wc.BaselinePath:    baseline,
-				wc.PersistencePath: persistence,
-			} {
+			for p, old := range map[string][]byte{wc.BaselinePath: baseline, wc.PersistencePath: persistence} {
 				b, err := protectedRead(p)
 				if err != nil || !bytes.Equal(b, old) {
 					return CoexistenceState{}, fmt.Errorf("approval input changed: %s", p)
@@ -240,21 +232,46 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 	return o, nil
 }
 
-// inspectPhase runs the timed baseline, readiness, census, and post-census
-// steps of inspect under the budgets for bg. Daemon probes (bg != nil) run
-// under Run's single inspectProbeBudget deadline because slow observations run
-// in background trackers. Synchronous callers (bg == nil: Inspect, Check,
-// qualification snapshot/carry, CLI) bound ObserveGUIBaseline to
-// inspectProbeBudget, give the byte census syncCensusBudget under the caller's
-// ctx, re-observe every pre-census readiness fact after the census and fail
-// closed if anything changed, and let ObserveCoexistence apply its own 8 s /
-// 2 s command budgets.
+func observeConsole(ownerUID uint32) (admissible bool, consoleOwner uint32) {
+	uid, err := hostguard.ConsoleUID()
+	if err != nil {
+		return false, 0
+	}
+	if err := hostguard.ConsoleAdmissible(uid, ownerUID); err != nil {
+		return false, uid
+	}
+	return true, uid
+}
+
+// syncReadiness holds the pre-census readiness facts that a multi-minute
+// synchronous census window can invalidate and that gate approval.
+type syncReadiness struct {
+	consoleAdmissible bool
+	consoleOwner      uint32
+	persistence       worker.PersistenceAttestationMetadata
+}
+
+// inspectPhase runs the timed identity, baseline, readiness, census, and
+// post-census steps of inspect under the budgets for bg. Daemon probes
+// (bg != nil) run under Run's single inspectProbeBudget deadline because slow
+// observations run in background trackers; broker identity is validated before
+// consulting the GUI-baseline tracker so a tracker timeout cannot hide an
+// identity failure or consume the post-tracker probe reserve. Synchronous
+// callers (bg == nil: Inspect, Check, qualification snapshot/carry, CLI) bound
+// ObserveGUIBaseline to inspectProbeBudget, give the byte census
+// syncCensusBudget under the caller's ctx, recheck only the readiness facts
+// that the census window can invalidate (broker identity, console admissibility
+// and owner, persistence attestation validity/revocation), and let
+// ObserveCoexistence apply its own 8 s / 2 s command budgets.
 type inspectPhase struct {
 	probeBudget  time.Duration
 	censusBudget time.Duration
+	consoleOwner uint32
+	identity     func() error
 	baseline     func(context.Context) (string, []worker.ProcessIdentity, error)
 	mid          func(*Observation) error
 	census       func(context.Context, []string, string, uint32) (int64, int64, error)
+	recheck      func(context.Context) (syncReadiness, error)
 	postCensus   func(context.Context) (CoexistenceState, error)
 }
 
@@ -268,14 +285,11 @@ func (p inspectPhase) run(
 	baselinePath, persistencePath string,
 	baselineBytes, persistenceBytes []byte,
 ) (CoexistenceState, error) {
-	if p.mid == nil {
-		return CoexistenceState{}, errors.New("inspection phase missing readiness sampler")
-	}
 	if p.postCensus == nil {
 		return CoexistenceState{}, errors.New("inspection phase missing post-census check")
 	}
-	if bg == nil && (p.baseline == nil || p.census == nil) {
-		return CoexistenceState{}, errors.New("synchronous inspection phase missing baseline or census callback")
+	if bg == nil && (p.baseline == nil || p.census == nil || p.recheck == nil) {
+		return CoexistenceState{}, errors.New("synchronous inspection phase missing baseline, census, or recheck callback")
 	}
 	probeBudget := p.probeBudget
 	if probeBudget <= 0 {
@@ -285,6 +299,12 @@ func (p inspectPhase) run(
 	if censusBudget <= 0 {
 		censusBudget = syncCensusBudget
 	}
+	if p.identity != nil {
+		if err := p.identity(); err != nil {
+			return CoexistenceState{}, err
+		}
+	}
+	o.IdentityValid = true
 	var err error
 	if bg != nil {
 		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, baselineBytes, persistenceBytes, jobUID)
@@ -296,8 +316,10 @@ func (p inspectPhase) run(
 	if err != nil {
 		return CoexistenceState{}, err
 	}
-	if err = p.mid(o); err != nil {
-		return CoexistenceState{}, err
+	if p.mid != nil {
+		if err = p.mid(o); err != nil {
+			return CoexistenceState{}, err
+		}
 	}
 	if bg != nil {
 		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, jobHome, jobUID)
@@ -313,61 +335,36 @@ func (p inspectPhase) run(
 		return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
 	}
 	if bg == nil {
-		recheckBaseCtx, recheckBaseCancel := context.WithTimeout(ctx, probeBudget)
-		boot, exited, err := p.baseline(recheckBaseCtx)
-		recheckBaseCancel()
+		after, err := p.recheck(ctx)
 		if err != nil {
-			return CoexistenceState{}, fmt.Errorf("inspection: GUI baseline after the census: %w", err)
+			return CoexistenceState{}, fmt.Errorf("inspection: readiness after the census: %w", err)
 		}
-		if boot != o.Boot || !slices.Equal(exited, o.BaselineExited) {
-			return CoexistenceState{}, errors.New("inspection: GUI baseline changed during the census")
+		before := syncReadiness{
+			consoleAdmissible: o.ConsoleAdmissible,
+			consoleOwner:      p.consoleOwner,
+			persistence:       o.Persistence,
 		}
-		var after Observation
-		if err := p.mid(&after); err != nil {
-			return CoexistenceState{}, fmt.Errorf("inspection: readiness facts after the census: %w", err)
-		}
-		if err := compareSyncReadiness(o, &after); err != nil {
+		if err := checkSyncReadiness(before, after); err != nil {
 			return CoexistenceState{}, err
+		}
+		o.Persistence = after.persistence
+		if err = ctx.Err(); err != nil {
+			return CoexistenceState{}, fmt.Errorf("inspection after the recheck: %w", err)
 		}
 	}
 	return p.postCensus(ctx)
 }
 
-func compareSyncReadiness(before, after *Observation) error {
-	if before.IdentityValid != after.IdentityValid {
-		return errors.New("inspection: broker identity changed during the census")
-	}
-	if before.ConsoleAdmissible != after.ConsoleAdmissible {
+func checkSyncReadiness(before, after syncReadiness) error {
+	if before.consoleAdmissible != after.consoleAdmissible || (before.consoleAdmissible && before.consoleOwner != after.consoleOwner) {
 		return errors.New("inspection: console ownership changed during the census")
 	}
-	if !persistenceEqual(before.Persistence, after.Persistence) {
+	if persistenceReady(before.persistence) != persistenceReady(after.persistence) {
 		return errors.New("inspection: persistence attestation changed during the census")
-	}
-	if !admissionInconclusiveEqual(before.AdmissionInconclusive, after.AdmissionInconclusive) {
-		return errors.New("inspection: admission-inconclusive state changed during the census")
-	}
-	if !maps.Equal(before.Profiles, after.Profiles) {
-		return errors.New("inspection: profiles changed during the census")
-	}
-	if before.MemoryPressure != after.MemoryPressure {
-		return errors.New("inspection: memory pressure changed during the census")
 	}
 	return nil
 }
 
-func persistenceEqual(a, b worker.PersistenceAttestationMetadata) bool {
-	return a.Valid == b.Valid &&
-		a.NeedsReview == b.NeedsReview &&
-		a.Reason == b.Reason &&
-		a.LastVerified.Equal(b.LastVerified) &&
-		a.RevokedAt.Equal(b.RevokedAt)
-}
-
-func admissionInconclusiveEqual(a, b *worker.AdmissionInconclusive) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Reason == b.Reason &&
-		a.Since.Equal(b.Since) &&
-		a.CheckedAt.Equal(b.CheckedAt)
+func persistenceReady(p worker.PersistenceAttestationMetadata) bool {
+	return p.Valid && !p.NeedsReview && p.RevokedAt.IsZero()
 }

@@ -20,7 +20,7 @@ const healthLifetime = 40 * time.Second
 const DefaultProbeOutage = 10 * time.Minute
 
 // inspectProbeBudget bounds one daemon maintenance probe (Run -> observe with
-// bg != nil) and each synchronous ObserveGUIBaseline call in inspectPhase
+// bg != nil) and the synchronous ObserveGUIBaseline call in inspectPhase
 // (bg == nil). Slow daemon observations run in background trackers
 // (censusTracker, guiBaselineTracker), so each daemon probe stays short.
 const inspectProbeBudget = 8 * time.Second
