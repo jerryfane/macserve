@@ -180,8 +180,9 @@ worker), a plain failed, timed-out or succeeded attempt (a stalled or hinted att
 confirmed fails without rerun), nor an operator-cancelled, stalled or hinted attempt that was itself an automatic
 rerun: a rerun that stalls keeps the head cancelled, and a rerun that fails with `infra_retry` stands as failed. API
 jobs are never rerun. Automatic reruns are bounded at two per head/profile per hour, separately from requested
-reruns; over the bound, or while the run's publication is in flight, the current attempt stays current and
-a later poll retries.
+reruns. While the run's publication is in flight, the current attempt stays current and a later poll retries.
+Over the hourly bound, the current attempt stays current: for a hinted failure, quota refusal is final and no
+later poll reruns it; only legacy service cancellations retry after the one-hour window ages out.
 
 A job a draining worker refused before it started (`admission_refused: worker_draining`, #214) does not end its
 attempt: the controller returns it to the queue as the same job, so the same check run goes from `in_progress` back

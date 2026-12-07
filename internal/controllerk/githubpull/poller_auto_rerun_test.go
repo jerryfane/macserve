@@ -138,16 +138,31 @@ func TestInfraRetryPublication(t *testing.T) {
 		}
 	}
 
-	t.Run("eligible_cycle_transitions_running_to_queued_to_final_without_red", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
+	newUIFixture := func(t *testing.T) (*ownerFixture, string) {
+		t.Helper()
+		policy := githubwire.Policy{
+			RepositoryID:   matrixRepoID,
+			Repository:     matrixRepo,
+			AuthorIDs:      []int64{ownerAuthor},
+			BaseBranches:   []string{"main"},
+			PolicyRevision: 1,
+			Profiles:       []string{uiTemplate},
+			Matrix:         []githubwire.MatrixEntry{{Profile: uiTemplate, Shard: "iphone-terminal", Simulator: iPhone}},
 		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+		f := newMatrixFixture(t, policy)
+		f.pull(matrixRepo, matrixPull(1, headSHA('1')), matrixConfig)
 		f.poll(t)
-		first := f.active(t, 501)[0]
+		checkName := shardChecks[0]
+		first := f.runsByCheck(t, headSHA('1'))[checkName]
+		if job := f.job(t, first.JobID); job.Request.Kind != model.SimulatorUITest {
+			t.Fatalf("job kind = %q, want %q", job.Request.Kind, model.SimulatorUITest)
+		}
+		return f, checkName
+	}
+
+	t.Run("eligible_cycle_transitions_running_to_queued_to_final_without_red", func(t *testing.T) {
+		f, checkName := newUIFixture(t)
+		first := f.runsByCheck(t, headSHA('1'))[checkName]
 
 		// Claim and move to running; publish shows in_progress.
 		claimed, err := f.s.Claim(ctx, "epoch-1", f.options.Now(), 1, false)
@@ -175,7 +190,7 @@ func TestInfraRetryPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.poll(t)
-		rerun := f.active(t, 501)[0]
+		rerun := f.runsByCheck(t, headSHA('1'))[checkName]
 		if rerun.JobID == first.JobID || rerun.CheckID != first.CheckID {
 			t.Fatalf("expected automatic rerun on same check %d, got %+v", first.CheckID, rerun)
 		}
@@ -209,18 +224,11 @@ func TestInfraRetryPublication(t *testing.T) {
 	})
 
 	t.Run("superseded_run_publishes_failure", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f.poll(t)
-		first := f.active(t, 501)[0]
+		f, checkName := newUIFixture(t)
+		first := f.runsByCheck(t, headSHA('1'))[checkName]
 		finishWithHint(t, f, "epoch-1")
 		// Mark the run superseded (no longer in github_current_runs).
-		if err := f.s.MaintainGitHub(ctx, 501, map[string]bool{}, f.options.Now()); err != nil {
+		if err := f.s.MaintainGitHub(ctx, matrixRepoID, map[string]bool{}, f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.p.publish(ctx); err != nil {
@@ -235,17 +243,10 @@ func TestInfraRetryPublication(t *testing.T) {
 	})
 
 	t.Run("hourly_bound_reached_publishes_failure", func(t *testing.T) {
-		f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		const app = "themartianapp/app"
-		f.remote.install(app, 501, martianID, "themartianapp")
-		f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-		f.poll(t)
+		f, checkName := newUIFixture(t)
 		// Spend both hourly automatic reruns via service cancellations.
 		for range 2 {
-			cur := f.active(t, 501)[0]
+			cur := f.runsByCheck(t, headSHA('1'))[checkName]
 			if _, err := f.s.Cancel(ctx, cur.JobID, "host not ready", model.CancelReason{Source: model.CancelHostReadiness, Blockers: []string{"disk"}}, f.options.Now()); err != nil {
 				t.Fatal(err)
 			}
@@ -253,12 +254,12 @@ func TestInfraRetryPublication(t *testing.T) {
 		}
 		// Now do a manual owner rerun so the current attempt is NOT automatic,
 		// then fail it with infra_retry while the 2/hour automatic bound is spent.
-		cur := f.active(t, 501)[0]
+		cur := f.runsByCheck(t, headSHA('1'))[checkName]
 		if _, err := f.s.Cancel(ctx, cur.JobID, "client", model.CancelReason{Source: model.CancelGitHub}, f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
 		f.poll(t)
-		run, started, err := f.p.Rerun(ctx, 501, app, headSHA('1'), nativeBuild, "", f.options.Now())
+		run, started, err := f.p.Rerun(ctx, matrixRepoID, matrixRepo, headSHA('1'), uiTemplate, "iphone-terminal", f.options.Now())
 		if err != nil || !started {
 			t.Fatalf("owner rerun: %+v %v %v", run, started, err)
 		}
@@ -367,9 +368,6 @@ func TestReview241PublicationBoundaries(t *testing.T) {
 		f.remote.mu.Unlock()
 		if afterClose.Status != "completed" || afterClose.Conclusion != "failure" {
 			t.Fatalf("closed PR check = %+v, want completed/failure", afterClose)
-		}
-		if dec, err := f.s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != store.InfraRetryDecisionDeclined {
-			t.Fatalf("closed PR decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionDeclined)
 		}
 		// Reopening the PR must not rerun the declined attempt.
 		f.pull(app, pull, nativeConfig)
@@ -490,11 +488,7 @@ func TestReview241ExactHeadProbes(t *testing.T) {
 
 		after := f.runsByCheck(t, headSHA('1'))[fullName]
 		if after.JobID == first.JobID {
-			dec, _ := f.s.GitHubInfraRetryDecision(ctx, first.JobID)
-			t.Fatalf("draft sibling vetoed automatic retry for ready PR: kept job %s (decision=%q)", after.JobID, dec)
-		}
-		if dec, err := f.s.GitHubInfraRetryDecision(ctx, first.JobID); err != nil || dec != store.InfraRetryDecisionRerun {
-			t.Fatalf("first attempt decision = %q, %v; want %q", dec, err, store.InfraRetryDecisionRerun)
+			t.Fatalf("draft sibling vetoed automatic retry for ready PR: kept job %s", after.JobID)
 		}
 	})
 }
@@ -728,5 +722,103 @@ func TestIndependent241DelayedCloseAfterPrune(t *testing.T) {
 	f.remote.mu.Unlock()
 	if afterClose.Status != "completed" || afterClose.Conclusion != "failure" {
 		t.Fatalf("check after prune and close = %+v, want completed/failure", afterClose)
+	}
+}
+
+// #242: a temporary producer failure must not permanently decline a UI shard's
+// pending automatic retry; once an owner reruns the producer successfully, the
+// eligible shard automatically reruns once (and never more than once).
+func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
+	ctx := context.Background()
+	policy := buildOncePolicy()
+	policy.Matrix = policy.Matrix[:1]
+	f := newMatrixFixture(t, policy)
+	sha := headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+
+	// Succeed the initial producer so the UI shard is admitted from its products.
+	producer1 := f.runsByCheck(t, sha)[buildCheck]
+	f.succeedProducer(t, producer1.JobID, "products-v1")
+	f.poll(t)
+
+	shardName := shardChecks[0]
+	first := f.runsByCheck(t, sha)[shardName]
+	if first.JobID == "" || first.CheckID == 0 {
+		t.Fatalf("UI shard not admitted: %+v", first)
+	}
+	if job := f.job(t, first.JobID); job.Request.Kind != model.SimulatorUITest {
+		t.Fatalf("shard job kind = %q, want %q", job.Request.Kind, model.SimulatorUITest)
+	}
+
+	// Claim the running UI shard so it is in flight while the producer is rerun.
+	firstLease, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false)
+	if err != nil || firstLease.ID != first.JobID {
+		t.Fatalf("claim shard %s: got %s, err %v", first.JobID, firstLease.ID, err)
+	}
+
+	// Owner reruns the producer, and that newer producer attempt fails.
+	producer2, started, err := f.p.Rerun(ctx, matrixRepoID, matrixRepo, sha, nativeBuild, "", f.options.Now())
+	if err != nil || !started {
+		t.Fatalf("producer rerun 1: %+v %v %v", producer2, started, err)
+	}
+	f.finishJob(t, producer2.JobID, model.Failed, nil)
+
+	// While the newer producer is failed, the running UI shard finishes with a
+	// valid runner_launch_refused hint.
+	if err := f.s.Transition(ctx, firstLease.ID, firstLease.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Finish(ctx, firstLease.ID, firstLease.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+
+	// The shard cannot rerun while the producer is failed, so it stays on first
+	// and publishes plain completed/failure (never stuck, never wrongly green).
+	duringFailure := f.runsByCheck(t, sha)[shardName]
+	if duringFailure.JobID != first.JobID {
+		t.Fatalf("shard reran without producer products: got %s, want %s", duringFailure.JobID, first.JobID)
+	}
+	failedCheck := f.checksOf(sha)[shardName]
+	if failedCheck.Status != "completed" || failedCheck.Conclusion != "failure" {
+		t.Fatalf("shard check during producer failure = %+v, want completed/failure", failedCheck)
+	}
+
+	// Owner reruns the producer again and it succeeds with fresh test products.
+	producer3, started, err := f.p.Rerun(ctx, matrixRepoID, matrixRepo, sha, nativeBuild, "", f.options.Now())
+	if err != nil || !started {
+		t.Fatalf("producer rerun 2: %+v %v %v", producer3, started, err)
+	}
+	f.succeedProducer(t, producer3.JobID, "products-v2")
+	f.poll(t)
+
+	// Now that products returned, the shard must automatically rerun once.
+	rerun := f.runsByCheck(t, sha)[shardName]
+	if rerun.JobID == first.JobID {
+		t.Fatalf("transient producer failure permanently declined UI shard automatic retry: still on %s", rerun.JobID)
+	}
+
+	// Fail the automatic rerun with the same hint: at most one automatic rerun
+	// may happen, so it publishes completed/failure and stands.
+	claimed, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false)
+	if err != nil || claimed.ID != rerun.JobID {
+		t.Fatalf("claim rerun %s: got %s, err %v", rerun.JobID, claimed.ID, err)
+	}
+	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	f.poll(t)
+	afterSecondFail := f.runsByCheck(t, sha)[shardName]
+	if afterSecondFail.JobID != rerun.JobID {
+		t.Fatalf("automatic rerun was retried a second time: got %s, want %s", afterSecondFail.JobID, rerun.JobID)
+	}
+	finalCheck := f.checksOf(sha)[shardName]
+	if finalCheck.Status != "completed" || finalCheck.Conclusion != "failure" {
+		t.Fatalf("final check after failed rerun = %+v, want completed/failure", finalCheck)
 	}
 }
