@@ -281,21 +281,17 @@ func TestFinalBarrierGetsItsOwnWindowAfterEvidence(t *testing.T) {
 	}
 }
 
-// A final barrier that ran out of its own time on every attempt after earlier
-// barriers verified the job's processes defers to the idle check, which stops
-// and judges whatever it did not, before the workspace is removed.
+// A final barrier that ran out of its own time after every earlier barrier
+// verified the job's processes defers to the idle check, which stops and
+// judges whatever it did not, before the workspace is removed.
 func TestFinalBarrierCutShortDefersToIdleCheck(t *testing.T) {
-	var allow atomic.Bool
 	runner := newBarrierFake(func(ctx context.Context, call int32) error {
-		if !allow.Load() && call >= finalBarrier {
-			<-ctx.Done()
-			return errors.Join(ErrCleanup, ctx.Err())
+		if call == finalBarrier {
+			return errors.Join(ErrCleanup, context.DeadlineExceeded)
 		}
 		return nil
 	})
 	engine := laneEngine(t, runner, 2)
-	engine.finalVerificationOverride = 20 * time.Millisecond
-	engine.finalBarrierRetryOverride = 20 * time.Millisecond
 	source, data := sourceFixture(t)
 	result, err := engine.Execute(context.Background(), fixtureLaneJob(t, "job-a", model.UnitTest), source, bytes.NewReader(data), nil, nil)
 	if err != nil || result.State != model.Succeeded || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleDeferred {
@@ -307,7 +303,6 @@ func TestFinalBarrierCutShortDefersToIdleCheck(t *testing.T) {
 	if err := engine.LaneReady(context.Background()); !errors.Is(err, ErrDrain) {
 		t.Fatalf("engine admits before the idle check: %v", err)
 	}
-	allow.Store(true)
 	if err := engine.Recover(context.Background()); err != nil {
 		t.Fatalf("clean idle check: %v", err)
 	}

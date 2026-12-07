@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/launchctlprint"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
@@ -221,13 +222,15 @@ func TestFinalBarrierExit65StaysFailed(t *testing.T) {
 	}
 }
 
-// TestWriterBarrierRealDeadlineStaysFenced verifies r2 P1 #3: the initial
-// stopWriters barrier is untouched base behaviour — consuming its real deadline
-// stays fenced (cleanup_ok=false) without retrying or running evidence on an
-// expired context.
+// TestWriterBarrierRealDeadlineStaysFenced verifies r2 P1 #3 and r3 P3 #1: the
+// initial stopWriters barrier is untouched base behaviour — consuming its real
+// deadline stays fenced (cleanup_ok=false) with exactly one writer attempt
+// followed by one final barrier (no writer retry and no evidence barrier).
 func TestWriterBarrierRealDeadlineStaysFenced(t *testing.T) {
+	var writerCalls atomic.Int32
 	runner := newBarrierFake(func(ctx context.Context, call int32) error {
 		if call == 1 {
+			writerCalls.Add(1)
 			<-ctx.Done()
 			return errors.Join(ErrCleanup, ctx.Err())
 		}
@@ -245,19 +248,26 @@ func TestWriterBarrierRealDeadlineStaysFenced(t *testing.T) {
 	if !errors.Is(err, ErrRecovery) {
 		t.Fatalf("expected ErrRecovery from stopWriters failure, got: %v", err)
 	}
+	if got := writerCalls.Load(); got != 1 {
+		t.Fatalf("writer barrier calls = %d, want 1 (no writer retry)", got)
+	}
+	if got := runner.calls.Load(); got != 2 {
+		t.Fatalf("total barrier calls = %d, want 2 (1 writer + 1 final barrier; no writer retry or evidence barrier)", got)
+	}
 }
 
-// TestFinalBarrierMixedDeadlineAndExitStatusStaysFenced verifies r2 P2 #1: a
-// final barrier error joining context.DeadlineExceeded with a nonzero
-// *exec.ExitError is rejected by the strict predicate (no retry, no deferral,
-// cleanup_ok=false).
-func TestFinalBarrierMixedDeadlineAndExitStatusStaysFenced(t *testing.T) {
+// TestFinalBarrierMixedDeadlineAndExitStatusMatchesBase verifies that a final
+// barrier error joining context.DeadlineExceeded with a nonzero *exec.ExitError
+// is rejected by finalBarrierDeadlineOnly (no retry) and falls through to
+// origin/main's inspectionCut idle-hold deferral (never stricter than main).
+func TestFinalBarrierMixedDeadlineAndExitStatusMatchesBase(t *testing.T) {
 	exitErr := exec.Command("/bin/sh", "-c", "exit 1").Run()
 	if exitErr == nil {
 		t.Fatal("expected nonzero exit error from /bin/sh -c 'exit 1'")
 	}
+	var allow atomic.Bool
 	runner := newBarrierFake(func(ctx context.Context, call int32) error {
-		if call >= finalBarrier {
+		if !allow.Load() && call >= finalBarrier {
 			<-ctx.Done()
 			return errors.Join(ErrCleanup, ctx.Err(), exitErr)
 		}
@@ -268,21 +278,26 @@ func TestFinalBarrierMixedDeadlineAndExitStatusStaysFenced(t *testing.T) {
 	engine.finalBarrierRetryOverride = 25 * time.Millisecond
 	source, data := sourceFixture(t)
 	result, err := engine.Execute(context.Background(), fixtureLaneJob(t, "job-mixed-exit", model.UnitTest), source, bytes.NewReader(data), nil, nil)
-	if err == nil || result.CleanupOK {
-		t.Fatalf("mixed deadline + exit-status error must stay fenced: err=%v result=%+v", err, result)
+	if err != nil || result.State != model.Succeeded || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleDeferred {
+		t.Fatalf("mixed deadline + exit-status error should match main deferral: err=%v result=%+v", err, result)
 	}
 	if got := runner.calls.Load(); got != finalBarrier {
 		t.Fatalf("barrier calls = %d, want %d (must not retry mixed error)", got, finalBarrier)
 	}
+	allow.Store(true)
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatalf("idle Recover failed: %v", err)
+	}
 }
 
-// TestFinalBarrierSelfSIGTERMWithHeldPipeStaysFenced verifies r2 P2 #2: a
-// command that terminates itself with SIGTERM while a child holds stdout open
-// across inspectCommand's deadline preserves its *exec.ExitError and stays
-// fenced (no retry, no deferral, cleanup_ok=false).
-func TestFinalBarrierSelfSIGTERMWithHeldPipeStaysFenced(t *testing.T) {
+// TestFinalBarrierSelfSIGTERMWithHeldPipeMatchesBase verifies that a command
+// terminating itself with SIGTERM while a child holds stdout open across
+// inspectCommand's deadline is rejected by finalBarrierDeadlineOnly (no retry)
+// and falls through to origin/main's inspectionCut idle-hold deferral.
+func TestFinalBarrierSelfSIGTERMWithHeldPipeMatchesBase(t *testing.T) {
+	var allow atomic.Bool
 	runner := newBarrierFake(func(ctx context.Context, call int32) error {
-		if call >= finalBarrier {
+		if !allow.Load() && call >= finalBarrier {
 			_, _, cmdErr := inspectCommand(ctx, nil, "/bin/sh", "-c", "(sleep 5) & kill -TERM $$")
 			<-ctx.Done()
 			return errors.Join(ErrCleanup, cmdErr, ctx.Err())
@@ -294,11 +309,15 @@ func TestFinalBarrierSelfSIGTERMWithHeldPipeStaysFenced(t *testing.T) {
 	engine.finalBarrierRetryOverride = 25 * time.Millisecond
 	source, data := sourceFixture(t)
 	result, err := engine.Execute(context.Background(), fixtureLaneJob(t, "job-self-sigterm", model.UnitTest), source, bytes.NewReader(data), nil, nil)
-	if err == nil || result.CleanupOK {
-		t.Fatalf("self-SIGTERM with held pipe must stay fenced: err=%v result=%+v", err, result)
+	if err != nil || result.State != model.Succeeded || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleDeferred {
+		t.Fatalf("self-SIGTERM with held pipe should match main deferral: err=%v result=%+v", err, result)
 	}
 	if got := runner.calls.Load(); got != finalBarrier {
 		t.Fatalf("barrier calls = %d, want %d (must not retry self-SIGTERM error)", got, finalBarrier)
+	}
+	allow.Store(true)
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatalf("idle Recover failed: %v", err)
 	}
 }
 
@@ -343,4 +362,178 @@ func TestFinalBarrierDeadlineOnlyPredicate(t *testing.T) {
 			}
 		})
 	}
+}
+
+type timeoutLaunchdAgents struct {
+	*fakeAgents
+	allow   *atomic.Bool
+	timeout time.Duration
+}
+
+func (a timeoutLaunchdAgents) domain(ctx context.Context, target string) (launchctlprint.Domain, error) {
+	if a.allow.Load() {
+		return launchctlprint.Domain{Target: target, Environment: map[string]string{}}, nil
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	out, _, err := inspectCommand(cmdCtx, nil, "/bin/sh", "-c", "sleep 5")
+	if err != nil {
+		return launchctlprint.Domain{}, err
+	}
+	return launchctlprint.ParseDomain(out)
+}
+
+// TestFinalBarrierLaunchdProbeTimeoutMatchesBase verifies r3 P1 #1: when the
+// final barrier runs production quiesce/census/launchdEnvironment/inspectCommand
+// and launchctl's own shorter command deadline fires while finalCtx is still
+// live, Execute must match origin/main (Succeeded, cleanup_ok=true, idle hold)
+// without fencing or retrying.
+func TestFinalBarrierLaunchdProbeTimeoutMatchesBase(t *testing.T) {
+	var allow atomic.Bool
+	scope := &processScope{
+		uid:   6202,
+		grace: 20 * time.Millisecond,
+		baseline: GUIBaseline{
+			Launchd: &LaunchdEnvironment{GUI: map[string]string{}, User: map[string]string{}},
+		},
+		sample: func(context.Context) ([]processSample, error) { return nil, nil },
+		agents: timeoutLaunchdAgents{
+			fakeAgents: newFakeAgents(),
+			allow:      &allow,
+			timeout:    40 * time.Millisecond,
+		},
+	}
+	runner := newBarrierFake(func(ctx context.Context, call int32) error {
+		if call >= finalBarrier {
+			return scope.quiesce(ctx)
+		}
+		return nil
+	})
+	engine := laneEngine(t, runner, 2)
+	source, data := sourceFixture(t)
+	result, err := engine.Execute(context.Background(), fixtureLaneJob(t, "job-launchd-timeout", model.UnitTest), source, bytes.NewReader(data), nil, nil)
+	if err != nil {
+		t.Fatalf("launchd probe timeout should defer like main, got err=%v result=%+v", err, result)
+	}
+	if result.State != model.Succeeded || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleDeferred {
+		t.Fatalf("got state=%s cleanup_ok=%v idle=%s, want succeeded / cleanup_ok=true / idle=deferred", result.State, result.CleanupOK, result.Concurrency.IdleVerdict)
+	}
+	if len(result.Artifacts) != 6 {
+		t.Fatalf("expected 6 collected artifacts, got %d", len(result.Artifacts))
+	}
+	if got := runner.calls.Load(); got != finalBarrier {
+		t.Fatalf("barrier calls = %d, want %d (no retry when finalBarrierDeadlineOnly is false)", got, finalBarrier)
+	}
+	if err := engine.LaneReady(context.Background()); !errors.Is(err, ErrDrain) {
+		t.Fatalf("LaneReady = %v, want ErrDrain while held", err)
+	}
+	allow.Store(true)
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatalf("idle Recover failed: %v", err)
+	}
+}
+
+// TestFinalBarrierRetrySkipsWhenJobDeadlineTooClose verifies r3 P1 #2: when
+// the remaining job/lease deadline cannot cover the retry budget plus the
+// fresh verification window (production: 104s left vs 30s retry + 90s
+// verification; scaled 1:100 here for Execute to 1040ms vs 300ms + 900ms),
+// Execute skips the retry and returns main's idle-hold outcome (Succeeded,
+// cleanup_ok=true, IdleDeferred) instead of crossing the job deadline and
+// flipping to TimedOut. With ample time remaining, the retry runs and the job
+// stays Succeeded with IdleClean.
+func TestFinalBarrierRetrySkipsWhenJobDeadlineTooClose(t *testing.T) {
+	t.Run("production_budgets_104s_vs_ample", func(t *testing.T) {
+		tightCtx, cancelTight := context.WithTimeout(context.Background(), 104*time.Second)
+		defer cancelTight()
+		if canRetryFinalBarrier(tightCtx, finalBarrierRetryTimeout, finalVerificationWindow) {
+			t.Fatalf("canRetryFinalBarrier(104s left, retry=%v, verify=%v) = true, want false", finalBarrierRetryTimeout, finalVerificationWindow)
+		}
+		ampleCtx, cancelAmple := context.WithTimeout(context.Background(), 150*time.Second)
+		defer cancelAmple()
+		if !canRetryFinalBarrier(ampleCtx, finalBarrierRetryTimeout, finalVerificationWindow) {
+			t.Fatalf("canRetryFinalBarrier(150s left, retry=%v, verify=%v) = false, want true", finalBarrierRetryTimeout, finalVerificationWindow)
+		}
+	})
+
+	t.Run("insufficient_lease_skips_retry_never_timed_out", func(t *testing.T) {
+		var allow atomic.Bool
+		var deadlineNano atomic.Int64
+		runner := newBarrierFake(func(ctx context.Context, call int32) error {
+			if !allow.Load() && call == finalBarrier-1 {
+				// Align so ~1040ms of the job lease remains when the final
+				// barrier starts (1:100 scale of 104s remaining lease).
+				if wait := time.Until(time.Unix(0, deadlineNano.Load())) - 1040*time.Millisecond; wait > 0 {
+					time.Sleep(wait)
+				}
+				return nil
+			}
+			if !allow.Load() && call == finalBarrier {
+				<-ctx.Done()
+				return errors.Join(ErrCleanup, ctx.Err())
+			}
+			if !allow.Load() && call == finalBarrier+1 {
+				// Simulate a retry that succeeds within its own 300ms budget
+				// but crosses the remaining ~140ms of the 1040ms lease.
+				time.Sleep(200 * time.Millisecond)
+				return nil
+			}
+			return nil
+		})
+		engine := laneEngine(t, runner, 2)
+		engine.finalVerificationOverride = 900 * time.Millisecond
+		engine.finalBarrierRetryOverride = 300 * time.Millisecond
+		source, data := sourceFixture(t)
+		job := fixtureLaneJob(t, "job-tight-lease", model.UnitTest)
+		d := time.Now().Add(2 * time.Second)
+		deadlineNano.Store(d.UnixNano())
+		job.Deadline = &d
+		result, err := engine.Execute(context.Background(), job, source, bytes.NewReader(data), nil, nil)
+		if err != nil {
+			t.Fatalf("tight lease should defer like main, got err=%v result=%+v", err, result)
+		}
+		if result.State != model.Succeeded {
+			t.Fatalf("result.State = %s, want %s (retry must never flip verdict to TimedOut)", result.State, model.Succeeded)
+		}
+		if !result.CleanupOK || result.Concurrency.IdleVerdict != IdleDeferred {
+			t.Fatalf("got cleanup_ok=%v idle=%s, want true / deferred", result.CleanupOK, result.Concurrency.IdleVerdict)
+		}
+		if got := runner.calls.Load(); got != finalBarrier {
+			t.Fatalf("barrier calls = %d, want %d (must skip retry when lease too tight)", got, finalBarrier)
+		}
+		allow.Store(true)
+		if err := engine.Recover(context.Background()); err != nil {
+			t.Fatalf("idle Recover failed: %v", err)
+		}
+	})
+
+	t.Run("ample_lease_retries_and_stays_succeeded", func(t *testing.T) {
+		runner := newBarrierFake(func(ctx context.Context, call int32) error {
+			if call == finalBarrier {
+				<-ctx.Done()
+				return errors.Join(ErrCleanup, ctx.Err())
+			}
+			if call == finalBarrier+1 {
+				time.Sleep(50 * time.Millisecond)
+				return nil
+			}
+			return nil
+		})
+		engine := laneEngine(t, runner, 2)
+		engine.finalVerificationOverride = 900 * time.Millisecond
+		engine.finalBarrierRetryOverride = 300 * time.Millisecond
+		source, data := sourceFixture(t)
+		job := fixtureLaneJob(t, "job-ample-lease", model.UnitTest)
+		d := time.Now().Add(5 * time.Second)
+		job.Deadline = &d
+		result, err := engine.Execute(context.Background(), job, source, bytes.NewReader(data), nil, nil)
+		if err != nil {
+			t.Fatalf("ample lease retry should succeed, got err=%v result=%+v", err, result)
+		}
+		if result.State != model.Succeeded || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleClean {
+			t.Fatalf("got state=%s cleanup_ok=%v idle=%s, want succeeded / cleanup_ok=true / idle=clean", result.State, result.CleanupOK, result.Concurrency.IdleVerdict)
+		}
+		if got := runner.calls.Load(); got != finalBarrier+1 {
+			t.Fatalf("barrier calls = %d, want %d (initial + 1 retry)", got, finalBarrier+1)
+		}
+	})
 }

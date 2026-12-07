@@ -215,6 +215,22 @@ func finalBarrierDeadlineOnly(ctx context.Context, err error) bool {
 	return walk(err) && hasDeadline
 }
 
+// canRetryFinalBarrier reports whether the remaining job/lease time on jobCtx
+// covers one final-barrier retry plus a fresh post-barrier verification window.
+// Execute (ctx.Deadline), workerclient (*lease.Job.Deadline), and controller
+// (*job.Deadline) all judge the job deadline after completion, so skipping the
+// retry when remaining time is tighter than retryBudget+verifyWindow keeps the
+// retry from turning a passing job into TimedOut (#233).
+func canRetryFinalBarrier(jobCtx context.Context, retryBudget, verifyWindow time.Duration) bool {
+	if jobCtx == nil || jobCtx.Err() != nil {
+		return false
+	}
+	if jobDeadline, ok := jobCtx.Deadline(); ok && time.Until(jobDeadline) < retryBudget+verifyWindow {
+		return false
+	}
+	return true
+}
+
 // finalizationCommandCleanups is how many command cleanups one finalization
 // path can wait for beyond its windows (see FinalizationTimeout).
 const finalizationCommandCleanups = 3
@@ -455,19 +471,22 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		priorErr := errors.Join(runErr, testErr, returned)
 		priorClean := quietErr == nil && !errors.Is(priorErr, ErrCleanup) && !errors.Is(priorErr, ErrRecovery)
 		barrierErr := e.accountQuiesce(finalCtx, job.ID)
-		barrierDeadlineOnly := finalBarrierDeadlineOnly(finalCtx, barrierErr)
-		if priorClean && barrierDeadlineOnly {
-			retryBudget := e.finalBarrierRetryBudget()
+		// Snapshot the job-context error before any detached retry so the
+		// retry itself cannot change a passing verdict to TimedOut (#233).
+		verdictCtxErr := ctx.Err()
+		retried := false
+		retryBudget := e.finalBarrierRetryBudget()
+		if priorClean && finalBarrierDeadlineOnly(finalCtx, barrierErr) && canRetryFinalBarrier(ctx, retryBudget, verifyWindow) {
+			retried = true
 			log.Printf("worker job %s final barrier timed out (attempt 1/2); retrying with fresh %v budget: %v", job.ID, retryBudget, barrierErr)
 			retryCtx, retryCancel := context.WithTimeout(context.Background(), retryBudget)
 			barrierErr = e.accountQuiesce(retryCtx, job.ID)
-			barrierDeadlineOnly = finalBarrierDeadlineOnly(retryCtx, barrierErr)
 			retryCancel()
 			if barrierErr == nil {
 				// Attempt 1 expired finalCtx; refresh it so inspection and
 				// workspace cleanup after the recovered barrier never run on
 				// an expired context (#233).
-				resetFinal(e.finalVerificationBudget())
+				resetFinal(verifyWindow)
 			}
 		}
 		var residueErr error
@@ -477,13 +496,13 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// held leaves the workspace and the manifest to the idle Recover
 		// (recoverOwned), which removes them after its full quiesce.
 		held := false
-		if priorClean && barrierDeadlineOnly {
+		if priorClean && inspectionCut(barrierErr) != nil {
 			// Every barrier before it (stopWriters, and those after
 			// evidence extraction and before collection) stopped and
-			// verified the job's processes; both attempts of this one ran
-			// out of time with no proven failure. The job's cleanup stands,
-			// and the idle Recover's full quiesce judges whatever this
-			// barrier did not, before anything removes the workspace (#150, #233).
+			// verified the job's processes; this one ran out of time. The
+			// job's cleanup stands, and the idle Recover's full quiesce
+			// judges whatever this barrier did not, before anything removes
+			// the workspace (#150, #233).
 			log.Printf("worker job %s final barrier deferred to the idle check: %v", job.ID, barrierErr)
 			deferred, held, barrierErr = "final job-account barrier cut short after job "+job.ID, true, nil
 		}
@@ -515,6 +534,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		returned = e.quarantine(errors.Join(runErr, testErr, independentErr))
 		result.CleanupOK = quietErr == nil && cleanupErr == nil && residueErr == nil && !errors.Is(returned, ErrContamination)
 		e.finishLane(job.ID, alone, deferred, &result)
+		if !retried {
+			verdictCtxErr = ctx.Err()
+		}
 		switch {
 		case parent.Err() == context.Canceled || job.CancelRequested:
 			result.State = model.Cancelled
@@ -522,7 +544,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			// The worker ended the job itself; the controller records it as
 			// cancelled by the service (protocol.Completion.Stalled).
 			result.State = model.Cancelled
-		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(returned, context.DeadlineExceeded):
+		case errors.Is(verdictCtxErr, context.DeadlineExceeded) || errors.Is(returned, context.DeadlineExceeded):
 			result.State = model.TimedOut
 		case returned != nil:
 			result.State = model.Failed

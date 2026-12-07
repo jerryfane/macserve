@@ -929,9 +929,8 @@ func TestHeldCompletionWaitsForIdleCheck(t *testing.T) {
 	// The sibling's deadline must outlast the held job's finalizing window
 	// (worker.FinalizationTimeout, which includes a command's process cleanup
 	// under load, #194).
-	o := f.controller.options
-	holdEnd := time.Duration(admission.Request.TimeoutSeconds)*time.Second + o.CleanupTimeout + o.DeliveryTimeout + o.HeartbeatTimeout + time.Minute
-	siblingTimeout := int((holdEnd + 5*time.Minute).Seconds())
+	end := time.Duration(admission.Request.TimeoutSeconds)*time.Second + FinalizingWindow(f.controller.options, admission.Request) + time.Minute
+	siblingTimeout := int((end + 5*time.Minute).Seconds())
 	sibling := runtimeAdmission(model.Build)
 	sibling.Profile.DefaultTimeoutSeconds, sibling.Profile.MaxTimeoutSeconds, sibling.Request.TimeoutSeconds = siblingTimeout, siblingTimeout, siblingTimeout
 	data, _ := json.Marshal(sibling.Profile)
@@ -951,7 +950,6 @@ func TestHeldCompletionWaitsForIdleCheck(t *testing.T) {
 		t.Fatalf("held stage: %d", code)
 	}
 	// The sibling runs past the held job's deadline and finalizing window.
-	end := first.Job.Deadline.Sub(f.now) + o.CleanupTimeout + o.DeliveryTimeout + o.HeartbeatTimeout + time.Minute
 	if end >= second.Job.Deadline.Sub(f.now) {
 		t.Fatalf("sibling deadline %s within the hold %s", second.Job.Deadline.Sub(f.now), end)
 	}
