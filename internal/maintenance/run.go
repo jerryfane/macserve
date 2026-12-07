@@ -88,7 +88,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 			}
 			probes.outage = time.Duration(current.ProbeOutageSeconds) * time.Second
 			report.outage = probes.outage
-			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			probeCtx, cancel := context.WithTimeout(ctx, inspectProbeBudget)
 			h, err = observe(probeCtx, current, bg)
 			cancel()
 		}
