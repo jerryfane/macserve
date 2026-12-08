@@ -818,7 +818,7 @@ The keyholder (`macserve keyholder`, launchd label `org.macserve.keyholder`) hol
 
 ## Code signer (optional, signed TestFlight)
 
-An `ios_archive` job produces an **unsigned** App Store archive. The optional code signer (`macserve signer`, launchd label `org.macserve.signer`) signs it with the owner's Apple Distribution identity in a separate account, so no job, controller or owner process ever holds the signing key. The controller reaches it only through a Unix socket that the job account cannot open.
+An `ios_archive` job produces an **unsigned** App Store archive. The optional code signer (`macserve signer`, launchd label `org.macserve.signer`) signs it with the Apple Distribution identity of the app's Apple team (one identity per team, the owner's own or a client's) in a separate account, so no job, controller or owner process ever holds the signing key. The controller reaches it only through a Unix socket that the job account cannot open.
 
 ### Accounts and directories
 
@@ -858,9 +858,30 @@ bash assets/create-users.sh \
 
 `--signer-only` checks that the named controller and job accounts are the installed ones and refuses existing signer paths. Then install, root:wheel `0644`, the reviewed `assets/launchd/org.macserve.signer.plist.tmpl` as `/Library/LaunchDaemons/org.macserve.signer.plist` (it has no markers) and write `/Library/macserve/config/signer.json` as described in [configuration](configuration.md#code-signer), with `receipt_keys` pinning `receipt_key_id`/`receipt_public_key` from `config/deployment-pins.json` and `key_id` `macserve-signer-<host_id>`. Run `signer-init` as above. Do not add `SIGNER_*` keys to the installed `deploy.env` of a `macserve setup` installation: setup verifies that file against the digest it recorded. Qualification detects the signer from `signer.json` or the controller `signer` section either way.
 
-### Importing the Apple Distribution identity (owner, interactive)
+### Adding an Apple Distribution identity per team
 
-The owner imports the `.p12` once, at the console, into the signer's keychain. The keychain password is the content of `keychain.secret`; read it with `sudo cat /Library/macserve/var/signer/keychain/keychain.secret` when prompted.
+The signer holds one Apple Distribution identity for each Apple team it signs for (the owner's own team and, say, a client's). Each identity is a certificate plus its private key in the signer's keychain; `signer-policy.json` maps the team ID to the certificate SHA-1 (see [Admin policy](#admin-policy-and-provisioning-profiles)). The preferred path generates the key on the Mac, so no one ever holds a `.p12`.
+
+**On-Mac key and CSR (preferred).** Run as `_macserve_sign` after `signer-init`, once per team:
+
+```sh
+sudo -u _macserve_sign /Library/macserve/bin/macserve signer-keygen --config /Library/macserve/config/signer.json --team RKVP5CD83D \
+  --common-name "NOTED FZC" --email ops@example.com --organization "NOTED FZC" > RKVP5CD83D.csr
+```
+
+`signer-keygen` creates an RSA-2048 key, imports it into the signer keychain as a **non-extractable** key that only `codesign` may use, and prints a PEM PKCS#10 certificate request on standard output. The subject flags are optional (default common name `macserve signer <team>`; Apple ignores them). Upload the `.csr` to the team's Apple Developer portal (Certificates, Identifiers & Profiles, new certificate, Apple Distribution) as the team's Account Holder or Admin, download the issued `.cer`, and import it:
+
+```sh
+sudo -u _macserve_sign /Library/macserve/bin/macserve signer-import-cert --config /Library/macserve/config/signer.json --team RKVP5CD83D --cert - < distribution.cer
+```
+
+`--cert` takes a DER or PEM file, or `-` for standard input (the redirect is read by your shell, so the file need not be readable by `_macserve_sign`). `signer-import-cert` refuses unless the certificate's public key is the pending key of that team, its subject OU is the team ID, its common name starts `Apple Distribution:` or `iPhone Distribution:`, it was issued by Apple and it is currently valid. It then imports the certificate into the keychain, checks `security find-identity -v -p codesigning` lists the identity, and prints one JSON line `{"team_id":"RKVP5CD83D","identity_sha1":"<40 hex>"}`; put that pair in `identities` of `signer-policy.json`. If the keychain does not list the identity, the Apple WWDR intermediate certificate is missing from the Mac's trust.
+
+What stays where. The private key is generated inside the `signer-keygen` process and written once to a `0600` file in a fresh `0700` directory under `/Library/macserve/var/signer` so that `security import` can read it; it is overwritten and removed before the command returns, on every error path too, and a directory a killed run left behind is removed by the next run. It is never in argv (the keychain secret for `set-key-partition-list` goes to `security -i` on stdin), never printed, and after the import cannot be exported from the keychain. Only the CSR leaves the Mac. A marker `/Library/macserve/var/signer/pending-keys/<team>.json` (team, public key SHA-256, creation time, later the identity SHA-1) holds no secret and lets `signer-import-cert` match the certificate to the key.
+
+Both commands are safe to repeat. `signer-import-cert` on an identity already in the keychain imports nothing and prints the same JSON. `signer-keygen` refuses when the team already has a pending key marker or a valid identity in the keychain (including one imported from a `.p12`). `--replace` is the explicit override: it makes a new key and a new marker, so only the new key's certificate can then be imported, but it deletes nothing. A previous identity stays in the keychain and keeps signing until `signer-policy.json` names the new one; remove it by hand (`security delete-identity -Z <sha1> <keychain>`) once unused. A previous key whose certificate was never imported stays in the keychain, non-extractable and unused.
+
+**Alternative: import a `.p12`.** If the team's key already exists elsewhere, the owner can import its `.p12` once, at the console. The keychain password is the content of `keychain.secret`; read it with `sudo cat /Library/macserve/var/signer/keychain/keychain.secret` when prompted.
 
 ```sh
 sudo -u _macserve_sign /usr/bin/security unlock-keychain /Library/macserve/var/signer/keychain/signing.keychain-db
@@ -869,21 +890,23 @@ sudo -u _macserve_sign /usr/bin/security set-key-partition-list -S apple-tool:,a
 sudo -u _macserve_sign /usr/bin/security find-identity -v -p codesigning /Library/macserve/var/signer/keychain/signing.keychain-db
 ```
 
-`import` prompts for the `.p12` password. `set-key-partition-list` puts the keychain secret in that command's argv for the duration of the call, visible to process listings on the host: this is an owner-only interactive step, run it only in an approved sitting with no other users or jobs active (keep services paused), and delete the `.p12` copy afterwards. `find-identity` must list the identity; its 40-hex SHA-1 goes into `signer-policy.json` `identity_sha1`.
+`import` prompts for the `.p12` password. `set-key-partition-list` puts the keychain secret in that command's argv for the duration of the call, visible to process listings on the host: this is an owner-only interactive step, run it only in an approved sitting with no other users or jobs active (keep services paused), and delete the `.p12` copy afterwards. `find-identity` must list the identity; its 40-hex SHA-1 goes into `signer-policy.json` `identities`, under the identity's team ID (the `(TEAMID)` in its name).
 
-**Reboot behavior.** At every start the signer unlocks its keychain from `keychain.secret`, passing the secret to `security -i` on stdin, never in argv, and refuses to start if the configured `identity_sha1` is not in the keychain. A reboot therefore needs no owner action; a missing or replaced identity keeps the signer down until the owner re-imports it.
+**Reboot behavior.** At every start the signer unlocks its keychain from `keychain.secret`, passing the secret to `security -i` on stdin, never in argv, and refuses to start unless **every** identity in `identities` is in the keychain. A reboot therefore needs no owner action; a missing or replaced identity of any team keeps the signer down until the owner re-imports it or removes that team from the policy.
 
 ### Admin policy and provisioning profiles
 
 `/Library/macserve/config/signer-policy.json` (root-owned, `0644`) is the only authority on what may be signed:
 
 ```json
-{"identity_sha1": "<40 hex>",
+{"identities": {"ABCDE12345": "<40 hex>", "RKVP5CD83D": "<40 hex>"},
  "apps": {"com.example.app": {"profile_path": "/Library/macserve/signer-profiles/example.mobileprovision",
-                              "team_id": "ABCDE12345", "required_entitlements": ["aps-environment"]}}}
+                              "team_id": "ABCDE12345", "required_entitlements": ["aps-environment"]},
+          "com.noted.user": {"profile_path": "/Library/macserve/signer-profiles/noted.mobileprovision",
+                             "team_id": "RKVP5CD83D", "required_entitlements": []}}}
 ```
 
-Place each App Store provisioning profile under `/Library/macserve/signer-profiles/` as a root `0644` file. An archive whose bundle ID is not in `apps`, whose team differs, or whose profile lacks a required entitlement is refused.
+`identities` maps each Apple team ID to the SHA-1 of that team's identity; every `apps.*.team_id` must have an entry, and no two teams may share a certificate. The signer signs an archive with the identity of its apps' team. Place each App Store provisioning profile under `/Library/macserve/signer-profiles/` as a root `0644` file. An archive whose bundle ID is not in `apps`, whose bundles (app and extensions) span more than one team, whose profile does not include its team's certificate, or whose profile lacks a required entitlement is refused. The signer receipt records the `identity_sha1` and `team_id` actually used.
 
 ### Requesting a signature
 
@@ -893,7 +916,7 @@ The agent uploads the signed `App.ipa` to App Store Connect itself with `macserv
 
 ### Enabling
 
-Enable `org.macserve.signer` only after `signer-init`, the identity import, `signer-policy.json` and the controller `signer` section are in place and a fresh qualification (which now includes the job probe's [`signer_denial`](architecture.md#code-signer-boundary) rows) has been approved. Adding the signer changes the anchored configuration (`config/` files and the signer plist), so the owner approves again.
+Enable `org.macserve.signer` only after `signer-init`, the identity of every team (`signer-keygen` and `signer-import-cert`, or a `.p12` import), `signer-policy.json` and the controller `signer` section are in place and a fresh qualification (which now includes the job probe's [`signer_denial`](architecture.md#code-signer-boundary) rows) has been approved. Adding the signer changes the anchored configuration (`config/` files and the signer plist), so the owner approves again.
 
 ## 7. Reboot, recovery and evidence-preserving cleanup
 

@@ -645,10 +645,10 @@ the admin policy and the controller section are root-owned `0644` files with unk
 
 | Key | Value |
 | --- | --- |
-| `identity_sha1` | SHA-1 of the Apple Distribution identity in the signer keychain (40 hex digits, either case) |
+| `identities` | object mapping each Apple team ID (10 characters) to the SHA-1 of that team's Apple Distribution identity in the signer keychain (40 hex digits, either case; no two teams share one). The signer starts only if every listed identity is in its keychain. `signer-import-cert` prints the `{"team_id","identity_sha1"}` pair to add (see [install](install.md#adding-an-apple-distribution-identity-per-team)) |
 | `apps` | object keyed by the bundle ID of the app and of each app extension it embeds |
 | `apps.<bundle_id>.profile_path` | absolute path of the App Store provisioning profile, kept in `/Library/macserve/signer-profiles/` |
-| `apps.<bundle_id>.team_id` | the 10-character Apple team ID the profile and identity must match |
+| `apps.<bundle_id>.team_id` | the 10-character Apple team ID the profile must match; it must be a key of `identities`, whose identity signs the archive, and every bundle of one archive must name the same team |
 | `apps.<bundle_id>.required_entitlements` | entitlement keys the profile must grant, for example `aps-environment` |
 
 Controller `signer` section (printed by `deploy-install` from `signer-init`'s `{"key_id","public_key"}` line):

@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -419,5 +421,122 @@ func TestFinalEntitlementsRequireBetaReportsGrant(t *testing.T) {
 	delete(p.Entitlements, "beta-reports-active")
 	if _, err := finalEntitlements(json.RawMessage(`{}`), p, nil); err == nil || !strings.Contains(err.Error(), "beta-reports-active") {
 		t.Fatalf("profile without grant: %v", err)
+	}
+}
+
+// secondTeam is a client team whose identity sits in the keychain beside the
+// fixture team's.
+const secondTeam = "RKVP5CD83D"
+
+var secondCert = []byte("second-team-distribution-certificate-der")
+
+func certIdentity(der []byte) string {
+	sum := sha1.Sum(der)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// addSecondTeam gives the policy and keychain a second team's identity.
+func addSecondTeam(w *world) {
+	w.t.Helper()
+	w.policy.Identities[secondTeam] = strings.ToLower(certIdentity(secondCert))
+	w.tools.identities = append(w.tools.identities, certIdentity(secondCert))
+}
+
+// moveToSecondTeam puts every app of the world under the second team, with
+// profiles that name its team and certificate.
+func moveToSecondTeam(w *world) {
+	w.t.Helper()
+	addSecondTeam(w)
+	for id, app := range w.policy.Apps {
+		app.TeamID = secondTeam
+		w.policy.Apps[id] = app
+		spec := defaultProfile(id)
+		spec.team, spec.certificate = secondTeam, secondCert
+		w.setProfile(id, spec)
+	}
+	w.newEngine()
+}
+
+// The archive is signed with the identity of the team its policy entries
+// name, and the receipt reports that identity and team.
+func TestSignUsesTheTeamsIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		team     string
+		identity string
+		move     bool
+	}{
+		{"own team", fixtureTeam, fixtureIdentity(), false},
+		{"client team", secondTeam, certIdentity(secondCert), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			addSecondTeam(w)
+			if tc.move {
+				moveToSecondTeam(w)
+			} else {
+				w.newEngine()
+			}
+			signed, err := w.sign(w.request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer signed.Close()
+			if signed.Payload.IdentitySHA1 != tc.identity || signed.Payload.TeamID != tc.team {
+				t.Fatalf("receipt identity %s team %s; want %s %s", signed.Payload.IdentitySHA1, signed.Payload.TeamID, tc.identity, tc.team)
+			}
+			if len(w.tools.signedWith) == 0 {
+				t.Fatal("nothing signed")
+			}
+			for _, used := range w.tools.signedWith {
+				if used != tc.identity {
+					t.Fatalf("codesign used %s; want %s", used, tc.identity)
+				}
+			}
+		})
+	}
+}
+
+// An archive whose app and extension belong to different teams is refused
+// before any signature, although both teams have identities.
+func TestSignRefusesArchiveSpanningTeams(t *testing.T) {
+	w := newWorld(t)
+	addSecondTeam(w)
+	app := w.policy.Apps[extID]
+	app.TeamID = secondTeam
+	w.policy.Apps[extID] = app
+	w.newEngine()
+	_, err := w.sign(w.request())
+	requireRefusal(t, err, "bundles span teams")
+	if len(w.tools.signed) != 0 {
+		t.Fatal("signed an archive spanning teams")
+	}
+}
+
+// A team's identity missing from the keychain refuses its archive even
+// though another team's identity is present.
+func TestSignRefusesTeamWithoutKeychainIdentity(t *testing.T) {
+	w := newWorld(t)
+	moveToSecondTeam(w)
+	w.tools.identities = []string{fixtureIdentity()}
+	_, err := w.sign(w.request())
+	requireRefusal(t, err, "no valid identity")
+	if len(w.tools.signed) != 0 {
+		t.Fatal("signed without the team's identity")
+	}
+}
+
+// Ready requires every configured team's identity, not just one.
+func TestReadyRequiresEveryTeamIdentity(t *testing.T) {
+	w := newWorld(t)
+	addSecondTeam(w)
+	w.newEngine()
+	if err := w.engine.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	w.tools.identities = []string{fixtureIdentity()}
+	err := w.engine.Ready(t.Context())
+	if err == nil || !strings.Contains(err.Error(), secondTeam) {
+		t.Fatalf("ready without the second team's identity: %v", err)
 	}
 }

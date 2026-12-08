@@ -47,6 +47,8 @@ type fakeTools struct {
 	mu         sync.Mutex
 	identities []string
 	signed     []string
+	// signedWith records the identity of every Sign call.
+	signedWith []string
 	unlocked   int
 	unlockErr  error
 	signErr    error
@@ -78,6 +80,7 @@ func (f *fakeTools) DecodeProfile(_ context.Context, path string) ([]byte, error
 func (f *fakeTools) Sign(_ context.Context, spec SignSpec) error {
 	f.mu.Lock()
 	f.signed = append(f.signed, spec.Path)
+	f.signedWith = append(f.signedWith, spec.Identity)
 	f.mu.Unlock()
 	if f.signErr != nil {
 		return f.signErr
@@ -445,7 +448,7 @@ func newWorld(t *testing.T) *world {
 		}
 	}
 	w.config = Config{SignerUID: 1, SignerGID: 2, RPCGID: 3, ControllerUID: 4, JobUID: 5, JobGID: 6, StateDir: state, Socket: filepath.Join(dir, "run", "signer.sock"), Inbox: filepath.Join(dir, "inbox"), Keychain: filepath.Join(state, "keychain", "signing.keychain-db"), KeychainSecretFile: filepath.Join(state, "keychain", "keychain.secret"), KeyFile: filepath.Join(state, "key", "signer-receipt.key"), KeyID: "signer-test", PolicyFile: filepath.Join(dir, "policy.json")}
-	w.policy = Policy{IdentitySHA1: strings.ToLower(fixtureIdentity()), Apps: map[string]AppPolicy{}}
+	w.policy = Policy{Identities: map[string]string{fixtureTeam: strings.ToLower(fixtureIdentity())}, Apps: map[string]AppPolicy{}}
 	for _, id := range []string{appID, extID} {
 		path := filepath.Join(dir, "profiles", id+".mobileprovision")
 		w.setProfile(id, defaultProfile(id))

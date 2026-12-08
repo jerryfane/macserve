@@ -10,6 +10,10 @@ Store Connect JWTs and sends them only to App Store Connect.
 | 2. Sign | agent → macserve | `POST /v1/jobs/<id>/sign` until `200` (see [install](install.md#requesting-a-signature)) | scope `release:sign`; the job's own principal or `service:admin` |
 | 3. Upload | agent → App Store Connect | `macserve testflight-upload` | scope `jobs:read`; a keyring role with the `appstoreconnect` service |
 
+### Signing for another Apple team
+
+The signer holds one Apple Distribution identity per Apple team and signs each archive with the identity of the team its apps are in (`identities` and `apps.*.team_id` in `signer-policy.json`); an archive whose bundles span two teams is refused. For a client's team the private key is generated on the Mac and never leaves it: the owner runs `macserve signer-keygen --team <TEAMID>` as `_macserve_sign`, gives the printed CSR to the team's Apple Developer account holder, and imports the issued `.cer` with `macserve signer-import-cert` (see [install](install.md#adding-an-apple-distribution-identity-per-team)). The signer receipt's `identity_sha1` and `team_id` are the ones actually used, so the upload evidence shows which team's identity signed the build.
+
 ## `macserve testflight-upload`
 
 ```sh
