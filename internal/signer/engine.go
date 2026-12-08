@@ -101,8 +101,8 @@ func (e *Engine) PublicKey() ed25519.PublicKey {
 	return e.options.PrivateKey.Public().(ed25519.PublicKey)
 }
 
-// Ready unlocks the keychain and requires the configured identity, with its
-// private key, to be a valid code-signing identity in it.
+// Ready unlocks the keychain and requires every configured team identity,
+// with its private key, to be a valid code-signing identity in it.
 func (e *Engine) Ready(ctx context.Context) error {
 	c, tools := e.options.Config, e.options.Tools
 	if err := tools.UnlockKeychain(ctx, c.Keychain, e.options.KeychainSecret); err != nil {
@@ -112,8 +112,10 @@ func (e *Engine) Ready(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list signer identities: %w", err)
 	}
-	if !slices.Contains(identities, e.options.Policy.Identity()) {
-		return fmt.Errorf("signer keychain has no valid code-signing identity %s", e.options.Policy.Identity())
+	for _, team := range e.options.Policy.Teams() {
+		if identity := e.options.Policy.Identity(team); !slices.Contains(identities, identity) {
+			return fmt.Errorf("signer keychain has no valid code-signing identity %s for team %s", identity, team)
+		}
 	}
 	return nil
 }
@@ -218,7 +220,7 @@ func (e *Engine) Sign(ctx context.Context, req Request) (*Signed, error) {
 	if err != nil {
 		return nil, err
 	}
-	identity := e.options.Policy.Identity()
+	identity := e.options.Policy.Identity(teamID)
 
 	work, err := e.workDir(req.JobID)
 	if err != nil {
@@ -263,7 +265,7 @@ func (e *Engine) Sign(ctx context.Context, req Request) (*Signed, error) {
 		return nil, fmt.Errorf("list signer identities: %w", err)
 	}
 	if !slices.Contains(identities, identity) {
-		return nil, refusal("signer keychain has no valid identity %s", identity)
+		return nil, refusal("signer keychain has no valid identity %s for team %s", identity, teamID)
 	}
 	plans := map[string]bundlePlan{}
 	for _, b := range m.Bundles {

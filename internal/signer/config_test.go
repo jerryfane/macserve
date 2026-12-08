@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -50,20 +51,24 @@ func TestConfigValidation(t *testing.T) {
 func TestLoadPolicyStrict(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.json")
-	good := `{"identity_sha1":"` + strings.Repeat("a", 40) + `","apps":{"com.example.app":{"profile_path":"/Library/macserve/signer-profiles/app.mobileprovision","team_id":"ABCDE12345","required_entitlements":["aps-environment"]}}}`
+	good := `{"identities":{"ABCDE12345":"` + strings.Repeat("a", 40) + `"},"apps":{"com.example.app":{"profile_path":"/Library/macserve/signer-profiles/app.mobileprovision","team_id":"ABCDE12345","required_entitlements":["aps-environment"]}}}`
 	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	p, err := LoadPolicy(path)
-	if err != nil || p.Identity() != strings.Repeat("A", 40) {
+	if err != nil || p.Identity("ABCDE12345") != strings.Repeat("A", 40) || p.Identity("ZZZZZ99999") != "" {
 		t.Fatalf("policy %+v %v", p, err)
 	}
 	for name, body := range map[string]string{
-		"unknown key":  strings.Replace(good, `"apps"`, `"extra":1,"apps"`, 1),
-		"bad identity": strings.Replace(good, strings.Repeat("a", 40), "abc", 1),
-		"bad team":     strings.Replace(good, "ABCDE12345", "abc", 1),
-		"relative":     strings.Replace(good, "/Library/macserve/signer-profiles/app.mobileprovision", "app.mobileprovision", 1),
-		"no apps":      `{"identity_sha1":"` + strings.Repeat("a", 40) + `","apps":{}}`,
+		"unknown key":          strings.Replace(good, `"apps"`, `"extra":1,"apps"`, 1),
+		"old identity_sha1":    strings.Replace(good, `"identities":{"ABCDE12345":"`+strings.Repeat("a", 40)+`"}`, `"identity_sha1":"`+strings.Repeat("a", 40)+`"`, 1),
+		"bad identity":         strings.Replace(good, strings.Repeat("a", 40), "abc", 1),
+		"bad identity team":    strings.Replace(good, `"identities":{"ABCDE12345"`, `"identities":{"abcde"`, 1),
+		"bad app team":         strings.Replace(good, `"team_id":"ABCDE12345"`, `"team_id":"abc"`, 1),
+		"app team no identity": strings.Replace(good, `"team_id":"ABCDE12345"`, `"team_id":"RKVP5CD83D"`, 1),
+		"no identities":        strings.Replace(good, `{"ABCDE12345":"`+strings.Repeat("a", 40)+`"}`, `{}`, 1),
+		"relative":             strings.Replace(good, "/Library/macserve/signer-profiles/app.mobileprovision", "app.mobileprovision", 1),
+		"no apps":              `{"identities":{"ABCDE12345":"` + strings.Repeat("a", 40) + `"},"apps":{}}`,
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -71,6 +76,29 @@ func TestLoadPolicyStrict(t *testing.T) {
 		if _, err := LoadPolicy(path); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
+	}
+}
+
+// Each team has its own identity; one certificate cannot stand for two
+// teams, and an identity without apps is allowed.
+func TestPolicyTeamIdentities(t *testing.T) {
+	app := func(team string) AppPolicy {
+		return AppPolicy{ProfilePath: "/Library/macserve/signer-profiles/" + team + ".mobileprovision", TeamID: team}
+	}
+	a, b := strings.Repeat("a", 40), strings.Repeat("B", 40)
+	p := Policy{Identities: map[string]string{"RKVP5CD83D": a, "ABCDE12345": b, "ZZZZZ99999": strings.Repeat("c", 40)}, Apps: map[string]AppPolicy{"com.client.app": app("RKVP5CD83D"), "com.own.app": app("ABCDE12345")}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Identity("RKVP5CD83D") != strings.Repeat("A", 40) || p.Identity("ABCDE12345") != b {
+		t.Fatalf("identities %q %q", p.Identity("RKVP5CD83D"), p.Identity("ABCDE12345"))
+	}
+	if got := p.Teams(); !slices.Equal(got, []string{"ABCDE12345", "RKVP5CD83D", "ZZZZZ99999"}) {
+		t.Fatalf("teams %v", got)
+	}
+	p.Identities["ABCDE12345"] = strings.ToLower(a)
+	if err := p.Validate(); err == nil {
+		t.Fatal("two teams share one identity")
 	}
 }
 

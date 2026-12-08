@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,11 +47,14 @@ type Config struct {
 }
 
 // Policy is the root-owned admin signing policy: the Apple Distribution
-// identity by certificate SHA-1 and, per allowed app or app extension
-// bundle identifier, its App Store profile and required entitlements.
+// identity of each Apple team, by certificate SHA-1, and, per allowed app
+// or app extension bundle identifier, its App Store profile and required
+// entitlements.
 type Policy struct {
-	IdentitySHA1 string               `json:"identity_sha1"`
-	Apps         map[string]AppPolicy `json:"apps"`
+	// Identities maps an Apple team ID to the SHA-1 of that team's
+	// Apple Distribution identity in the signer keychain.
+	Identities map[string]string    `json:"identities"`
+	Apps       map[string]AppPolicy `json:"apps"`
 }
 
 // AppPolicy is one allowed bundle's profile, team and required entitlement
@@ -174,11 +178,26 @@ func LoadPolicy(path string) (Policy, error) {
 	return p, p.Validate()
 }
 
-// Validate checks the identity, profile paths, team identifiers and
-// required entitlement keys.
+// Validate checks the team identities, profile paths, team identifiers and
+// required entitlement keys. Every app's team must have an identity, and
+// no two teams may share one.
 func (p Policy) Validate() error {
-	if !sha1Pattern.MatchString(p.IdentitySHA1) {
-		return errors.New("signer policy: identity_sha1 must be 40 hex digits")
+	if len(p.Identities) == 0 {
+		return errors.New("signer policy: no identities")
+	}
+	seen := map[string]string{}
+	for team, sha := range p.Identities {
+		if !teamPattern.MatchString(team) {
+			return fmt.Errorf("signer policy: identities team %q must be a 10-character team ID", team)
+		}
+		if !sha1Pattern.MatchString(sha) {
+			return fmt.Errorf("signer policy: identity of team %s must be 40 hex digits", team)
+		}
+		upper := strings.ToUpper(sha)
+		if other, dup := seen[upper]; dup {
+			return fmt.Errorf("signer policy: teams %s and %s share identity %s", min(team, other), max(team, other), upper)
+		}
+		seen[upper] = team
 	}
 	if len(p.Apps) == 0 {
 		return errors.New("signer policy: no apps")
@@ -186,6 +205,9 @@ func (p Policy) Validate() error {
 	for id, app := range p.Apps {
 		if !bundleIDPattern.MatchString(id) || !cleanAbsolute(app.ProfilePath) || !teamPattern.MatchString(app.TeamID) {
 			return fmt.Errorf("signer policy: app %q", id)
+		}
+		if _, ok := p.Identities[app.TeamID]; !ok {
+			return fmt.Errorf("signer policy: app %q is of team %s, which has no identity", id, app.TeamID)
 		}
 		for _, key := range app.RequiredEntitlements {
 			if key == "" || len(key) > 256 {
@@ -196,5 +218,11 @@ func (p Policy) Validate() error {
 	return nil
 }
 
-// Identity is the configured identity in codesign's upper-case form.
-func (p Policy) Identity() string { return strings.ToUpper(p.IdentitySHA1) }
+// Identity is team's identity in codesign's upper-case form, or "" when
+// the team has none.
+func (p Policy) Identity(team string) string { return strings.ToUpper(p.Identities[team]) }
+
+// Teams lists the teams with an identity, sorted.
+func (p Policy) Teams() []string {
+	return slices.Sorted(maps.Keys(p.Identities))
+}

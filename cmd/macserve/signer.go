@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -101,6 +102,117 @@ func runSignerInit(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	result, err := signer.Init(ctx, config, signer.ExecTools{Home: config.StateDir})
+	if err != nil {
+		return fail(err)
+	}
+	line, err := json.Marshal(result)
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Fprintln(stdout, string(line))
+	return 0
+}
+
+// signerKeyCommand loads and guards the signer configuration for a command
+// that runs as _macserve_sign, parsing --config and the command's own flags.
+func signerKeyCommand(name, usage string, args []string, stdout, stderr io.Writer, define func(*flag.FlagSet)) (signer.Config, bool, int) {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintf(stdout, "Usage: macserve %s --config /absolute/path/to/signer.json %s\n", name, usage)
+		return signer.Config{}, true, 0
+	}
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: macserve %s --config /absolute/path/to/signer.json %s\n", name, usage)
+	}
+	path := flags.String("config", "", "root-owned signer configuration")
+	define(flags)
+	if err := flags.Parse(args); err != nil {
+		return signer.Config{}, true, 2
+	}
+	if *path == "" || flags.NArg() != 0 {
+		flags.Usage()
+		return signer.Config{}, true, 2
+	}
+	config, err := signer.LoadConfig(*path)
+	if err == nil {
+		err = hostguard.Signer(*path, signerIdentity(config))
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "macserve %s: %v\n", name, err)
+		return signer.Config{}, true, 1
+	}
+	return config, false, 0
+}
+
+// runSignerKeygen creates a team's signing key inside the signer keychain
+// and prints its PEM certificate request on standard output.
+func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
+	var opts signer.KeygenOptions
+	config, done, status := signerKeyCommand("signer-keygen", "--team TEAMID [--replace] [--common-name NAME] [--email ADDRESS] [--organization NAME]", args, stdout, stderr, func(flags *flag.FlagSet) {
+		flags.StringVar(&opts.Team, "team", "", "10-character Apple team ID")
+		flags.BoolVar(&opts.Replace, "replace", false, "make a new key although the team has a pending key or identity")
+		flags.StringVar(&opts.CommonName, "common-name", "", "CSR common name (default \"macserve signer <team>\")")
+		flags.StringVar(&opts.Email, "email", "", "CSR email address")
+		flags.StringVar(&opts.Organization, "organization", "", "CSR organization")
+	})
+	if done {
+		return status
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	csr, err := signer.GenerateKey(ctx, config, signer.ExecTools{Home: config.StateDir}, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "macserve signer-keygen: %v\n", err)
+		return 1
+	}
+	if _, err := stdout.Write(csr); err != nil {
+		fmt.Fprintf(stderr, "macserve signer-keygen: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// maxCertificateFile bounds a certificate file read for signer-import-cert.
+const maxCertificateFile = 1 << 20
+
+// runSignerImportCert imports an Apple-issued distribution certificate for
+// the team's pending key and prints the identity for signer-policy.json.
+func runSignerImportCert(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var team, certPath string
+	config, done, status := signerKeyCommand("signer-import-cert", "--team TEAMID --cert FILE|-", args, stdout, stderr, func(flags *flag.FlagSet) {
+		flags.StringVar(&team, "team", "", "10-character Apple team ID")
+		flags.StringVar(&certPath, "cert", "", "Apple .cer file, DER or PEM; - reads standard input")
+	})
+	if done {
+		return status
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "macserve signer-import-cert: %v\n", err)
+		return 1
+	}
+	if certPath == "" {
+		return fail(errors.New("--cert is required"))
+	}
+	reader := stdin
+	if certPath != "-" {
+		file, err := os.Open(certPath)
+		if err != nil {
+			return fail(err)
+		}
+		defer file.Close()
+		reader = file
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, maxCertificateFile+1))
+	if err != nil {
+		return fail(err)
+	}
+	if len(raw) > maxCertificateFile {
+		return fail(errors.New("certificate file is too large"))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, err := signer.ImportCertificate(ctx, config, signer.ExecTools{Home: config.StateDir}, team, raw, time.Now())
 	if err != nil {
 		return fail(err)
 	}

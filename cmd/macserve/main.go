@@ -67,6 +67,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSigner(args[1:], stdout, stderr)
 	case "signer-init":
 		return runSignerInit(args[1:], stdout, stderr)
+	case "signer-keygen":
+		return runSignerKeygen(args[1:], stdout, stderr)
+	case "signer-import-cert":
+		return runSignerImportCert(args[1:], os.Stdin, stdout, stderr)
 	case "maintenance":
 		return runMaintenance(args[1:], stdout, stderr, false)
 	case "maintenance-observe":
@@ -99,6 +103,8 @@ Commands:
   keyholder   Hold the receipt and GitHub App keys for the controller as _macserve_key
   signer      Sign succeeded ios_archive jobs for the controller as _macserve_sign
   signer-init Create the signer receipt key, keychain secret and empty keychain
+  signer-keygen Create a team's signing key in the signer keychain and print its CSR
+  signer-import-cert Import a team's Apple Distribution certificate and print its identity SHA-1
   worker-reset  Reset job-user persistence and record audited GUI baseline PIDs
   worker-persistence Inspect private registration candidates or accept an exact reviewed digest
   worker-quiescent Read-only: fail on any job process outside the audited GUI baseline
