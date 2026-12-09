@@ -23,7 +23,7 @@ type SignSpec struct {
 
 // Tools is every Apple tool the signer runs. The signing key is only ever
 // used through codesign; security only creates, unlocks and lists the
-// keychain and decodes CMS profiles. Tests substitute fakes.
+// keychain. Tests substitute fakes.
 type Tools interface {
 	// CreateKeychain creates an empty keychain protected by secret, with
 	// no automatic lock.
@@ -33,9 +33,6 @@ type Tools interface {
 	// Identities lists the SHA-1 (upper-case hex) of every valid
 	// code-signing identity in keychain: a certificate with its private key.
 	Identities(ctx context.Context, keychain string) ([]string, error)
-	// DecodeProfile returns the XML plist content of a CMS provisioning
-	// profile file.
-	DecodeProfile(ctx context.Context, path string) ([]byte, error)
 	// Sign runs codesign --force --sign on spec.Path.
 	Sign(ctx context.Context, spec SignSpec) error
 	// Verify runs codesign --verify --strict on path.
@@ -183,10 +180,6 @@ func parseIdentities(out []byte) []string {
 		}
 	}
 	return identities
-}
-
-func (t ExecTools) DecodeProfile(ctx context.Context, path string) ([]byte, error) {
-	return t.run(ctx, nil, securityPath, "cms", "-D", "-i", path)
 }
 
 func (t ExecTools) Sign(ctx context.Context, spec SignSpec) error {

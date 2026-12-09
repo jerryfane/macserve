@@ -17,8 +17,8 @@ import (
 
 // Property list values decode to: map[string]any (dict), []any (array),
 // string, int64 (integer), float64 (real), bool, time.Time (date) and []byte
-// (data). Profiles and codesign's entitlement output are XML plists; binary
-// plists never reach this decoder (security cms and codesign print XML).
+// (data). Profile content and codesign's entitlement output are XML plists;
+// binary plists never reach this decoder.
 
 const maxPlistDepth = 64
 
