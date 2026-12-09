@@ -272,7 +272,7 @@ func (e *Engine) Sign(ctx context.Context, req Request) (*Signed, error) {
 		if b.PackageType == "FMWK" {
 			continue
 		}
-		plan, err := e.planBundle(ctx, work, b, identity, len(plans))
+		plan, err := e.planBundle(work, b, identity)
 		if err != nil {
 			return nil, err
 		}
@@ -367,9 +367,9 @@ func (e *Engine) policyTeam(m worker.SigningManifest) (string, error) {
 	return team, nil
 }
 
-// planBundle loads, decodes and validates b's admin profile from a private
-// copy of its exact bytes, then builds and writes its entitlements plist.
-func (e *Engine) planBundle(ctx context.Context, work string, b worker.SignableBundle, identity string, index int) (bundlePlan, error) {
+// planBundle loads, decodes and validates b's admin profile, then builds
+// and writes its entitlements plist.
+func (e *Engine) planBundle(work string, b worker.SignableBundle, identity string) (bundlePlan, error) {
 	app := e.options.Policy.Apps[b.BundleID]
 	if check := e.options.CheckProfileFile; check != nil {
 		if err := check(app.ProfilePath); err != nil {
@@ -380,13 +380,9 @@ func (e *Engine) planBundle(ctx context.Context, work string, b worker.SignableB
 	if err != nil {
 		return bundlePlan{}, fmt.Errorf("profile %s: %w", app.ProfilePath, err)
 	}
-	copyPath := filepath.Join(work, "profiles", strconv.Itoa(index)+".mobileprovision")
-	if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
-		return bundlePlan{}, err
-	}
-	decoded, err := e.options.Tools.DecodeProfile(ctx, copyPath)
+	decoded, err := decodeProfileCMS(raw)
 	if err != nil {
-		return bundlePlan{}, fmt.Errorf("decode profile %s: %w", app.ProfilePath, err)
+		return bundlePlan{}, refusal("profile %s: %v", app.ProfilePath, err)
 	}
 	profile, err := parseProfile(raw, decoded, b.BundleID, app.TeamID, identity, e.options.Now())
 	if err != nil {
@@ -473,11 +469,9 @@ func (e *Engine) workDir(jobID string) (string, error) {
 	if err := os.Mkdir(work, 0o700); err != nil {
 		return "", err
 	}
-	for _, sub := range []string{"profiles", "entitlements"} {
-		if err := os.Mkdir(filepath.Join(work, sub), 0o700); err != nil {
-			os.RemoveAll(work)
-			return "", err
-		}
+	if err := os.Mkdir(filepath.Join(work, "entitlements"), 0o700); err != nil {
+		os.RemoveAll(work)
+		return "", err
 	}
 	return work, nil
 }

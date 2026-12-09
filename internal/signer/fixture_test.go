@@ -72,11 +72,6 @@ func (f *fakeTools) Identities(context.Context, string) ([]string, error) {
 	return f.identities, nil
 }
 
-func (f *fakeTools) DecodeProfile(_ context.Context, path string) ([]byte, error) {
-	// Fixture profiles are their own plist content.
-	return os.ReadFile(path)
-}
-
 func (f *fakeTools) Sign(_ context.Context, spec SignSpec) error {
 	f.mu.Lock()
 	f.signed = append(f.signed, spec.Path)
@@ -465,7 +460,7 @@ func newWorld(t *testing.T) *world {
 
 func (w *world) setProfile(bundleID string, spec profileSpec) {
 	w.t.Helper()
-	data := spec.xml()
+	data := cmsWrap(spec.xml())
 	w.profiles[bundleID] = data
 	if err := os.WriteFile(filepath.Join(w.dir, "profiles", bundleID+".mobileprovision"), data, 0o644); err != nil {
 		w.t.Fatal(err)
