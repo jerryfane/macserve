@@ -50,6 +50,11 @@ type archiveBuildSettings struct {
 	// projects (allTargetsRecipe, duplicates included), consulted only for
 	// a bundle no scheme row produces.
 	scheme, all []map[string]string
+	// failures are the queries that ended with a clean, ordinary non-zero
+	// exit ("project settings query failed (exit 65)"): they list no rows,
+	// so a bundle no listed row produces is unresolved with them in its
+	// reason.
+	failures []string
 }
 
 // queryArchiveSettings runs an ios_archive job's build settings queries as
@@ -58,25 +63,35 @@ type archiveBuildSettings struct {
 // (archiveSettingsRecipe), then every target of each of their projects the
 // worker may query (settingsProjects, allTargetsRecipe), which lists the
 // embedded extensions the scheme query omits. Each query's JSON goes to a
-// bounded buffer, not the job log; its stderr goes to the log. Any failed,
-// timed-out or oversized query fails the job; what the queries do not list
-// only leaves the bundles it produces unresolved.
+// bounded buffer, not the job log; its stderr goes to the log. A query that
+// ends with a clean, ordinary non-zero exit lists nothing and is recorded
+// in failures: the archive itself is valid, so this holds for the scheme
+// query too (then no project is queried and every bundle without an
+// .xcent is unresolved). A cancelled, timed-out, contaminated or oversized
+// query, one whose cleanup is not confirmed, and a successful query
+// without a settings array fail the job.
 func (x *execution) queryArchiveSettings(ctx context.Context) (*archiveBuildSettings, error) {
 	run := x.job.Profile.Run
 	recipe, err := archiveSettingsRecipe(run)
 	if err != nil {
 		return nil, err
 	}
-	scheme, err := x.buildSettings(ctx, recipe)
+	scheme, failure, err := x.buildSettings(ctx, recipe)
 	if err != nil {
 		return nil, fmt.Errorf("archive build settings: %w", err)
 	}
 	settings := &archiveBuildSettings{workspace: x.workspace, scheme: scheme}
+	if failure != "" {
+		settings.failures = append(settings.failures, "scheme settings query failed ("+failure+")")
+	}
 	all := allTargetsRecipe(run)
 	for _, project := range settingsProjects(x.root, x.workspace, scheme) {
-		targets, err := x.buildSettings(ctx, all, "-project", project, "-alltargets", "-showBuildSettings", "-json")
+		targets, failure, err := x.buildSettings(ctx, all, "-project", project, "-alltargets", "-showBuildSettings", "-json")
 		if err != nil {
 			return nil, fmt.Errorf("build settings of %s: %w", strconv.Quote(project), err)
+		}
+		if failure != "" {
+			settings.failures = append(settings.failures, "project settings query failed ("+failure+")")
 		}
 		settings.all = append(settings.all, targets...)
 	}
@@ -86,19 +101,30 @@ func (x *execution) queryArchiveSettings(ctx context.Context) (*archiveBuildSett
 // buildSettings runs one build settings query as the job, within
 // archiveSettingsTimeout and maxBuildSettingsBytes, and parses its output:
 // recipe with its placeholders substituted, then the literal arguments as
-// they are (a validated path may hold a placeholder's text).
-func (x *execution) buildSettings(ctx context.Context, recipe model.Command, literal ...string) ([]map[string]string, error) {
+// they are (a validated path may hold a placeholder's text). A clean,
+// ordinary non-zero exit (ordinaryNonZeroExit: not cancelled or timed out,
+// cleanup confirmed, no contamination) within the output bound returns no
+// rows and the failure ("exit 65"); any other failure is an error.
+func (x *execution) buildSettings(ctx context.Context, recipe model.Command, literal ...string) ([]map[string]string, string, error) {
 	command, err := x.recipeCommand(recipe, literal, 0)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, archiveSettingsTimeout)
 	defer cancel()
 	output := &boundedBuffer{max: maxBuildSettingsBytes}
-	if _, err := x.invoke(ctx, command, output, x.stderr); err != nil || output.err != nil {
-		return nil, errors.Join(err, output.err)
+	result, ordinary, err := x.invokeRaw(ctx, command, output, x.stderr)
+	if output.err != nil {
+		return nil, "", errors.Join(err, output.err)
 	}
-	return parseBuildSettings(output.Bytes())
+	if err != nil {
+		if ordinary {
+			return nil, fmt.Sprintf("exit %d", result.ExitCode), nil
+		}
+		return nil, "", err
+	}
+	rows, err := parseBuildSettings(output.Bytes())
+	return rows, "", err
 }
 
 // archiveSettingsRecipe is an ios_archive run's scheme build settings query:
@@ -221,26 +247,40 @@ type entitlementsResolution struct {
 	reason  string
 }
 
+// unresolved is an unresolved resolution for reason, made a valid manifest
+// reason: printable ASCII (any other byte becomes '?'), at most 256 bytes.
 func unresolved(reason string) entitlementsResolution {
-	return entitlementsResolution{source: EntitlementsUnresolved, reason: reason}
+	bounded := []byte(reason)
+	for i, c := range bounded {
+		if c < ' ' || c > '~' {
+			bounded[i] = '?'
+		}
+	}
+	if len(bounded) > 256 {
+		bounded = append(bounded[:253], "..."...)
+	}
+	return entitlementsResolution{source: EntitlementsUnresolved, reason: string(bounded)}
 }
 
 // entitlements resolves the entitlements a bundle requested from the rows
 // producing it (producingRows): the scheme rows', or, when no scheme row
 // produces it, the all-targets rows'. Each producing row's request is read
 // (targetEntitlements): rows that agree resolve the bundle; rows that
-// disagree, a row whose entitlements file the settings do not name exactly,
-// or no producing row leave it unresolved. Resolution never fails the
-// archive: only an unsafe, oversized or malformed entitlements file a
-// producing row names, a reference in it that cannot be expanded, or an
-// expansion past maxEntitlementsBytes is an error.
-func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
-	rows := producingRows(s.scheme, bundle)
+// disagree, a row whose entitlements file the settings do not name exactly
+// or holds a reference the worker cannot expand exactly, or no producing
+// row (with the failed queries, if any) leave it unresolved. shared is
+// whether another signable bundle of the archive has the bundle's directory
+// name: then no row without PRODUCT_BUNDLE_IDENTIFIER may produce it.
+// Resolution never fails the archive: only an unsafe, oversized or
+// malformed entitlements file a producing row names, or an expansion past
+// maxEntitlementsBytes, is an error.
+func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, shared bool, decode PlistDecoder) (entitlementsResolution, error) {
+	rows := producingRows(s.scheme, bundle, !shared)
 	if len(rows) == 0 {
-		rows = producingRows(s.all, bundle)
+		rows = producingRows(s.all, bundle, false)
 	}
 	if len(rows) == 0 {
-		return unresolved("no producing target in build settings"), nil
+		return unresolved(strings.Join(append([]string{"no producing target in build settings"}, s.failures...), "; ")), nil
 	}
 	var resolved entitlementsResolution
 	for i, settings := range rows {
@@ -262,14 +302,16 @@ func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.F
 
 // producingRows returns the rows that produce bundle: those whose
 // FULL_PRODUCT_NAME is the bundle's directory name and whose
-// PRODUCT_BUNDLE_IDENTIFIER is its Info.plist CFBundleIdentifier or, when no
-// row of that product has that identifier, the one distinct row of that
-// product without PRODUCT_BUNDLE_IDENTIFIER (its checked-in Info.plist
-// holds the identifier). Any other row is no match, never evidence against
-// one.
-func producingRows(rows []map[string]string, bundle SignableBundle) []map[string]string {
+// PRODUCT_BUNDLE_IDENTIFIER is its Info.plist CFBundleIdentifier or, when
+// anonymous is set and no row of that product has that identifier, the one
+// distinct row of that product without PRODUCT_BUNDLE_IDENTIFIER (its
+// checked-in Info.plist holds the identifier). Only the scheme's rows, of
+// the targets the archive action built, may be anonymous producers: an
+// -alltargets row without an identifier may be any unused target of that
+// name. Any other row is no match, never evidence against one.
+func producingRows(rows []map[string]string, bundle SignableBundle, anonymous bool) []map[string]string {
 	name := path.Base(bundle.Path)
-	var matches, anonymous []map[string]string
+	var matches, unnamed []map[string]string
 	for _, settings := range rows {
 		if settings["FULL_PRODUCT_NAME"] != name {
 			continue
@@ -278,13 +320,13 @@ func producingRows(rows []map[string]string, bundle SignableBundle) []map[string
 		case bundle.BundleID:
 			matches = append(matches, settings)
 		case "":
-			if !slices.ContainsFunc(anonymous, func(other map[string]string) bool { return maps.Equal(other, settings) }) {
-				anonymous = append(anonymous, settings)
+			if !slices.ContainsFunc(unnamed, func(other map[string]string) bool { return maps.Equal(other, settings) }) {
+				unnamed = append(unnamed, settings)
 			}
 		}
 	}
-	if len(matches) == 0 && len(anonymous) == 1 {
-		return anonymous
+	if anonymous && len(matches) == 0 && len(unnamed) == 1 {
+		return unnamed
 	}
 	return matches
 }
@@ -295,7 +337,11 @@ func producingRows(rows []map[string]string, bundle SignableBundle) []map[string
 // its build setting references (expandEntitlements) within
 // maxEntitlementsBytes. A target without CODE_SIGN_ENTITLEMENTS requested
 // none; one whose CODE_SIGN_ENTITLEMENTS is not expanded, or relative
-// without an absolute SRCROOT, names no file exactly: unresolved.
+// without an absolute SRCROOT, names no file exactly, and a file holding a
+// reference the worker cannot expand exactly (unexpandableReference) says
+// not exactly what it requests: unresolved. An unsafe path, a file that is
+// not a singly linked regular file of at most 1 MiB, a malformed plist and
+// an expansion past maxEntitlementsBytes are errors.
 func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	name := settings["CODE_SIGN_ENTITLEMENTS"]
 	if name == "" {
@@ -337,6 +383,9 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 	budget := &expansionBudget{left: maxEntitlementsBytes}
 	expanded, err := expandEntitlements(value, lookup, budget)
 	if err != nil {
+		if reference := (*unexpandableReference)(nil); errors.As(err, &reference) {
+			return unresolved(fmt.Sprintf("entitlements %s: %v", strconv.Quote(rel), err)), nil
+		}
 		return entitlementsResolution{}, archiveRefusal("entitlements %s: %v", strconv.Quote(rel), err)
 	}
 	// json.Marshal of the decoded object (sorted keys, json.Number verbatim)
@@ -423,7 +472,11 @@ func (b *expansionBudget) spend(n int) error {
 }
 
 // jsonStringLen is the length of s's JSON encoding, quotes excluded, as
-// json.Marshal writes it (HTML-safe, invalid UTF-8 as \ufffd).
+// json.Marshal writes valid UTF-8 (HTML-safe, U+2028 and U+2029 escaped).
+// Every string it is given is valid UTF-8: the plist and build settings
+// decoders replace invalid bytes with U+FFFD before expansion. An invalid
+// byte, which encoders write either as \ufffd or as the 3-byte U+FFFD
+// depending on the Go release, is charged the larger 6.
 func jsonStringLen(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
@@ -456,7 +509,7 @@ func jsonStringLen(s string) int {
 // when it processes entitlements, charging budget exactly the canonical JSON
 // of the result: brackets and quotes, a comma between elements, keys with
 // their colons, and each string piece as escaped. A key holding '$' is
-// refused.
+// an unexpandableReference.
 func expandEntitlements(value any, lookup func(string) (string, bool), budget *expansionBudget) (any, error) {
 	switch v := value.(type) {
 	case string:
@@ -484,7 +537,7 @@ func expandEntitlements(value any, lookup func(string) (string, bool), budget *e
 		out := make(map[string]any, len(v))
 		for key, item := range v {
 			if strings.ContainsRune(key, '$') {
-				return nil, fmt.Errorf("key %q holds a build setting reference", key)
+				return nil, unexpandable("key %q holds a build setting reference", clip(key, 64))
 			}
 			if err := budget.spend(jsonStringLen(key) + 3); err != nil {
 				return nil, err
@@ -509,13 +562,24 @@ func expandEntitlements(value any, lookup func(string) (string, bool), budget *e
 	return nil, fmt.Errorf("unsupported entitlements value %T", value)
 }
 
+// unexpandableReference is a build setting reference in an entitlements
+// plist the worker cannot expand exactly: the bundle is unresolved, not the
+// archive refused.
+type unexpandableReference struct{ message string }
+
+func (e *unexpandableReference) Error() string { return e.message }
+
+func unexpandable(format string, args ...any) error {
+	return &unexpandableReference{fmt.Sprintf(format, args...)}
+}
+
 // expandBuildSettings replaces each $(NAME) or ${NAME} in s with the value
 // lookup gives NAME, except the team prefix macros (TeamPrefixMacros), which
 // stay as $(NAME) for the signer, charging budget for each piece before
 // writing it. Unlike Xcode, which expands an undefined setting to nothing,
 // it refuses one, and it refuses operators ($(NAME:op)), nested references,
-// a value that itself holds '$', and any other '$': the result holds no '$'
-// but in a team prefix macro.
+// a value that itself holds '$', and any other '$' (unexpandableReference):
+// the result holds no '$' but in a team prefix macro.
 func expandBuildSettings(s string, lookup func(string) (string, bool), budget *expansionBudget) (string, error) {
 	var out strings.Builder
 	write := func(piece string) error {
@@ -544,16 +608,16 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 		case strings.HasPrefix(rest, "{"):
 			closing = '}'
 		default:
-			return "", fmt.Errorf("unsupported '$' in %q", s)
+			return "", unexpandable("unsupported '$' in %q", clip(s, 64))
 		}
 		end := strings.IndexByte(rest, closing)
 		if end < 0 {
-			return "", fmt.Errorf("unterminated build setting reference in %q", s)
+			return "", unexpandable("unterminated build setting reference in %q", clip(s, 64))
 		}
 		name := rest[1:end]
 		rest = rest[end+1:]
 		if !buildSettingName.MatchString(name) {
-			return "", fmt.Errorf("unsupported build setting reference in %q", s)
+			return "", unexpandable("unsupported build setting reference in %q", clip(s, 64))
 		}
 		if slices.Contains(teamPrefixMacros[:], name) {
 			if err := write("$(" + name + ")"); err != nil {
@@ -563,10 +627,10 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 		}
 		value, ok := lookup(name)
 		if !ok {
-			return "", fmt.Errorf("build setting %s in %q is not defined", name, s)
+			return "", unexpandable("build setting %s in %q is not defined", clip(name, 64), clip(s, 64))
 		}
 		if strings.ContainsRune(value, '$') {
-			return "", fmt.Errorf("build setting %s in %q is not expanded", name, s)
+			return "", unexpandable("build setting %s in %q is not expanded", clip(name, 64), clip(s, 64))
 		}
 		if err := write(value); err != nil {
 			return "", err

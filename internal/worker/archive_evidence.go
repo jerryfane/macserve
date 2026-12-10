@@ -124,11 +124,13 @@ func (x *execution) archiveEvidence(ctx context.Context, settings *archiveBuildS
 // (whose root the caller closes) with its signing manifest, entitlements
 // and their provenance included; Archive and Executables are left to the
 // sealer. A bundle's requested entitlements are its .xcent
-// (archiveEntitlements) or else what its producing target's build settings
-// say (archiveBuildSettings.entitlements). A bundle they do not resolve is
+// (archiveEntitlements), which only a bundle whose directory name no other
+// signable bundle of the archive has can claim (an .xcent is named for its
+// product only), or else what its producing target's build settings say
+// (archiveBuildSettings.entitlements). A bundle they do not resolve is
 // sealed unresolved, without entitlements, which a signer refuses to sign;
-// only a real error (an unsafe entitlements file, an unexpandable
-// reference, an expansion past the budget) refuses the archive.
+// only a real error (an unsafe or malformed entitlements file, an
+// expansion past the budget) refuses the archive.
 func archiveManifest(ctx context.Context, workspace *os.File, release model.ReleaseRequest, decode PlistDecoder, limits archiveLimits, settings *archiveBuildSettings) (*archiveTree, SigningManifest, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(workspace.Fd()), &top); err != nil {
@@ -145,12 +147,16 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 		m, err = buildSigningManifest(ctx, tree, release, decode)
 	}
 	if err == nil {
-		names := make(map[string]bool, len(m.Bundles))
+		counts := make(map[string]int, len(m.Bundles))
 		for _, b := range m.Bundles {
-			names[path.Base(b.Path)] = true
+			counts[path.Base(b.Path)]++
+		}
+		unique := make(map[string]bool, len(counts))
+		for name, n := range counts {
+			unique[name] = n == 1
 		}
 		var requested requestedEntitlements
-		requested, err = archiveEntitlements(ctx, workspace, device, names, decode)
+		requested, err = archiveEntitlements(ctx, workspace, device, unique, decode)
 		for i := 0; err == nil && i < len(m.Bundles); i++ {
 			b := &m.Bundles[i]
 			if request, ok := requested[path.Base(b.Path)]; ok {
@@ -158,7 +164,7 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 				continue
 			}
 			var resolved entitlementsResolution
-			if resolved, err = settings.entitlements(ctx, workspace, device, *b, decode); err != nil {
+			if resolved, err = settings.entitlements(ctx, workspace, device, *b, !unique[path.Base(b.Path)], decode); err != nil {
 				break
 			}
 			b.EntitlementsSource, b.UnresolvedReason = resolved.source, resolved.reason

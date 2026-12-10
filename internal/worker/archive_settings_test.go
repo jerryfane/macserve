@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -60,8 +59,9 @@ func fixtureSettings() *archiveBuildSettings {
 // settingsJob runs an archive template job on a checkout with files (and
 // App.xcodeproj) whose archive writes archive and whose build settings
 // queries list scheme(dir) for the scheme and all(dir) for -alltargets, dir
-// being the query's checkout. It returns the result, the signing manifest
-// of a successful job and the queries run.
+// being the query's checkout; a query listing nil exits 65, cleanly. It
+// returns the result, the signing manifest of a successful job and the
+// queries run.
 func settingsJob(t *testing.T, archive map[string]archiveFile, files map[string]string, scheme, all func(dir string) []map[string]string) (Result, SigningManifest, error, []Command) {
 	t.Helper()
 	var archived Command
@@ -76,6 +76,9 @@ func settingsJob(t *testing.T, archive map[string]archiveFile, files map[string]
 		rows := scheme(c.Dir)
 		if slices.Contains(c.Args, "-alltargets") {
 			rows = all(c.Dir)
+		}
+		if rows == nil {
+			return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
 		}
 		writeBuildSettings(t, out, rows)
 		return true, ProcessResult{CleanupOK: true}, nil
@@ -367,33 +370,75 @@ func TestArchiveJobBoundsEntitlementsExpansion(t *testing.T) {
 	}
 }
 
-// A failed build settings query fails the archive job.
-func TestArchiveJobFailsWhenBuildSettingsQueryFails(t *testing.T) {
+// A clean, ordinary non-zero exit of a build settings query keeps the
+// archive: the other query's rows still resolve what they produce, and a
+// bundle no listed row produces is unresolved, its reason naming the failed
+// query. A failed scheme query leaves no project to query, so every bundle
+// without an .xcent is unresolved.
+func TestArchiveJobKeepsArchiveWhenSettingsQueryExitsCleanly(t *testing.T) {
+	files := archiveFixture()
+	delete(files, appIntermediates+"/App.app.xcent")
+	result, m, err, queries := settingsJob(t, files, nil, func(dir string) []map[string]string {
+		return fixtureTargets(dir, nil)[:1]
+	}, func(string) []map[string]string { return nil })
+	if err != nil || result.State != model.Succeeded || len(queries) != 2 {
+		t.Fatalf("archive job with a failed project settings query: %+v %v (%d queries)", result, err, len(queries))
+	}
+	failed := noTarget + "; project settings query failed (exit 65)"
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsUnresolved, failed},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, failed},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsUnresolved, failed},
+	})
+
+	none := func(string) []map[string]string { return nil }
+	result, m, err, queries = settingsJob(t, archiveFixture(), nil, none, none)
+	if err != nil || result.State != model.Succeeded || len(queries) != 1 {
+		t.Fatalf("archive job with a failed scheme settings query: %+v %v (%d queries)", result, err, len(queries))
+	}
+	failed = noTarget + "; scheme settings query failed (exit 65)"
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromXcent, `{"aps-environment":"production","com.apple.security.application-groups":["group.com.example"]}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsUnresolved, failed},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, failed},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsUnresolved, failed},
+	})
+}
+
+// A build settings query whose cleanup is not confirmed, or that a signal
+// ends, fails the archive job: it is not a clean failure.
+func TestArchiveJobFailsWhenBuildSettingsQueryIsUnclean(t *testing.T) {
 	for _, failing := range []string{"-scheme", "-alltargets"} {
-		var archive Command
-		runner := &fakeRunner{}
-		play := archiveHook(t, archiveFixture(), &archive)
-		runner.hook = func(ctx context.Context, c Command, out, errw io.Writer) (bool, ProcessResult, error) {
-			if slices.Contains(c.Args, "-showBuildSettings") && slices.Contains(c.Args, failing) {
-				return true, ProcessResult{ExitCode: 65, CleanupOK: true}, nil
+		for _, outcome := range []ProcessResult{{ExitCode: 65}, {ExitCode: -1, Signal: "killed", CleanupOK: true}} {
+			var archive Command
+			runner := &fakeRunner{}
+			play := archiveHook(t, archiveFixture(), &archive)
+			runner.hook = func(ctx context.Context, c Command, out, errw io.Writer) (bool, ProcessResult, error) {
+				if slices.Contains(c.Args, "-showBuildSettings") && slices.Contains(c.Args, failing) {
+					return true, outcome, nil
+				}
+				if slices.Contains(c.Args, "-showBuildSettings") {
+					writeBuildSettings(t, out, fixtureTargets(c.Dir, nil))
+					return true, ProcessResult{CleanupOK: true}, nil
+				}
+				return play(ctx, c, out, errw)
 			}
-			return play(ctx, c, out, errw)
-		}
-		engine := archiveEngine(t, runner)
-		source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig, "App.xcodeproj/project.pbxproj": ""})
-		result, err := engine.Execute(context.Background(), archiveTemplateJob(t), source, bytes.NewReader(data), nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "build settings") || result.State != model.Failed {
-			t.Fatalf("archive job with a failed %s settings query: %+v %v", failing, result, err)
-		}
-		for _, artifact := range result.Artifacts {
-			if !strings.HasPrefix(artifact.Name, "evidence/") {
-				t.Fatalf("exported %s", artifact.Name)
+			engine := archiveEngine(t, runner)
+			source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig, "App.xcodeproj/project.pbxproj": ""})
+			result, err := engine.Execute(context.Background(), archiveTemplateJob(t), source, bytes.NewReader(data), nil, nil)
+			if err == nil || !strings.Contains(err.Error(), "build settings") || result.State != model.Failed {
+				t.Fatalf("archive job with a %+v %s settings query: %+v %v", outcome, failing, result, err)
+			}
+			for _, artifact := range result.Artifacts {
+				if !strings.HasPrefix(artifact.Name, "evidence/") {
+					t.Fatalf("exported %s", artifact.Name)
+				}
 			}
 		}
 	}
 }
 
-// settingsFixture is archiveFixture without the .xcent, with the App
 // target's entitlements in the checkout.
 func settingsFixture(entitlements string) map[string]archiveFile {
 	files := archiveFixture()
@@ -448,9 +493,9 @@ func TestArchiveManifestReadsBuildSettingsEntitlements(t *testing.T) {
 }
 
 // Entitlements outside the checkout or reached through a symlink, a file
-// that is not a singly linked regular file of at most 1 MiB, a reference
-// in the selected file the worker cannot expand exactly and an expansion
-// past 64 KiB fail the archive: these are not resolution questions.
+// that is not a singly linked regular file of at most 1 MiB, a malformed
+// plist and an expansion past 64 KiB fail the archive: these are not
+// resolution questions.
 func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 	for name, tc := range map[string]struct {
 		entitlements string
@@ -501,13 +546,6 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 		"directory":                {targets: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": "App"}), want: "not a singly linked regular file"},
 		"oversized":                {entitlements: `{"k":"` + strings.Repeat("a", maxInfoPlistBytes) + `"}`, want: "exceed"},
 		"not an object":            {entitlements: `["a"]`, want: "not a JSON object"},
-		"undefined setting":        {entitlements: `{"keychain-access-groups":["$(NOT_A_SETTING)"]}`, want: "NOT_A_SETTING in"},
-		"operator":                 {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER:rfc1034identifier)"]}`, want: "unsupported build setting reference"},
-		"nested reference":         {entitlements: `{"keychain-access-groups":["$($(PRODUCT_BUNDLE_IDENTIFIER))"]}`, want: "unsupported build setting reference"},
-		"bare dollar":              {entitlements: `{"keychain-access-groups":["$PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unsupported '$'"},
-		"unterminated":             {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unterminated"},
-		"unexpanded value":         {targets: app(map[string]string{"GROUP": "$(BASE).app"}), entitlements: `{"keychain-access-groups":["$(GROUP)"]}`, want: "is not expanded"},
-		"reference in a key":       {entitlements: `{"$(PRODUCT_BUNDLE_IDENTIFIER)":true}`, want: "holds a build setting reference"},
 		"expansion budget":         {targets: app(map[string]string{"BIG": strings.Repeat("a", 1<<10)}), entitlements: `{"keychain-access-groups":[` + strings.Repeat(`"$(BIG)",`, 64) + `"x"]}`, want: "expanded entitlements exceed 65536 bytes"},
 		"escaped expansion budget": {targets: app(map[string]string{"BIG": strings.Repeat("<", 11<<10)}), entitlements: `{"a":"$(BIG)"}`, want: "expanded entitlements exceed 65536 bytes"},
 	} {
@@ -581,6 +619,112 @@ func TestArchiveManifestLeavesUnclearBundlesUnresolved(t *testing.T) {
 			wantBundles(t, m, want)
 		})
 	}
+}
+
+// An -alltargets row without PRODUCT_BUNDLE_IDENTIFIER may be any unused
+// target of that name, whose checked-in Info.plist may name another
+// identifier: it never produces a bundle. The embedded Widget.appex, whose
+// only same-named row is such a row, is unresolved, not none_declared.
+func TestArchiveJobIgnoresAnonymousAllTargetsRow(t *testing.T) {
+	files := archiveFixture()
+	delete(files, appIntermediates+"/App.app.xcent")
+	unused := func(dir string) map[string]string {
+		settings := target(dir, "Widget.appex", "", nil)
+		delete(settings, "PRODUCT_BUNDLE_IDENTIFIER")
+		return settings
+	}
+	result, m, err, _ := settingsJob(t, files, nil, func(dir string) []map[string]string {
+		return fixtureTargets(dir, nil)[:1]
+	}, func(dir string) []map[string]string {
+		return []map[string]string{target(dir, "App.app", "com.example.app", nil), target(dir, "Watch.app", "com.example.app.watchkitapp", nil), target(dir, "Lib.framework", "com.example.lib", nil), unused(dir)}
+	})
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("archive job failed: %+v %v", result, err)
+	}
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
+}
+
+// A reference in a selected, confined, well-formed entitlements plist that
+// the worker cannot expand exactly leaves its bundle unresolved, with a
+// bounded printable reason; the archive and the other bundles stand.
+func TestArchiveManifestLeavesUnexpandableReferencesUnresolved(t *testing.T) {
+	const prefix = `entitlements "checkout/App/App.entitlements": `
+	for name, tc := range map[string]struct {
+		entitlements string
+		targets      func(dir string) []map[string]string
+		want         string
+	}{
+		"undefined setting":  {entitlements: `{"keychain-access-groups":["$(NOT_A_SETTING)"]}`, want: `build setting NOT_A_SETTING in "$(NOT_A_SETTING)" is not defined`},
+		"operator":           {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER:rfc1034identifier)"]}`, want: "unsupported build setting reference"},
+		"nested reference":   {entitlements: `{"keychain-access-groups":["$($(PRODUCT_BUNDLE_IDENTIFIER))"]}`, want: "unsupported build setting reference"},
+		"bare dollar":        {entitlements: `{"keychain-access-groups":["$PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unsupported '$'"},
+		"unterminated":       {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unterminated"},
+		"unexpanded value":   {targets: app(map[string]string{"GROUP": "$(BASE).app"}), entitlements: `{"keychain-access-groups":["$(GROUP)"]}`, want: "build setting GROUP"},
+		"reference in a key": {entitlements: `{"$(PRODUCT_BUNDLE_IDENTIFIER)":true}`, want: "holds a build setting reference"},
+		"long and unicode":   {entitlements: `{"k":["é$(` + strings.Repeat("A", 5000) + `"]}`, want: "unterminated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, workspace := archiveWorkspace(t, settingsFixture(tc.entitlements))
+			targets := app(nil)
+			if tc.targets != nil {
+				targets = tc.targets
+			}
+			settings := &archiveBuildSettings{workspace: dir, scheme: targets(dir)}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.root.Close()
+			reason := m.Bundles[0].UnresolvedReason
+			if m.Bundles[0].Path != "Products/Applications/App.app" || !strings.HasPrefix(reason, prefix) || !strings.Contains(reason, tc.want) || !reasonPattern.MatchString(reason) {
+				t.Fatalf("%s reason %q, want %s…%s", m.Bundles[0].Path, reason, prefix, tc.want)
+			}
+			wantBundles(t, m, map[string][2]string{
+				fixtureApp:                               {EntitlementsUnresolved, reason},
+				fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+			})
+		})
+	}
+}
+
+// An .xcent is named for its product only: when an iOS and a watch
+// Widget.appex are both archived, one Widget.appex.xcent certifies neither.
+// The watch widget is resolved from its own target's row; the iOS widget,
+// which no row produces, is unresolved. The uniquely named app keeps its
+// .xcent.
+func TestArchiveManifestDoesNotAttributeXcentToSameNamedBundles(t *testing.T) {
+	files := archiveFixture()
+	watchWidget := fixtureApp + "/Watch/Watch.app/PlugIns/Widget.appex"
+	files[watchWidget+"/Info.plist"] = bundlePlist("com.example.app.watchkitapp.widget", "Widget", "XPC!", "1.4.0", "42")
+	files[watchWidget+"/Widget"] = archiveFile{machOBinary, 0755}
+	files[strings.TrimSuffix(appIntermediates, "/App.build")+"/Widget.build/Widget.appex.xcent"] = archiveFile{`{"com.apple.security.application-groups":["group.com.example.ios"]}`, 0644}
+	files["checkout/WatchWidget/Widget.entitlements"] = archiveFile{`{"com.apple.security.application-groups":["group.com.example.watch"]}`, 0644}
+	dir, workspace := archiveWorkspace(t, files)
+	checkout := dir + "/checkout"
+	targets := fixtureTargets(checkout, nil)
+	settings := &archiveBuildSettings{workspace: dir, scheme: []map[string]string{
+		targets[0], targets[2],
+		target(checkout, "Widget.appex", "com.example.app.watchkitapp.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "WatchWidget/Widget.entitlements"}),
+	}}
+	tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.root.Close()
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromXcent, `{"aps-environment":"production","com.apple.security.application-groups":["group.com.example"]}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+		watchWidget:                              {EntitlementsFromBuildSettings, `{"com.apple.security.application-groups":["group.com.example.watch"]}`},
+	})
 }
 
 // app is the fixture's targets in workspace dir, App's settings with
@@ -974,9 +1118,34 @@ func TestEntitlementsBudgetEdges(t *testing.T) {
 	}
 }
 
-// jsonPieces are string fragments encoding/json escapes, or not, in every
-// way it can.
-var jsonPieces = []string{"a", "é", "<", ">", "&", `"`, `\`, "\n", "\r", "\t", "\b", "\f", "\x00", "\x1f", "\x7f", "\u2028", "\u2029", "\xff", "\xe2\x80", "😀", " "}
+// jsonPieces are valid UTF-8 string fragments encoding/json escapes, or
+// not, in every way it can. Invalid UTF-8 never reaches expansion
+// (TestDecodersNormalizeInvalidUTF8).
+var jsonPieces = []string{"a", "é", "<", ">", "&", `"`, `\`, "\n", "\r", "\t", "\b", "\f", "\x00", "\x1f", "\x7f", "\u2028", "\u2029", "\ufffd", "😀", " "}
+
+// The decoders feeding expansion (build settings rows, the decoded
+// entitlements JSON) replace invalid UTF-8 with U+FFFD, so the exact-size
+// contract only meets valid UTF-8; a raw invalid byte, which Go releases
+// encode as \ufffd or as U+FFFD itself, is charged the larger.
+func TestDecodersNormalizeInvalidUTF8(t *testing.T) {
+	rows, err := parseBuildSettings([]byte("[{\"target\":\"T\",\"buildSettings\":{\"V\":\"a\xffb\xe2\x80\"}}]\n"))
+	if err != nil || rows[0]["V"] != "a\ufffdb\ufffd\ufffd" {
+		t.Fatalf("build settings %q %v", rows, err)
+	}
+	decoder := json.NewDecoder(strings.NewReader("{\"k\":\"a\xffb\"}"))
+	decoder.UseNumber()
+	var value map[string]any
+	if err := decoder.Decode(&value); err != nil || value["k"] != "a\ufffdb" {
+		t.Fatalf("entitlements %q %v", value, err)
+	}
+	encoded, err := json.Marshal("\xff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := jsonStringLen("\xff"); got != 6 || len(encoded)-2 > got {
+		t.Fatalf("jsonStringLen(\"\\xff\") = %d, encoded %s", got, encoded)
+	}
+}
 
 // Seeded property: jsonStringLen is the length of encoding/json's encoding
 // of a string, without its quotes.
@@ -1059,22 +1228,25 @@ func TestExpandEntitlementsChargeProperty(t *testing.T) {
 	}
 }
 
-// Seeded property over build settings rows (products, identifiers, empty
-// or absent identifiers, entitlements files that agree or differ, paths
-// the settings do not name exactly, duplicates, scheme and all-targets
-// tiers): resolving the root app never fails, and a resolved app requests
-// what every row producing it requests, from the scheme's rows when any
-// produce it, else from the all-targets rows; it is unresolved only when
-// no row produces it, a producing row names no file exactly, or producing
-// rows disagree.
+// Seeded property, its oracle built from explicit producer identities: each
+// case chooses who produces the root app (a scheme row with its
+// identifier, an -alltargets row with it, a scheme row without an
+// identifier, only an -alltargets row without one, or nobody), what each
+// producer's CODE_SIGN_ENTITLEMENTS names, and decoys that never produce
+// it (an unrelated same-named target, the identifier on another product,
+// an -alltargets row with the identifier when the scheme has a producer,
+// an anonymous -alltargets row of the same name), then asserts the sealed
+// resolution: never an error, the producers' request, unresolved when no
+// producer exists (a missing producer, an anonymous -alltargets row, an
+// anonymous scheme row of a shared name) with any failed query in the
+// reason.
 func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 	dir := t.TempDir()
 	checkout := dir + "/checkout"
 	if err := os.MkdirAll(checkout, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{"a": `{"k":"a"}`, "b": `{"k":"b"}`, "c": `{"k":"a"}`, "d": `{"g":"group.$(GROUP)"}`}
-	for name, content := range files {
+	for name, content := range map[string]string{"a": `{"k":"a"}`, "b": `{"k":"b"}`, "c": `{"k":"a"}`, "d": `{"g":"group.$(GROUP)"}`} {
 		writeFile(t, checkout+"/"+name+".entitlements", content)
 	}
 	workspace := openWorkspace(t, dir)
@@ -1083,105 +1255,137 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundle := SignableBundle{Path: "Products/Applications/App.app", BundleID: "com.example.app", PackageType: "APPL"}
-	r := rand.New(rand.NewPCG(261, 2))
-	row := func() map[string]string {
-		settings := map[string]string{
-			"FULL_PRODUCT_NAME": []string{"App.app", "App.app", "Other.app", "App.appex"}[r.IntN(4)],
-			"SRCROOT":           checkout,
-			"GROUP":             []string{"1", "2"}[r.IntN(2)],
-		}
-		if id := []string{"com.example.app", "com.example.app", "com.example.other", "", "absent"}[r.IntN(5)]; id != "absent" {
+	const (
+		schemeExact = iota
+		allExact
+		schemeAnonymous
+		allAnonymous
+		missing
+	)
+	// A producer's CODE_SIGN_ENTITLEMENTS choice: its value, and what it
+	// requests (canonical JSON) or, when it names no file exactly, the
+	// unresolved reason.
+	type choice struct{ name, request, reason string }
+	choices := []choice{
+		{"", `{}`, ""},
+		{"a.entitlements", `{"k":"a"}`, ""},
+		{checkout + "/b.entitlements", `{"k":"b"}`, ""},
+		{"c.entitlements", `{"k":"a"}`, ""},
+		{"d.entitlements", `{"g":"group.1"}`, ""},
+		{"$(SRCROOT)/a.entitlements", "", "CODE_SIGN_ENTITLEMENTS of the producing target is not expanded"},
+		{"a.entitlements", "", "the producing target has no absolute SRCROOT"},
+	}
+	row := func(product, id string, c choice) map[string]string {
+		settings := map[string]string{"FULL_PRODUCT_NAME": product, "SRCROOT": checkout, "GROUP": "1"}
+		if id != "absent" {
 			settings["PRODUCT_BUNDLE_IDENTIFIER"] = id
 		}
-		if name := []string{"", "a.entitlements", checkout + "/b.entitlements", "c.entitlements", "d.entitlements", "$(SRCROOT)/a.entitlements"}[r.IntN(6)]; name != "" {
-			settings["CODE_SIGN_ENTITLEMENTS"] = name
+		if c.name != "" {
+			settings["CODE_SIGN_ENTITLEMENTS"] = c.name
 		}
-		if r.IntN(15) == 0 {
+		if c.reason == "the producing target has no absolute SRCROOT" {
 			settings["SRCROOT"] = "checkout"
 		}
 		return settings
 	}
-	rows := func(max int) []map[string]string {
-		out := make([]map[string]string, r.IntN(max+1))
-		for i := range out {
-			out[i] = row()
-			if i > 0 && r.IntN(5) == 0 {
-				out[i] = maps.Clone(out[r.IntN(i)])
-			}
+	decoy := choices[2]
+	r := rand.New(rand.NewPCG(261, 2))
+	counts := map[string]int{}
+	for i := range 600 {
+		producer := r.IntN(5)
+		shared := r.IntN(4) == 0
+		var failures []string
+		if r.IntN(4) == 0 {
+			failures = []string{"project settings query failed (exit 65)"}
 		}
-		return out
-	}
-	// request is what one producing row requests: its canonical
-	// entitlements, or false when its settings name no file exactly.
-	request := func(settings map[string]string) (string, bool) {
-		name, ok := settings["CODE_SIGN_ENTITLEMENTS"]
-		if !ok {
-			return "{}", true
-		}
-		if strings.Contains(name, "$") || (!filepath.IsAbs(name) && !filepath.IsAbs(settings["SRCROOT"])) {
-			return "", false
-		}
-		content := files[strings.TrimSuffix(filepath.Base(name), ".entitlements")]
-		return strings.ReplaceAll(content, "$(GROUP)", settings["GROUP"]), true
-	}
-	producing := func(rows []map[string]string) []map[string]string {
-		var exact, anonymous []map[string]string
-		for _, settings := range rows {
-			if settings["FULL_PRODUCT_NAME"] != "App.app" {
-				continue
-			}
-			switch settings["PRODUCT_BUNDLE_IDENTIFIER"] {
-			case bundle.BundleID:
-				exact = append(exact, settings)
-			case "":
-				if !slices.ContainsFunc(anonymous, func(other map[string]string) bool { return reflect.DeepEqual(other, settings) }) {
-					anonymous = append(anonymous, settings)
+		var scheme, all []map[string]string
+		var produced []choice
+		switch producer {
+		case schemeExact, allExact:
+			for range 1 + r.IntN(2) {
+				c := choices[r.IntN(len(choices))]
+				produced = append(produced, c)
+				if producer == schemeExact {
+					scheme = append(scheme, row("App.app", "com.example.app", c))
+				} else {
+					all = append(all, row("App.app", "com.example.app", c))
 				}
 			}
+			if producer == schemeExact && r.IntN(2) == 0 {
+				all = append(all, row("App.app", "com.example.app", decoy))
+			}
+		case schemeAnonymous:
+			c := choices[r.IntN(len(choices))]
+			produced = append(produced, c)
+			scheme = append(scheme, row("App.app", []string{"", "absent"}[r.IntN(2)], c))
+		case allAnonymous:
+			all = append(all, row("App.app", []string{"", "absent"}[r.IntN(2)], choices[r.IntN(len(choices))]))
 		}
-		if len(exact) == 0 && len(anonymous) == 1 {
-			return anonymous
+		if r.IntN(2) == 0 {
+			scheme = append(scheme, row("App.app", "com.example.other", decoy))
 		}
-		return exact
-	}
-	reasons := []string{noTarget, "producing targets request different entitlements", "CODE_SIGN_ENTITLEMENTS of the producing target is not expanded", "the producing target has no absolute SRCROOT"}
-	counts := map[string]int{}
-	for i := range 400 {
-		settings := &archiveBuildSettings{workspace: dir, scheme: rows(3), all: rows(4)}
-		got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, jsonPlists)
+		if r.IntN(2) == 0 {
+			all = append(all, row("App.app", "com.example.other", decoy))
+		}
+		if r.IntN(2) == 0 {
+			scheme = append(scheme, row("Other.app", "com.example.app", decoy))
+		}
+		if r.IntN(2) == 0 {
+			all = append(all, row("App.appex", "", decoy))
+		}
+		if producer != allAnonymous && r.IntN(2) == 0 {
+			all = append(all, row("App.app", "", decoy))
+		}
+		r.Shuffle(len(scheme), func(i, j int) { scheme[i], scheme[j] = scheme[j], scheme[i] })
+		r.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+		if producer == schemeAnonymous && shared {
+			produced = nil
+		}
+
+		settings := &archiveBuildSettings{workspace: dir, scheme: scheme, all: all, failures: failures}
+		got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, shared, jsonPlists)
 		if err != nil {
-			t.Fatalf("case %d: resolution failed the archive: %v\nscheme %v\nall %v", i, err, settings.scheme, settings.all)
+			t.Fatalf("case %d: resolution failed the archive: %v", i, err)
 		}
 		counts[got.source]++
-		producers := producing(settings.scheme)
-		if len(producers) == 0 {
-			producers = producing(settings.all)
+		fail := func(want string) {
+			t.Fatalf("case %d (producer %d, shared %v, produced %+v): got %s %s (%s), want %s\nscheme %v\nall %v", i, producer, shared, produced, got.source, got.request.canonical, got.reason, want, scheme, all)
 		}
-		requests := map[string]bool{}
-		exact := len(producers) > 0
-		declared := false
-		for _, settings := range producers {
-			req, ok := request(settings)
-			exact = exact && ok
-			if ok {
-				requested, _ := canonical(t, req)
-				requests[string(requested)] = true
-			}
-			_, named := settings["CODE_SIGN_ENTITLEMENTS"]
-			declared = declared || named
-		}
-		if got.source == EntitlementsUnresolved {
-			if !slices.Contains(reasons, got.reason) || (exact && len(requests) == 1) {
-				t.Fatalf("case %d: unresolved (%s), producing rows %v", i, got.reason, producers)
+		if len(produced) == 0 {
+			if want := strings.Join(append([]string{noTarget}, failures...), "; "); got.source != EntitlementsUnresolved || got.reason != want {
+				fail("unresolved: " + want)
 			}
 			continue
 		}
-		wantSource := EntitlementsNoneDeclared
-		if declared {
-			wantSource = EntitlementsFromBuildSettings
+		var reasons []string
+		requests := map[string]bool{}
+		declared := false
+		for _, c := range produced {
+			if c.reason != "" {
+				reasons = append(reasons, c.reason)
+				continue
+			}
+			requested, _ := canonical(t, c.request)
+			requests[string(requested)] = true
+			declared = declared || c.name != ""
 		}
-		if !exact || len(requests) != 1 || !requests[string(got.request.canonical)] || got.source != wantSource {
-			t.Fatalf("case %d: resolved %s from %s, producing rows %v requesting %v", i, got.request.canonical, got.source, producers, requests)
+		switch {
+		case len(reasons) > 0:
+			if got.source != EntitlementsUnresolved || !slices.Contains(reasons, got.reason) {
+				fail(fmt.Sprintf("unresolved: one of %q", reasons))
+			}
+		case len(requests) > 1:
+			if got.source != EntitlementsUnresolved || got.reason != "producing targets request different entitlements" {
+				fail("unresolved: different entitlements")
+			}
+		default:
+			want := EntitlementsNoneDeclared
+			if declared {
+				want = EntitlementsFromBuildSettings
+			}
+			if got.source != want || !requests[string(got.request.canonical)] {
+				fail(fmt.Sprintf("%s %v", want, requests))
+			}
 		}
 	}
 	if counts[EntitlementsUnresolved] == 0 || counts[EntitlementsFromBuildSettings] == 0 || counts[EntitlementsNoneDeclared] == 0 {
