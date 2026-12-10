@@ -31,9 +31,16 @@ var machOMagics = [][]byte{
 // bundle extension it holds.
 var signableContainers = map[string]string{"PlugIns": ".appex", "Extensions": ".appex", "Frameworks": ".framework", "Watch": ".app"}
 
-// requestedEntitlements is the canonical entitlements JSON a bundle's build
-// requested, by bundle directory name (see archiveEntitlements).
-type requestedEntitlements map[string]json.RawMessage
+// entitlementsRequest is the entitlements a bundle's build requested: their
+// canonical JSON (canonicalEntitlements) and its SHA-256, computed once.
+type entitlementsRequest struct {
+	canonical json.RawMessage
+	digest    string
+}
+
+// requestedEntitlements is each .xcent's request, by bundle directory name
+// (see archiveEntitlements).
+type requestedEntitlements map[string]entitlementsRequest
 
 // isMachO reports whether a scanned regular file starts with a Mach-O magic.
 func (t *archiveTree) isMachO(n archiveNode) (bool, error) {

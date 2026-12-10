@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -137,7 +136,7 @@ var fixtureLimits = archiveLimits{entries: maxArchiveEntries, bytes: 1 << 30}
 // it and returns the tar bytes and the encoded manifest.
 func sealWorkspace(t *testing.T, workspace *os.File, release model.ReleaseRequest) ([]byte, SigningManifest, []byte, error) {
 	t.Helper()
-	tree, m, err := archiveManifest(context.Background(), workspace, release, jsonPlists, fixtureLimits, nil)
+	tree, m, err := archiveManifest(context.Background(), workspace, release, jsonPlists, fixtureLimits, fixtureSettings())
 	if err != nil {
 		return nil, m, nil, err
 	}
@@ -376,7 +375,7 @@ func TestArchiveManifestRefusesUnsignableArchives(t *testing.T) {
 			if tc.limits != nil {
 				limits = *tc.limits
 			}
-			tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, limits, nil)
+			tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, limits, fixtureSettings())
 			if err == nil {
 				tree.root.Close()
 			}
@@ -403,7 +402,7 @@ func caseInsensitive(t *testing.T, dir string) bool {
 // between scanning and sealing refuses the seal.
 func TestSealArchiveRefusesOverBudgetAndChangedFiles(t *testing.T) {
 	dir, workspace := archiveWorkspace(t, archiveFixture())
-	tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, nil)
+	tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, fixtureSettings())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,13 +481,18 @@ func archiveTemplateJob(t *testing.T) model.Job {
 }
 
 // archiveHook plays xcodebuild archive: it writes files into the archive
-// command's workspace and records the command. It answers the build settings
-// query that follows with the App target's settings (no
+// command's workspace and records the command. It answers the scheme build
+// settings query that follows with the App target's settings and the
+// all-targets query with every fixture target's (fixtureTargets; none with
 // CODE_SIGN_ENTITLEMENTS).
 func archiveHook(t *testing.T, files map[string]archiveFile, archive *Command) func(context.Context, Command, io.Writer, io.Writer) (bool, ProcessResult, error) {
 	return func(_ context.Context, c Command, out, _ io.Writer) (bool, ProcessResult, error) {
 		if slices.Contains(c.Args, "-showBuildSettings") {
-			fmt.Fprintf(out, "Resolve Package Graph\n\n[{\"action\":\"build\",\"target\":\"App\",\"buildSettings\":{\"FULL_PRODUCT_NAME\":\"App.app\",\"SRCROOT\":%q}}]\n", c.Dir)
+			rows := fixtureTargets(c.Dir, nil)
+			if !slices.Contains(c.Args, "-alltargets") {
+				rows = rows[:1]
+			}
+			writeBuildSettings(t, out, rows)
 			return true, ProcessResult{CleanupOK: true}, nil
 		}
 		if !slices.Contains(c.Args, "archive") {
@@ -536,7 +540,7 @@ func TestArchiveJobExportsSealedArchiveAndSigningManifest(t *testing.T) {
 	runner.hook = archiveHook(t, files, &archive)
 	engine := archiveEngine(t, runner)
 	job := archiveTemplateJob(t)
-	source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig})
+	source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig, "App.xcodeproj/project.pbxproj": ""})
 	result, err := engine.Execute(context.Background(), job, source, bytes.NewReader(data), nil, nil)
 	if err != nil || result.State != model.Succeeded || !result.CleanupOK {
 		t.Fatalf("archive job failed: %+v %v", result, err)
@@ -603,7 +607,7 @@ func TestArchiveJobWithoutSignableArchiveFails(t *testing.T) {
 			runner := &fakeRunner{}
 			runner.hook = archiveHook(t, tc.files, &archive)
 			engine := archiveEngine(t, runner)
-			source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig})
+			source, data := checkoutFixture(t, map[string]string{".macserve.json": archiveConfig, "App.xcodeproj/project.pbxproj": ""})
 			result, err := engine.Execute(context.Background(), archiveTemplateJob(t), source, bytes.NewReader(data), nil, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || result.State != model.Failed || !result.CleanupOK {
 				t.Fatalf("archive job without a signable archive: %+v %v", result, err)

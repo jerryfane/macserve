@@ -43,9 +43,6 @@ type execution struct {
 	// archiveSealed records that archiveEvidence wrote an ios_archive job's
 	// sealed archive and signing manifest into the protected evidence root.
 	archiveSealed bool
-	// archiveSettings is an ios_archive job's archive build settings,
-	// queried as the job right after its archive (queryArchiveSettings).
-	archiveSettings *archiveBuildSettings
 	// productsSealed records that exportTestProducts wrote a
 	// build-for-testing job's test-products.tar into the protected evidence
 	// root.
@@ -302,6 +299,10 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	// failures (which accumulate in returned), so the final decision combines
 	// them once and sets InfraRetry only when no independent failure occurred.
 	var runErr error
+	// archiveSettings is an ios_archive job's build settings, queried as
+	// the job right after its archive (queryArchiveSettings) for its
+	// archive evidence.
+	var archiveSettings *archiveBuildSettings
 	defer func() {
 		finalCtx, finalCancel := context.WithTimeout(context.Background(), e.options.CleanupTimeout)
 		defer func() { finalCancel() }()
@@ -358,7 +359,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 				if job.Request.BuildForTesting {
 					artifactErr = x.exportTestProducts(archiveCtx)
 				} else {
-					artifactErr = x.archiveEvidence(archiveCtx)
+					artifactErr = x.archiveEvidence(archiveCtx, archiveSettings)
 				}
 				returned = errors.Join(returned, artifactErr)
 				uncharge(time.Since(start))
@@ -645,7 +646,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	}
 	x.runOrdinaryExit, runErr = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), runStdout, runStderr, x.runEnvironment()...)
 	if runErr == nil && job.Request.Kind == model.IOSArchive {
-		returned = errors.Join(returned, x.queryArchiveSettings(ctx))
+		var settingsErr error
+		archiveSettings, settingsErr = x.queryArchiveSettings(ctx)
+		returned = errors.Join(returned, settingsErr)
 	}
 	if err := stopWatch(); err != nil {
 		// A discovery listing whose cleanup failed or that found
