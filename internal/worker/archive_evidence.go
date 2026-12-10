@@ -205,16 +205,16 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 	}
 	defer dir.Close()
 	err := walkDescriptors(ctx, dir, device, maxIntermediateRun, unix.Fstatat, func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
-		kind := stat.Mode & unix.S_IFMT
+		mode := stat.Mode & unix.S_IFMT
 		bundle, isXcent := strings.CutSuffix(name, ".xcent")
 		if !isXcent || !names[bundle] || !slices.Contains(strings.Split(path.Dir(rel), "/"), "Release-iphoneos") {
-			return kind == unix.S_IFDIR, nil
+			return mode == unix.S_IFDIR, nil
 		}
-		if kind != unix.S_IFREG || uint64(stat.Nlink) != 1 {
-			return false, archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))
+		if mode != unix.S_IFREG || uint64(stat.Nlink) != 1 {
+			return false, archiveRefusal("entitlements %s are not a singly linked regular file (mode %o)", strconv.Quote(rel), mode)
 		}
 		if stat.Size > maxInfoPlistBytes {
-			return false, archiveRefusal("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
+			return false, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
 		}
 		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
@@ -245,26 +245,39 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 // readCheckoutPlist reads and decodes an opened kind plist (entitlements,
 // Info.plist) at rel: still a singly linked regular file on the workspace device (and, when
 // ino is non-zero, the inode the caller listed) of at most maxInfoPlistBytes.
+// Diagnostics name the file by kind. A checkout file (ino zero) that is
+// special, oversized or does not decode is unprovenFile: it proves
+// nothing; a hard link, another device or a changed inode is a refusal.
 func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, ino uint64, kind string, decode PlistDecoder) ([]byte, error) {
 	var opened unix.Stat_t
 	if err := fstatFD(int(file.Fd()), &opened); err != nil {
 		return nil, err
 	}
-	if opened.Mode&unix.S_IFMT != unix.S_IFREG || ino != 0 && uint64(opened.Ino) != ino || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {
-		if ino == 0 {
-			return nil, archiveRefusal("entitlements %s are not a singly linked regular file", strconv.Quote(rel))
+	mode := opened.Mode & unix.S_IFMT
+	if mode != unix.S_IFREG || ino != 0 && uint64(opened.Ino) != ino || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {
+		switch {
+		case ino != 0:
+			return nil, archiveRefusal("%s %s changed while reading", kind, strconv.Quote(rel))
+		case mode == unix.S_IFREG:
+			return nil, archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))
 		}
-		return nil, archiveRefusal("%s %s changed while reading", kind, strconv.Quote(rel))
+		return nil, unprovenf("%s %s are not a singly linked regular file (mode %o)", kind, strconv.Quote(rel), mode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxInfoPlistBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > maxInfoPlistBytes {
-		return nil, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
+		if ino != 0 {
+			return nil, archiveRefusal("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
+		}
+		return nil, unprovenf("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
 	}
 	decoded, err := decode(ctx, raw)
 	if err != nil {
+		if ino == 0 && ctx.Err() == nil {
+			return nil, unprovenf("%s %s: decode: %w", kind, strconv.Quote(rel), err)
+		}
 		return nil, fmt.Errorf("decode %s: %w", strconv.Quote(rel), err)
 	}
 	return decoded, nil
