@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -50,10 +51,10 @@ func fixtureTargets(dir string, extra map[string]string) []map[string]string {
 	}
 }
 
-// fixtureSettings are build settings for archiveFixture whose targets
-// request no entitlements but by .xcent.
+// fixtureSettings are build settings for archiveFixture whose scheme rows
+// produce App, Widget and Watch, requesting no entitlements, and no Lib.
 func fixtureSettings() *archiveBuildSettings {
-	return &archiveBuildSettings{rows: fixtureTargets("/nonexistent/checkout", nil)}
+	return &archiveBuildSettings{scheme: fixtureTargets("/nonexistent/checkout", nil)}
 }
 
 // settingsJob runs an archive template job on a checkout with files (and
@@ -124,20 +125,35 @@ func writeBuildSettings(t *testing.T, out io.Writer, rows []map[string]string) {
 	fmt.Fprintf(out, "Command line invocation:\n    xcodebuild -showBuildSettings\n\nResolve Package Graph\n\n%s\n", data)
 }
 
-// wantEntitlements fails unless each bundle of m (by its workspace path) requests the
-// entitlements want gives it.
-func wantEntitlements(t *testing.T, m SigningManifest, want map[string]string) {
+// wantBundles fails unless each bundle of m (by its workspace path) records
+// the entitlements source want gives it ([0]) and, resolved, requests the
+// entitlements [1], or, unresolved, requests none for the reason [1].
+func wantBundles(t *testing.T, m SigningManifest, want map[string][2]string) {
 	t.Helper()
 	if len(m.Bundles) != len(want) {
 		t.Fatalf("bundles %+v, want %d", m.Bundles, len(want))
 	}
 	for _, bundle := range m.Bundles {
-		requested, digest := canonical(t, want[profiles.ArchivePath+"/"+bundle.Path])
-		if !bytes.Equal(bundle.Entitlements, requested) || bundle.EntitlementsSHA256 != digest {
+		w, ok := want[profiles.ArchivePath+"/"+bundle.Path]
+		if !ok || bundle.EntitlementsSource != w[0] {
+			t.Fatalf("%s entitlements source %q, want %q", bundle.Path, bundle.EntitlementsSource, w[0])
+		}
+		if w[0] == EntitlementsUnresolved {
+			if bundle.UnresolvedReason != w[1] || bundle.Entitlements != nil || bundle.EntitlementsSHA256 != "" {
+				t.Fatalf("unresolved %s requests %s (%s), want none for %q", bundle.Path, bundle.Entitlements, bundle.UnresolvedReason, w[1])
+			}
+			continue
+		}
+		requested, digest := canonical(t, w[1])
+		if !bytes.Equal(bundle.Entitlements, requested) || bundle.EntitlementsSHA256 != digest || bundle.UnresolvedReason != "" {
 			t.Fatalf("%s requests %s, want %s", bundle.Path, bundle.Entitlements, requested)
 		}
 	}
 }
+
+// noTarget is the reason a bundle no build settings row produces is
+// unresolved.
+const noTarget = "no producing target in build settings"
 
 // Xcode's unsigned archive (CODE_SIGNING_ALLOWED=NO) writes no .xcent, so an
 // archive job reads each target's CODE_SIGN_ENTITLEMENTS from the checkout.
@@ -170,11 +186,11 @@ func TestArchiveJobRequestsCodeSignEntitlementsWithoutXcent(t *testing.T) {
 	if err != nil || result.State != model.Succeeded {
 		t.Fatalf("archive job failed: %+v %v", result, err)
 	}
-	wantEntitlements(t, m, map[string]string{
-		fixtureApp:                               notedRequested,
-		fixtureApp + "/PlugIns/Widget.appex":     `{"com.apple.security.application-groups":["group.com.example"]}`,
-		fixtureApp + "/Frameworks/Lib.framework": `{}`,
-		fixtureApp + "/Watch/Watch.app":          `{}`,
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromBuildSettings, notedRequested},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsFromBuildSettings, `{"com.apple.security.application-groups":["group.com.example"]}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
 	})
 	if len(queries) != 2 {
 		t.Fatalf("%d build settings queries", len(queries))
@@ -213,28 +229,117 @@ func TestArchiveJobMatchesSameNamedExtensionsByBundleIdentifier(t *testing.T) {
 	if err != nil || result.State != model.Succeeded {
 		t.Fatalf("archive job failed: %+v %v", result, err)
 	}
-	wantEntitlements(t, m, map[string]string{
-		fixtureApp:                               `{}`,
-		fixtureApp + "/PlugIns/Widget.appex":     `{}`,
-		fixtureApp + "/Frameworks/Lib.framework": `{}`,
-		fixtureApp + "/Watch/Watch.app":          `{}`,
-		appShare:                                 `{"com.apple.security.application-groups":["group.com.example.share"]}`,
-		watchShare:                               `{"com.apple.security.application-groups":["group.com.example.watch"]}`,
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+		appShare:                                 {EntitlementsFromBuildSettings, `{"com.apple.security.application-groups":["group.com.example.share"]}`},
+		watchShare:                               {EntitlementsFromBuildSettings, `{"com.apple.security.application-groups":["group.com.example.watch"]}`},
 	})
 }
 
-// An app or app extension with no .xcent and no target in either query
-// fails the archive job: nothing says what entitlements its build
-// requested, so it is never sealed as requesting none.
-func TestArchiveJobRefusesBundleWithoutTarget(t *testing.T) {
+// An app extension embedded from a project neither query lists (no .xcent,
+// no row producing it) does not fail the archive job: it is sealed as
+// unresolved, requesting nothing, and the signer refuses it.
+func TestArchiveJobRecordsBundleWithoutTargetUnresolved(t *testing.T) {
 	files := archiveFixture()
 	delete(files, appIntermediates+"/App.app.xcent")
-	targets := func(dir string) []map[string]string {
-		return slices.DeleteFunc(fixtureTargets(dir, nil), func(s map[string]string) bool { return s["FULL_PRODUCT_NAME"] == "Widget.appex" })
+	result, m, err, _ := settingsJob(t, files, nil, func(dir string) []map[string]string {
+		return fixtureTargets(dir, nil)[:1]
+	}, func(dir string) []map[string]string {
+		return []map[string]string{target(dir, "App.app", "com.example.app", nil), target(dir, "Watch.app", "com.example.app.watchkitapp", nil), target(dir, "Lib.framework", "com.example.lib", nil)}
+	})
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("archive job with an extension from an unlisted project failed: %+v %v", result, err)
 	}
-	result, _, err, _ := settingsJob(t, files, nil, targets, targets)
-	if err == nil || !strings.Contains(err.Error(), `"Products/Applications/App.app/PlugIns/Widget.appex" (com.example.app.widget) has no .xcent and no build settings target`) || result.State != model.Failed {
-		t.Fatalf("archive job with an unknown extension: %+v %v", result, err)
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
+}
+
+// An app whose Info.plist is checked in with a literal CFBundleIdentifier
+// has a target without PRODUCT_BUNDLE_IDENTIFIER: being its product's one
+// such target, it produces the app, which requests no entitlements.
+func TestArchiveJobMatchesTargetWithLiteralInfoPlist(t *testing.T) {
+	files := archiveFixture()
+	delete(files, appIntermediates+"/App.app.xcent")
+	literal := func(dir string) map[string]string {
+		settings := target(dir, "App.app", "", nil)
+		delete(settings, "PRODUCT_BUNDLE_IDENTIFIER")
+		return settings
+	}
+	result, m, err, _ := settingsJob(t, files, nil, func(dir string) []map[string]string {
+		return []map[string]string{literal(dir)}
+	}, func(dir string) []map[string]string {
+		return append(fixtureTargets(dir, nil)[1:], literal(dir), target(dir, "Lib.framework", "com.example.lib", nil))
+	})
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("archive job with a literal Info.plist failed: %+v %v", result, err)
+	}
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
+}
+
+// The scheme's rows win: the archived ReleaseApp target's row resolves the
+// app although -alltargets also lists LegacyApp, another product under the
+// same identifier, and another App.app target requesting other
+// entitlements. Neither is evidence against the scheme's producer.
+func TestArchiveJobPrefersSchemeRows(t *testing.T) {
+	files := archiveFixture()
+	delete(files, appIntermediates+"/App.app.xcent")
+	release := func(dir string) map[string]string {
+		return target(dir, "App.app", "com.example.app", map[string]string{"CODE_SIGN_ENTITLEMENTS": "App/App.entitlements"})
+	}
+	result, m, err, _ := settingsJob(t, files, map[string]string{
+		"App/App.entitlements":    notedEntitlements,
+		"Legacy/App.entitlements": `{"aps-environment":"development"}`,
+	}, func(dir string) []map[string]string {
+		return []map[string]string{release(dir)}
+	}, func(dir string) []map[string]string {
+		return append(fixtureTargets(dir, nil)[1:],
+			target(dir, "Legacy.app", "com.example.app", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Legacy/App.entitlements"}),
+			target(dir, "App.app", "com.example.app", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Legacy/App.entitlements"}),
+			target(dir, "Lib.framework", "com.example.lib", nil))
+	})
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("archive job with a legacy target failed: %+v %v", result, err)
+	}
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromBuildSettings, notedRequested},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
+}
+
+// The -alltargets query names its project after the recipe's placeholders
+// are substituted: a checkout directory literally named ${JOB_ID} is
+// queried by that name, not by the job's ID.
+func TestArchiveJobQueriesProjectPathLiterally(t *testing.T) {
+	files := archiveFixture()
+	project := func(dir string) string { return dir + "/${JOB_ID}/App.xcodeproj" }
+	scheme := func(dir string) []map[string]string {
+		return []map[string]string{target(dir, "App.app", "com.example.app", map[string]string{"PROJECT_FILE_PATH": project(dir)})}
+	}
+	result, _, err, queries := settingsJob(t, files, map[string]string{"${JOB_ID}/App.xcodeproj/project.pbxproj": "// !$*UTF8*$!\n"}, scheme, func(dir string) []map[string]string {
+		return append(scheme(dir), fixtureTargets(dir, nil)[1:]...)
+	})
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("archive job failed: %+v %v", result, err)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("%d build settings queries", len(queries))
+	}
+	if i := slices.Index(queries[1].Args, "-project"); i < 0 || i+1 == len(queries[1].Args) || queries[1].Args[i+1] != project(queries[1].Dir) {
+		t.Fatalf("all-targets query %q, want -project %s", queries[1].Args, project(queries[1].Dir))
 	}
 }
 
@@ -307,54 +412,45 @@ func appEntitlements(overrides map[string]string) map[string]string {
 	return settings
 }
 
-func manifestEntitlements(t *testing.T, m SigningManifest, name string) json.RawMessage {
-	t.Helper()
-	for _, bundle := range m.Bundles {
-		if filepath.Base(bundle.Path) == name {
-			return bundle.Entitlements
-		}
-	}
-	t.Fatalf("no bundle %s", name)
-	return nil
-}
-
 // The build settings' entitlements are expanded per target, a target
 // without CODE_SIGN_ENTITLEMENTS requests none, and an .xcent, when Xcode
 // wrote one, wins.
 func TestArchiveManifestReadsBuildSettingsEntitlements(t *testing.T) {
 	dir, workspace := archiveWorkspace(t, settingsFixture(notedEntitlements))
-	settings := &archiveBuildSettings{workspace: dir, rows: fixtureTargets(dir+"/checkout", appEntitlements(nil))}
+	settings := &archiveBuildSettings{workspace: dir, scheme: fixtureTargets(dir+"/checkout", appEntitlements(nil))}
 	tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tree.root.Close()
-	if want, _ := canonical(t, notedRequested); !bytes.Equal(manifestEntitlements(t, m, "App.app"), want) {
-		t.Fatalf("App.app requests %s", manifestEntitlements(t, m, "App.app"))
-	}
-	if none, _ := canonical(t, `{}`); !bytes.Equal(manifestEntitlements(t, m, "Widget.appex"), none) {
-		t.Fatalf("Widget.appex requests %s", manifestEntitlements(t, m, "Widget.appex"))
-	}
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromBuildSettings, notedRequested},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
 
 	files := archiveFixture()
 	files["checkout/App/App.entitlements"] = archiveFile{notedEntitlements, 0644}
 	dir, workspace = archiveWorkspace(t, files)
-	settings = &archiveBuildSettings{workspace: dir, rows: fixtureTargets(dir+"/checkout", appEntitlements(nil))}
+	settings = &archiveBuildSettings{workspace: dir, scheme: fixtureTargets(dir+"/checkout", appEntitlements(nil))}
 	tree, m, err = archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tree.root.Close()
-	if want, _ := canonical(t, `{"aps-environment":"production","com.apple.security.application-groups":["group.com.example"]}`); !bytes.Equal(manifestEntitlements(t, m, "App.app"), want) {
-		t.Fatalf("App.app with an .xcent requests %s", manifestEntitlements(t, m, "App.app"))
-	}
+	wantBundles(t, m, map[string][2]string{
+		fixtureApp:                               {EntitlementsFromXcent, `{"aps-environment":"production","com.apple.security.application-groups":["group.com.example"]}`},
+		fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+	})
 }
 
 // Entitlements outside the checkout or reached through a symlink, a file
-// that is not a singly linked regular file, a reference the worker cannot
-// expand exactly or whose expansion passes the size limit, an app no target
-// produces, a target building another product under the bundle's
-// identifier and targets that disagree all refuse the archive.
+// that is not a singly linked regular file of at most 1 MiB, a reference
+// in the selected file the worker cannot expand exactly and an expansion
+// past 64 KiB fail the archive: these are not resolution questions.
 func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 	for name, tc := range map[string]struct {
 		entitlements string
@@ -402,28 +498,16 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, want: "not a singly linked regular file"},
-		"directory":          {targets: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": "App"}), want: "not a singly linked regular file"},
-		"oversized":          {entitlements: `{"k":"` + strings.Repeat("a", maxInfoPlistBytes) + `"}`, want: "exceed"},
-		"not an object":      {entitlements: `["a"]`, want: "not a JSON object"},
-		"undefined setting":  {entitlements: `{"keychain-access-groups":["$(NOT_A_SETTING)"]}`, want: "NOT_A_SETTING in"},
-		"operator":           {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER:rfc1034identifier)"]}`, want: "unsupported build setting reference"},
-		"nested reference":   {entitlements: `{"keychain-access-groups":["$($(PRODUCT_BUNDLE_IDENTIFIER))"]}`, want: "unsupported build setting reference"},
-		"bare dollar":        {entitlements: `{"keychain-access-groups":["$PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unsupported '$'"},
-		"unterminated":       {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unterminated"},
-		"unexpanded value":   {targets: app(map[string]string{"GROUP": "$(BASE).app"}), entitlements: `{"keychain-access-groups":["$(GROUP)"]}`, want: "is not expanded"},
-		"reference in a key": {entitlements: `{"$(PRODUCT_BUNDLE_IDENTIFIER)":true}`, want: "holds a build setting reference"},
-		"unexpanded path":    {targets: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": "$(SRCROOT)/App/App.entitlements"}), want: "is not expanded"},
-		"relative SRCROOT":   {targets: app(map[string]string{"SRCROOT": "checkout"}), want: "no absolute SRCROOT"},
-		"no root app target": {targets: func(dir string) []map[string]string {
-			return app(nil)(dir)[1:]
-		}, want: `\"Products/Applications/App.app\" (com.example.app) has no .xcent and no build settings target`},
-		"no extension target": {targets: func(dir string) []map[string]string {
-			return slices.Delete(app(nil)(dir), 1, 2)
-		}, want: `\"Products/Applications/App.app/PlugIns/Widget.appex\" (com.example.app.widget) has no .xcent`},
-		"identifier of another product": {targets: app(map[string]string{"FULL_PRODUCT_NAME": "Other.app"}), want: `com.example.app builds \"Other.app\", not \"Products/Applications/App.app\"`},
-		"conflicting targets": {targets: func(dir string) []map[string]string {
-			return append(app(nil)(dir), app(map[string]string{"CODE_SIGN_ENTITLEMENTS": ""})(dir)[0])
-		}, want: `conflicting entitlements for \"Products/Applications/App.app\"`},
+		"directory":                {targets: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": "App"}), want: "not a singly linked regular file"},
+		"oversized":                {entitlements: `{"k":"` + strings.Repeat("a", maxInfoPlistBytes) + `"}`, want: "exceed"},
+		"not an object":            {entitlements: `["a"]`, want: "not a JSON object"},
+		"undefined setting":        {entitlements: `{"keychain-access-groups":["$(NOT_A_SETTING)"]}`, want: "NOT_A_SETTING in"},
+		"operator":                 {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER:rfc1034identifier)"]}`, want: "unsupported build setting reference"},
+		"nested reference":         {entitlements: `{"keychain-access-groups":["$($(PRODUCT_BUNDLE_IDENTIFIER))"]}`, want: "unsupported build setting reference"},
+		"bare dollar":              {entitlements: `{"keychain-access-groups":["$PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unsupported '$'"},
+		"unterminated":             {entitlements: `{"keychain-access-groups":["$(PRODUCT_BUNDLE_IDENTIFIER"]}`, want: "unterminated"},
+		"unexpanded value":         {targets: app(map[string]string{"GROUP": "$(BASE).app"}), entitlements: `{"keychain-access-groups":["$(GROUP)"]}`, want: "is not expanded"},
+		"reference in a key":       {entitlements: `{"$(PRODUCT_BUNDLE_IDENTIFIER)":true}`, want: "holds a build setting reference"},
 		"expansion budget":         {targets: app(map[string]string{"BIG": strings.Repeat("a", 1<<10)}), entitlements: `{"keychain-access-groups":[` + strings.Repeat(`"$(BIG)",`, 64) + `"x"]}`, want: "expanded entitlements exceed 65536 bytes"},
 		"escaped expansion budget": {targets: app(map[string]string{"BIG": strings.Repeat("<", 11<<10)}), entitlements: `{"a":"$(BIG)"}`, want: "expanded entitlements exceed 65536 bytes"},
 	} {
@@ -440,7 +524,7 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 			if tc.targets != nil {
 				targets = tc.targets
 			}
-			settings := &archiveBuildSettings{workspace: dir, rows: targets(dir)}
+			settings := &archiveBuildSettings{workspace: dir, scheme: targets(dir)}
 			tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
 			if err == nil {
 				tree.root.Close()
@@ -448,6 +532,53 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 			if err == nil || !strings.Contains(fmt.Sprintf("%q", err.Error()), tc.want) {
 				t.Fatalf("got %v, want %s", err, tc.want)
 			}
+		})
+	}
+}
+
+// Settings that leave unclear what a bundle requested (no producing row,
+// producing rows that disagree, a CODE_SIGN_ENTITLEMENTS the settings do
+// not name exactly) never fail the archive: the bundle is sealed
+// unresolved, with the reason, and the others resolve.
+func TestArchiveManifestLeavesUnclearBundlesUnresolved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		targets func(dir string) []map[string]string
+		bundle  string
+		reason  string
+	}{
+		"unexpanded path":  {targets: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": "$(SRCROOT)/App/App.entitlements"}), bundle: fixtureApp, reason: "CODE_SIGN_ENTITLEMENTS of the producing target is not expanded"},
+		"relative SRCROOT": {targets: app(map[string]string{"SRCROOT": "checkout"}), bundle: fixtureApp, reason: "the producing target has no absolute SRCROOT"},
+		"no root app target": {targets: func(dir string) []map[string]string {
+			return app(nil)(dir)[1:]
+		}, bundle: fixtureApp, reason: noTarget},
+		"no extension target": {targets: func(dir string) []map[string]string {
+			return slices.Delete(app(nil)(dir), 1, 2)
+		}, bundle: fixtureApp + "/PlugIns/Widget.appex", reason: noTarget},
+		"identifier of another product": {targets: app(map[string]string{"FULL_PRODUCT_NAME": "Other.app"}), bundle: fixtureApp, reason: noTarget},
+		"anonymous targets that differ": {targets: func(dir string) []map[string]string {
+			rows := app(map[string]string{"PRODUCT_BUNDLE_IDENTIFIER": ""})(dir)
+			return append(rows, app(map[string]string{"PRODUCT_BUNDLE_IDENTIFIER": "", "CODE_SIGN_ENTITLEMENTS": ""})(dir)[0])
+		}, bundle: fixtureApp, reason: noTarget},
+		"conflicting targets": {targets: func(dir string) []map[string]string {
+			return append(app(nil)(dir), app(map[string]string{"CODE_SIGN_ENTITLEMENTS": ""})(dir)[0])
+		}, bundle: fixtureApp, reason: "producing targets request different entitlements"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, workspace := archiveWorkspace(t, settingsFixture(notedEntitlements))
+			settings := &archiveBuildSettings{workspace: dir, scheme: tc.targets(dir)}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.root.Close()
+			want := map[string][2]string{
+				fixtureApp:                               {EntitlementsFromBuildSettings, notedRequested},
+				fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+			}
+			want[tc.bundle] = [2]string{EntitlementsUnresolved, tc.reason}
+			wantBundles(t, m, want)
 		})
 	}
 }
@@ -475,7 +606,7 @@ func TestExpandEntitlementsBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if charged := maxEntitlementsBytes - budget.left; len(encoded) > charged {
+	if charged := maxEntitlementsBytes - budget.left; len(encoded) != charged {
 		t.Fatalf("encoded %d bytes, charged %d", len(encoded), charged)
 	}
 	huge := strings.Repeat("a", 1<<20)
@@ -525,8 +656,8 @@ func TestArchiveSettingsRecipe(t *testing.T) {
 	if got.Executable != run.Executable || !slices.Equal(got.Args, want) {
 		t.Fatalf("query %s %q\nwant %q", got.Executable, got.Args, want)
 	}
-	all := allTargetsRecipe(run, "/w/checkout/ios/Runner.xcodeproj")
-	wantAll := []string{"xcodebuild", "-configuration", "Release", "-sdk", "iphoneos", "CODE_SIGNING_ALLOWED=NO", "MARKETING_VERSION=1.4.0", "CURRENT_PROJECT_VERSION=42", "-project", "/w/checkout/ios/Runner.xcodeproj", "-alltargets", "-showBuildSettings", "-json"}
+	all := allTargetsRecipe(run)
+	wantAll := []string{"xcodebuild", "-configuration", "Release", "-sdk", "iphoneos", "CODE_SIGNING_ALLOWED=NO", "MARKETING_VERSION=1.4.0", "CURRENT_PROJECT_VERSION=42"}
 	if all.Executable != run.Executable || !slices.Equal(all.Args, wantAll) {
 		t.Fatalf("all-targets query %s %q\nwant %q", all.Executable, all.Args, wantAll)
 	}
@@ -802,4 +933,258 @@ func walkCheckout(dir, name string) (string, bool) {
 		return "", false
 	}
 	return rel, true
+}
+
+// The 64 KiB budget is exact: entitlements whose canonical JSON is
+// exactly maxEntitlementsBytes are accepted, expanded or literal, and one
+// byte more is refused, by the expansion and by the archive.
+func TestEntitlementsBudgetEdges(t *testing.T) {
+	// {"k":"…"} is 8 bytes around its value.
+	for _, n := range []int{maxEntitlementsBytes - 8, maxEntitlementsBytes - 7} {
+		fits := 8+n <= maxEntitlementsBytes
+		big := strings.Repeat("a", n)
+		budget := &expansionBudget{left: maxEntitlementsBytes}
+		expanded, err := expandEntitlements(map[string]any{"k": "$(BIG)"}, func(name string) (string, bool) { return big, name == "BIG" }, budget)
+		if (err == nil) != fits || (err != nil && !strings.Contains(err.Error(), "exceed")) {
+			t.Fatalf("expanding to %d bytes: %v", 8+n, err)
+		}
+		if fits {
+			if encoded, _ := json.Marshal(expanded); len(encoded) != maxEntitlementsBytes || budget.left != 0 {
+				t.Fatalf("expanded to %d bytes, %d left", len(encoded), budget.left)
+			}
+		}
+		for _, entitlements := range []string{`{"k":"$(BIG)"}`, `{"k":"` + big + `"}`} {
+			dir, workspace := archiveWorkspace(t, settingsFixture(entitlements))
+			settings := &archiveBuildSettings{workspace: dir, scheme: app(map[string]string{"BIG": big})(dir)}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+			if !fits {
+				if err == nil || !strings.Contains(err.Error(), "exceed") {
+					t.Fatalf("archived %d bytes of entitlements: %v", 8+n, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("archiving %d bytes of entitlements: %v", 8+n, err)
+			}
+			tree.root.Close()
+			if b := m.Bundles[0]; len(b.Entitlements) != maxEntitlementsBytes || b.EntitlementsSource != EntitlementsFromBuildSettings {
+				t.Fatalf("App.app requests %d bytes from %s", len(b.Entitlements), b.EntitlementsSource)
+			}
+		}
+	}
+}
+
+// jsonPieces are string fragments encoding/json escapes, or not, in every
+// way it can.
+var jsonPieces = []string{"a", "é", "<", ">", "&", `"`, `\`, "\n", "\r", "\t", "\b", "\f", "\x00", "\x1f", "\x7f", "\u2028", "\u2029", "\xff", "\xe2\x80", "😀", " "}
+
+// Seeded property: jsonStringLen is the length of encoding/json's encoding
+// of a string, without its quotes.
+func TestJSONStringLenProperty(t *testing.T) {
+	r := rand.New(rand.NewPCG(261, 3))
+	for i := range 400 {
+		var s strings.Builder
+		for range r.IntN(12) {
+			s.WriteString(jsonPieces[r.IntN(len(jsonPieces))])
+		}
+		encoded, err := json.Marshal(s.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := jsonStringLen(s.String()); got != len(encoded)-2 {
+			t.Fatalf("case %d: jsonStringLen(%q) = %d, encoded %s", i, s.String(), got, encoded)
+		}
+	}
+}
+
+// Seeded property: expandEntitlements charges exactly the length of the
+// canonical JSON of what it returns.
+func TestExpandEntitlementsChargeProperty(t *testing.T) {
+	r := rand.New(rand.NewPCG(261, 4))
+	text := func(refs bool) string {
+		var s strings.Builder
+		for range r.IntN(6) {
+			if refs && r.IntN(4) == 0 {
+				s.WriteString("$(V)")
+				continue
+			}
+			s.WriteString(jsonPieces[r.IntN(len(jsonPieces))])
+		}
+		return s.String()
+	}
+	var value func(depth int) any
+	value = func(depth int) any {
+		switch k := r.IntN(7); {
+		case k == 0 && depth < 3:
+			m := map[string]any{}
+			for range r.IntN(4) {
+				m[text(false)] = value(depth + 1)
+			}
+			return m
+		case k == 1 && depth < 3:
+			a := make([]any, r.IntN(4))
+			for i := range a {
+				a[i] = value(depth + 1)
+			}
+			return a
+		case k == 2:
+			return json.Number([]string{"0", "-1", "3.25", "1e9"}[r.IntN(4)])
+		case k == 3:
+			return r.IntN(2) == 0
+		case k == 4:
+			return nil
+		default:
+			return text(true)
+		}
+	}
+	for i := range 400 {
+		v := text(false)
+		lookup := func(name string) (string, bool) { return v, name == "V" }
+		plist := map[string]any{}
+		for range r.IntN(5) {
+			plist[text(false)] = value(0)
+		}
+		budget := &expansionBudget{left: maxEntitlementsBytes}
+		expanded, err := expandEntitlements(plist, lookup, budget)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		encoded, err := json.Marshal(expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if charged := maxEntitlementsBytes - budget.left; charged != len(encoded) {
+			t.Fatalf("case %d: charged %d for %d bytes: %s", i, charged, len(encoded), encoded)
+		}
+	}
+}
+
+// Seeded property over build settings rows (products, identifiers, empty
+// or absent identifiers, entitlements files that agree or differ, paths
+// the settings do not name exactly, duplicates, scheme and all-targets
+// tiers): resolving the root app never fails, and a resolved app requests
+// what every row producing it requests, from the scheme's rows when any
+// produce it, else from the all-targets rows; it is unresolved only when
+// no row produces it, a producing row names no file exactly, or producing
+// rows disagree.
+func TestArchiveEntitlementsMatchProperty(t *testing.T) {
+	dir := t.TempDir()
+	checkout := dir + "/checkout"
+	if err := os.MkdirAll(checkout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"a": `{"k":"a"}`, "b": `{"k":"b"}`, "c": `{"k":"a"}`, "d": `{"g":"group.$(GROUP)"}`}
+	for name, content := range files {
+		writeFile(t, checkout+"/"+name+".entitlements", content)
+	}
+	workspace := openWorkspace(t, dir)
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(workspace.Fd()), &stat); err != nil {
+		t.Fatal(err)
+	}
+	bundle := SignableBundle{Path: "Products/Applications/App.app", BundleID: "com.example.app", PackageType: "APPL"}
+	r := rand.New(rand.NewPCG(261, 2))
+	row := func() map[string]string {
+		settings := map[string]string{
+			"FULL_PRODUCT_NAME": []string{"App.app", "App.app", "Other.app", "App.appex"}[r.IntN(4)],
+			"SRCROOT":           checkout,
+			"GROUP":             []string{"1", "2"}[r.IntN(2)],
+		}
+		if id := []string{"com.example.app", "com.example.app", "com.example.other", "", "absent"}[r.IntN(5)]; id != "absent" {
+			settings["PRODUCT_BUNDLE_IDENTIFIER"] = id
+		}
+		if name := []string{"", "a.entitlements", checkout + "/b.entitlements", "c.entitlements", "d.entitlements", "$(SRCROOT)/a.entitlements"}[r.IntN(6)]; name != "" {
+			settings["CODE_SIGN_ENTITLEMENTS"] = name
+		}
+		if r.IntN(15) == 0 {
+			settings["SRCROOT"] = "checkout"
+		}
+		return settings
+	}
+	rows := func(max int) []map[string]string {
+		out := make([]map[string]string, r.IntN(max+1))
+		for i := range out {
+			out[i] = row()
+			if i > 0 && r.IntN(5) == 0 {
+				out[i] = maps.Clone(out[r.IntN(i)])
+			}
+		}
+		return out
+	}
+	// request is what one producing row requests: its canonical
+	// entitlements, or false when its settings name no file exactly.
+	request := func(settings map[string]string) (string, bool) {
+		name, ok := settings["CODE_SIGN_ENTITLEMENTS"]
+		if !ok {
+			return "{}", true
+		}
+		if strings.Contains(name, "$") || (!filepath.IsAbs(name) && !filepath.IsAbs(settings["SRCROOT"])) {
+			return "", false
+		}
+		content := files[strings.TrimSuffix(filepath.Base(name), ".entitlements")]
+		return strings.ReplaceAll(content, "$(GROUP)", settings["GROUP"]), true
+	}
+	producing := func(rows []map[string]string) []map[string]string {
+		var exact, anonymous []map[string]string
+		for _, settings := range rows {
+			if settings["FULL_PRODUCT_NAME"] != "App.app" {
+				continue
+			}
+			switch settings["PRODUCT_BUNDLE_IDENTIFIER"] {
+			case bundle.BundleID:
+				exact = append(exact, settings)
+			case "":
+				if !slices.ContainsFunc(anonymous, func(other map[string]string) bool { return reflect.DeepEqual(other, settings) }) {
+					anonymous = append(anonymous, settings)
+				}
+			}
+		}
+		if len(exact) == 0 && len(anonymous) == 1 {
+			return anonymous
+		}
+		return exact
+	}
+	reasons := []string{noTarget, "producing targets request different entitlements", "CODE_SIGN_ENTITLEMENTS of the producing target is not expanded", "the producing target has no absolute SRCROOT"}
+	counts := map[string]int{}
+	for i := range 400 {
+		settings := &archiveBuildSettings{workspace: dir, scheme: rows(3), all: rows(4)}
+		got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, jsonPlists)
+		if err != nil {
+			t.Fatalf("case %d: resolution failed the archive: %v\nscheme %v\nall %v", i, err, settings.scheme, settings.all)
+		}
+		counts[got.source]++
+		producers := producing(settings.scheme)
+		if len(producers) == 0 {
+			producers = producing(settings.all)
+		}
+		requests := map[string]bool{}
+		exact := len(producers) > 0
+		declared := false
+		for _, settings := range producers {
+			req, ok := request(settings)
+			exact = exact && ok
+			if ok {
+				requested, _ := canonical(t, req)
+				requests[string(requested)] = true
+			}
+			_, named := settings["CODE_SIGN_ENTITLEMENTS"]
+			declared = declared || named
+		}
+		if got.source == EntitlementsUnresolved {
+			if !slices.Contains(reasons, got.reason) || (exact && len(requests) == 1) {
+				t.Fatalf("case %d: unresolved (%s), producing rows %v", i, got.reason, producers)
+			}
+			continue
+		}
+		wantSource := EntitlementsNoneDeclared
+		if declared {
+			wantSource = EntitlementsFromBuildSettings
+		}
+		if !exact || len(requests) != 1 || !requests[string(got.request.canonical)] || got.source != wantSource {
+			t.Fatalf("case %d: resolved %s from %s, producing rows %v requesting %v", i, got.request.canonical, got.source, producers, requests)
+		}
+	}
+	if counts[EntitlementsUnresolved] == 0 || counts[EntitlementsFromBuildSettings] == 0 || counts[EntitlementsNoneDeclared] == 0 {
+		t.Fatalf("outcomes %v do not cover every source", counts)
+	}
 }

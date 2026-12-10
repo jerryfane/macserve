@@ -109,8 +109,8 @@ func readInfoPlist(ctx context.Context, tree *archiveTree, bundle string, decode
 // at release's version; unique bundle identifiers; and every Mach-O file
 // under Products either a listed bundle's executable or a .dylib directly in
 // a listed app or app extension's Frameworks directory (Dylibs). Archive and
-// Executables are the sealer's; every bundle's entitlements are {} until
-// archiveManifest adds the requested ones.
+// Executables are the sealer's; each bundle's entitlements and their
+// provenance are archiveManifest's.
 func buildSigningManifest(ctx context.Context, tree *archiveTree, release model.ReleaseRequest, decode PlistDecoder) (SigningManifest, error) {
 	m := SigningManifest{Schema: SigningManifestSchema, BuildName: release.BuildName, BuildNumber: release.BuildNumber, Dylibs: []string{}, Executables: []string{}}
 	applications, ok := tree.node("Products/Applications")
@@ -174,10 +174,6 @@ func buildSigningManifest(ctx context.Context, tree *archiveTree, release model.
 					}
 				}
 			}
-		}
-		b.Entitlements = json.RawMessage("{}")
-		if b.Entitlements, b.EntitlementsSHA256, err = canonicalEntitlements(b.Entitlements); err != nil {
-			return m, err
 		}
 		m.Bundles = append(m.Bundles, b)
 	}

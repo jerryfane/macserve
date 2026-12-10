@@ -28,7 +28,7 @@ const (
 // it of an App Store profile, and TestFlight requires it of the build) and
 // keychain-access-groups (the bundle's own <team>.<bundle id> group from
 // the profile's wildcard when the build requested none). Requested values
-// may use the worker's deferred macros (worker.DeferredEntitlementMacros:
+// may use the signing manifest's team prefix macros (worker.TeamPrefixMacros:
 // $(AppIdentifierPrefix) and $(TeamIdentifierPrefix)), which resolve
 // to "<team>.". A requested key the profile lacks, a value it does not
 // allow, a malformed value or a missing required key refuses the bundle.
@@ -189,14 +189,14 @@ func matchesAny(patterns []any, s string) bool {
 	return false
 }
 
-// resolveMacros substitutes the worker's deferred team prefix macros
-// (worker.DeferredEntitlementMacros) in every string and refuses any other
-// $( build setting reference.
+// resolveMacros substitutes the signing manifest's team prefix macros
+// (worker.TeamPrefixMacros) in every string and refuses any other $( build
+// setting reference.
 func resolveMacros(value any, prefix string) (any, error) {
 	switch v := value.(type) {
 	case string:
 		s := v
-		for _, name := range worker.DeferredEntitlementMacros {
+		for _, name := range worker.TeamPrefixMacros() {
 			s = strings.ReplaceAll(s, "$("+name+")", prefix)
 		}
 		if strings.Contains(s, "$(") || strings.Contains(s, "${") {

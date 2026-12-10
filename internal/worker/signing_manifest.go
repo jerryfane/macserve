@@ -16,8 +16,38 @@ import (
 	"github.com/jerryfane/macserve/internal/profiles"
 )
 
-// SigningManifestSchema is the signing manifest format version.
-const SigningManifestSchema = 1
+// SigningManifestSchema is the signing manifest format version. Schema 2
+// records each bundle's entitlements provenance (SignableBundle); a schema 1
+// manifest has none and is refused: its archive must be rebuilt.
+const SigningManifestSchema = 2
+
+// Entitlements sources: where a bundle's requested entitlements came from
+// (SignableBundle.EntitlementsSource).
+const (
+	// EntitlementsFromXcent is the .xcent Xcode wrote for the bundle.
+	EntitlementsFromXcent = "xcent"
+	// EntitlementsFromBuildSettings is the CODE_SIGN_ENTITLEMENTS file of
+	// the build settings target producing the bundle.
+	EntitlementsFromBuildSettings = "build_settings"
+	// EntitlementsNoneDeclared is a producing target without
+	// CODE_SIGN_ENTITLEMENTS: it requested none ({}).
+	EntitlementsNoneDeclared = "none_declared"
+	// EntitlementsUnresolved is a bundle whose request the worker could not
+	// determine (no producing target, or targets that disagree): it records
+	// no entitlements, only SignableBundle.UnresolvedReason, and a signer
+	// refuses to sign it.
+	EntitlementsUnresolved = "unresolved"
+)
+
+// teamPrefixMacros are the build settings a requested entitlements value
+// may keep, as $(NAME), for the signer to resolve to the provisioning
+// profile's team prefix "<team>.": an unsigned build has no team.
+var teamPrefixMacros = [2]string{"AppIdentifierPrefix", "TeamIdentifierPrefix"}
+
+// TeamPrefixMacros returns the names of the team prefix macros a signing
+// manifest's requested entitlements may hold as $(NAME); no other build
+// setting reference is left in them.
+func TeamPrefixMacros() [2]string { return teamPrefixMacros }
 
 // Signing manifest bounds.
 const (
@@ -30,6 +60,7 @@ var (
 	bundleIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
 	rootAppPattern    = regexp.MustCompile(`^Products/Applications/[^/]+\.app$`)
 	bundleNamePattern = regexp.MustCompile(`^[^/\x00-\x1f\x7f]{1,255}$`)
+	reasonPattern     = regexp.MustCompile(`^[ -~]{1,256}$`)
 )
 
 // SigningManifest is an ios_archive job's signing manifest
@@ -72,9 +103,10 @@ type SealedArchive struct {
 
 // SignableBundle is one bundle of the archive: its path, Info.plist
 // CFBundleIdentifier, CFBundleExecutable, CFBundlePackageType (APPL, XPC! or
-// FMWK), CFBundleShortVersionString and CFBundleVersion, and the canonical
-// JSON of the entitlements its build requested ({} when none), with that
-// JSON's SHA-256.
+// FMWK), CFBundleShortVersionString and CFBundleVersion, the canonical JSON
+// of the entitlements its build requested ({} when none) with that JSON's
+// SHA-256, and where that request came from (the Entitlements* sources). An
+// unresolved bundle has no entitlements and digest, only the reason.
 type SignableBundle struct {
 	Path               string          `json:"path"`
 	BundleID           string          `json:"bundle_id"`
@@ -82,8 +114,10 @@ type SignableBundle struct {
 	PackageType        string          `json:"package_type"`
 	ShortVersion       string          `json:"short_version,omitempty"`
 	Version            string          `json:"version,omitempty"`
-	Entitlements       json.RawMessage `json:"entitlements"`
-	EntitlementsSHA256 string          `json:"entitlements_sha256"`
+	Entitlements       json.RawMessage `json:"entitlements,omitempty"`
+	EntitlementsSHA256 string          `json:"entitlements_sha256,omitempty"`
+	EntitlementsSource string          `json:"entitlements_source"`
+	UnresolvedReason   string          `json:"unresolved_reason,omitempty"`
 }
 
 // EncodeSigningManifest validates m against release and returns its
@@ -150,7 +184,11 @@ func validateSigningManifest(m SigningManifest, release model.ReleaseRequest) er
 	invalid := func(format string, args ...any) error {
 		return fmt.Errorf("signing manifest: "+format, args...)
 	}
-	if m.Schema != SigningManifestSchema {
+	switch m.Schema {
+	case SigningManifestSchema:
+	case 1:
+		return invalid("schema 1 records no entitlements provenance; rebuild the archive")
+	default:
 		return invalid("schema %d", m.Schema)
 	}
 	if m.BuildName != release.BuildName || m.BuildNumber != release.BuildNumber {
@@ -203,9 +241,23 @@ func validateSigningManifest(m SigningManifest, release model.ReleaseRequest) er
 				return invalid("bundle %s executable is not mode 0755", b.Path)
 			}
 		}
-		canonical, digest, err := canonicalEntitlements(b.Entitlements)
-		if err != nil || !bytes.Equal(canonical, b.Entitlements) || digest != b.EntitlementsSHA256 {
-			return invalid("bundle %s entitlements are not canonical or their digest mismatches", b.Path)
+		switch b.EntitlementsSource {
+		case EntitlementsUnresolved:
+			if !reasonPattern.MatchString(b.UnresolvedReason) || b.Entitlements != nil || b.EntitlementsSHA256 != "" {
+				return invalid("unresolved bundle %s has entitlements or no reason", b.Path)
+			}
+		case EntitlementsFromXcent, EntitlementsFromBuildSettings, EntitlementsNoneDeclared:
+			canonical, digest, err := canonicalEntitlements(b.Entitlements)
+			if err != nil || !bytes.Equal(canonical, b.Entitlements) || digest != b.EntitlementsSHA256 || b.UnresolvedReason != "" {
+				return invalid("bundle %s entitlements are not canonical or their digest mismatches", b.Path)
+			}
+			if b.EntitlementsSource == EntitlementsNoneDeclared && string(canonical) != "{}" {
+				return invalid("bundle %s declares no entitlements but requests %s", b.Path, canonical)
+			}
+		case "":
+			return invalid("bundle %s records no entitlements provenance", b.Path)
+		default:
+			return invalid("bundle %s entitlements source %q", b.Path, b.EntitlementsSource)
 		}
 		if rootAppPattern.MatchString(b.Path) {
 			if root != "" {

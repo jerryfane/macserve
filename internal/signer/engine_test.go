@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"github.com/jerryfane/macserve/internal/receipt"
+	"github.com/jerryfane/macserve/internal/worker"
 )
 
 // A valid request signs inside-out, embeds each exact profile, signs the
@@ -262,6 +264,68 @@ func TestSignRefusesPreexistingEmbeddedProfile(t *testing.T) {
 	requireRefusal(t, err, "embedded.mobileprovision")
 	if len(w.tools.signed) != 0 {
 		t.Fatal("signed despite embedded profile")
+	}
+}
+
+// An app or app extension the worker sealed as unresolved is refused, named
+// with the worker's reason, before any codesign: it is never signed as
+// requesting nothing.
+func TestSignRefusesUnresolvedBundle(t *testing.T) {
+	w := newWorld(t)
+	for i, b := range w.manifest.Bundles {
+		if b.Path == extPath {
+			w.manifest.Bundles[i] = worker.SignableBundle{Path: b.Path, BundleID: b.BundleID, Executable: b.Executable, PackageType: b.PackageType, ShortVersion: b.ShortVersion, Version: b.Version, EntitlementsSource: worker.EntitlementsUnresolved, UnresolvedReason: "no producing target in build settings"}
+		}
+	}
+	raw, err := worker.EncodeSigningManifest(w.manifest, fixtureRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.manifestRaw = raw
+	w.writeInputs()
+	_, err = w.sign(w.request())
+	requireRefusal(t, err, "bundle "+extPath+" ("+extID+") has unresolved entitlements: no producing target in build settings")
+	if len(w.tools.signed) != 0 {
+		t.Fatal("signed an archive with an unresolved extension")
+	}
+}
+
+// A manifest that records no entitlements provenance, the schema 1 one a
+// worker wrote before provenance or a schema 2 one without it, is refused.
+func TestSignRefusesManifestWithoutProvenance(t *testing.T) {
+	for name, tc := range map[string]struct {
+		schema int
+		want   string
+	}{
+		"schema 1": {1, "schema 1 records no entitlements provenance"},
+		"schema 2": {worker.SigningManifestSchema, "records no entitlements provenance"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			old := w.manifest
+			old.Schema = tc.schema
+			old.Bundles = slices.Clone(old.Bundles)
+			for i := range old.Bundles {
+				old.Bundles[i].EntitlementsSource, old.Bundles[i].UnresolvedReason = "", ""
+				if old.Bundles[i].Entitlements == nil {
+					old.Bundles[i].Entitlements, old.Bundles[i].EntitlementsSHA256 = entitlementsJSON(t, map[string]any{})
+				}
+			}
+			raw, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.manifestRaw = regexp.MustCompile(`,"entitlements_source":""`).ReplaceAll(raw, nil)
+			if bytes.Equal(w.manifestRaw, raw) {
+				t.Fatal("manifest kept its provenance")
+			}
+			w.writeInputs()
+			_, err = w.sign(w.request())
+			requireRefusal(t, err, tc.want)
+			if len(w.tools.signed) != 0 {
+				t.Fatal("signed a manifest without provenance")
+			}
+		})
 	}
 }
 

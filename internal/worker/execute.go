@@ -850,7 +850,7 @@ func (x *execution) observe(ctx context.Context) error {
 // stall is positive (Command.StallTimeout). It reports whether the command
 // ended with an ordinary non-zero process exit.
 func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time.Duration, stdout, stderr io.Writer, env ...string) (bool, error) {
-	command, err := x.recipeCommand(recipe, stall, env...)
+	command, err := x.recipeCommand(recipe, nil, stall, env...)
 	if err != nil {
 		return false, err
 	}
@@ -861,14 +861,16 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 }
 
 // recipeCommand is the job command of one recipe command (see recipe): its
-// placeholders substituted and, for xcodebuild, the worker's forced options
-// in place of the recipe's.
-func (x *execution) recipeCommand(recipe model.Command, stall time.Duration, env ...string) (Command, error) {
+// placeholders substituted, followed by literal as is (arguments the worker
+// validated, which may hold a placeholder's text), and, for xcodebuild, the
+// worker's forced options in place of the recipe's.
+func (x *execution) recipeCommand(recipe model.Command, literal []string, stall time.Duration, env ...string) (Command, error) {
 	replacement := strings.NewReplacer("${CHECKOUT}", filepath.Join(x.workspace, "checkout"), "${WORKSPACE}", x.workspace, "${DERIVED_DATA}", filepath.Join(x.workspace, "derived-data"), "${RESULT_BUNDLE}", filepath.Join(x.workspace, "results.xcresult"), "${SIMULATOR_ID}", x.manifest.DeviceUDID, "${JOB_ID}", x.job.ID, "${DEVELOPER_DIR}", x.job.Profile.DeveloperDir, "${PRODUCTS}", filepath.Join(x.workspace, profiles.ProductsDir))
-	args := make([]string, len(recipe.Args))
+	args := make([]string, len(recipe.Args), len(recipe.Args)+len(literal))
 	for i, arg := range recipe.Args {
 		args[i] = replacement.Replace(arg)
 	}
+	args = append(args, literal...)
 	executable := recipe.Executable
 	if filepath.Base(executable) == "xcode-select" {
 		return Command{}, errors.New("xcode-select is forbidden")

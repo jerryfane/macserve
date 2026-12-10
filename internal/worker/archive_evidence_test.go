@@ -177,10 +177,10 @@ func TestArchiveManifestDescribesSealedArchive(t *testing.T) {
 		Schema: SigningManifestSchema, BuildName: "1.4.0", BuildNumber: "42",
 		Archive: SealedArchive{Name: profiles.ArchiveArtifact, Root: profiles.ArchivePath, SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(sealed)), Entries: 28},
 		Bundles: []SignableBundle{
-			{Path: app, BundleID: "com.example.app", Executable: "App", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: appEntitlements, EntitlementsSHA256: appDigest},
-			{Path: app + "/Frameworks/Lib.framework", BundleID: "com.example.lib", Executable: "Lib", PackageType: "FMWK", ShortVersion: "3.0", Version: "1", Entitlements: none, EntitlementsSHA256: noneDigest},
-			{Path: app + "/PlugIns/Widget.appex", BundleID: "com.example.app.widget", Executable: "Widget", PackageType: "XPC!", ShortVersion: "1.4.0", Version: "42", Entitlements: none, EntitlementsSHA256: noneDigest},
-			{Path: app + "/Watch/Watch.app", BundleID: "com.example.app.watchkitapp", Executable: "Watch", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: none, EntitlementsSHA256: noneDigest},
+			{Path: app, BundleID: "com.example.app", Executable: "App", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: appEntitlements, EntitlementsSHA256: appDigest, EntitlementsSource: EntitlementsFromXcent},
+			{Path: app + "/Frameworks/Lib.framework", BundleID: "com.example.lib", Executable: "Lib", PackageType: "FMWK", ShortVersion: "3.0", Version: "1", EntitlementsSource: EntitlementsUnresolved, UnresolvedReason: "no producing target in build settings"},
+			{Path: app + "/PlugIns/Widget.appex", BundleID: "com.example.app.widget", Executable: "Widget", PackageType: "XPC!", ShortVersion: "1.4.0", Version: "42", Entitlements: none, EntitlementsSHA256: noneDigest, EntitlementsSource: EntitlementsNoneDeclared},
+			{Path: app + "/Watch/Watch.app", BundleID: "com.example.app.watchkitapp", Executable: "Watch", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: none, EntitlementsSHA256: noneDigest, EntitlementsSource: EntitlementsNoneDeclared},
 		},
 		Dylibs: []string{app + "/Frameworks/libswift_Concurrency.dylib"},
 		Executables: []string{
@@ -445,9 +445,19 @@ func TestParseSigningManifestRequiresCanonicalRelease(t *testing.T) {
 		},
 		"entitlements digest": func(m *SigningManifest) { m.Bundles[0].EntitlementsSHA256 = strings.Repeat("0", 64) },
 		"orphan bundle": func(m *SigningManifest) {
-			m.Bundles = append(slices.Clone(m.Bundles), SignableBundle{Path: "Products/Other.appex", BundleID: "com.example.orphan", Executable: "Other", PackageType: "XPC!", ShortVersion: "1.4.0", Version: "42", Entitlements: json.RawMessage("{}"), EntitlementsSHA256: m.Bundles[1].EntitlementsSHA256})
+			m.Bundles = append(slices.Clone(m.Bundles), SignableBundle{Path: "Products/Other.appex", BundleID: "com.example.orphan", Executable: "Other", PackageType: "XPC!", ShortVersion: "1.4.0", Version: "42", Entitlements: json.RawMessage("{}"), EntitlementsSHA256: m.Bundles[2].EntitlementsSHA256, EntitlementsSource: EntitlementsNoneDeclared})
 		},
-		"archive identity": func(m *SigningManifest) { m.Archive.Name = "other.tar" },
+		"schema 1":                      func(m *SigningManifest) { m.Schema = 1 },
+		"no provenance":                 func(m *SigningManifest) { m.Bundles[2].EntitlementsSource = "" },
+		"unknown provenance":            func(m *SigningManifest) { m.Bundles[2].EntitlementsSource = "guessed" },
+		"resolved with a reason":        func(m *SigningManifest) { m.Bundles[2].UnresolvedReason = "maybe" },
+		"none declared requesting some": func(m *SigningManifest) { m.Bundles[0].EntitlementsSource = EntitlementsNoneDeclared },
+		"unresolved requesting some": func(m *SigningManifest) {
+			m.Bundles[0].EntitlementsSource, m.Bundles[0].UnresolvedReason = EntitlementsUnresolved, "unclear"
+		},
+		"unresolved without a reason": func(m *SigningManifest) { m.Bundles[1].UnresolvedReason = "" },
+		"unresolved with a control":   func(m *SigningManifest) { m.Bundles[1].UnresolvedReason = "line\nbreak" },
+		"archive identity":            func(m *SigningManifest) { m.Archive.Name = "other.tar" },
 	} {
 		copied := m
 		copied.Bundles = slices.Clone(m.Bundles)

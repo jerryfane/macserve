@@ -122,11 +122,13 @@ func (x *execution) archiveEvidence(ctx context.Context, settings *archiveBuildS
 // archiveManifest opens the workspace's profiles.ArchivePath on the
 // workspace device, scans it within limits and returns the scanned tree
 // (whose root the caller closes) with its signing manifest, entitlements
-// included; Archive and Executables are left to the sealer. A bundle's
-// requested entitlements are its .xcent (archiveEntitlements) or else those
-// its target's build settings name (archiveBuildSettings.entitlements). An
-// app or app extension with neither refuses the archive: nothing says what
-// its build requested. A framework with neither requested none.
+// and their provenance included; Archive and Executables are left to the
+// sealer. A bundle's requested entitlements are its .xcent
+// (archiveEntitlements) or else what its producing target's build settings
+// say (archiveBuildSettings.entitlements). A bundle they do not resolve is
+// sealed unresolved, without entitlements, which a signer refuses to sign;
+// only a real error (an unsafe entitlements file, an unexpandable
+// reference, an expansion past the budget) refuses the archive.
 func archiveManifest(ctx context.Context, workspace *os.File, release model.ReleaseRequest, decode PlistDecoder, limits archiveLimits, settings *archiveBuildSettings) (*archiveTree, SigningManifest, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(workspace.Fd()), &top); err != nil {
@@ -151,15 +153,17 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 		requested, err = archiveEntitlements(ctx, workspace, device, names, decode)
 		for i := 0; err == nil && i < len(m.Bundles); i++ {
 			b := &m.Bundles[i]
-			request, ok := requested[path.Base(b.Path)]
-			if !ok {
-				request, ok, err = settings.entitlements(ctx, workspace, device, *b, decode)
-				if err == nil && !ok && b.PackageType != "FMWK" {
-					err = archiveRefusal("bundle %s (%s) has no .xcent and no build settings target produces it", strconv.Quote(b.Path), b.BundleID)
-				}
+			if request, ok := requested[path.Base(b.Path)]; ok {
+				b.Entitlements, b.EntitlementsSHA256, b.EntitlementsSource = request.canonical, request.digest, EntitlementsFromXcent
+				continue
 			}
-			if err == nil && ok {
-				b.Entitlements, b.EntitlementsSHA256 = request.canonical, request.digest
+			var resolved entitlementsResolution
+			if resolved, err = settings.entitlements(ctx, workspace, device, *b, decode); err != nil {
+				break
+			}
+			b.EntitlementsSource, b.UnresolvedReason = resolved.source, resolved.reason
+			if resolved.source != EntitlementsUnresolved {
+				b.Entitlements, b.EntitlementsSHA256 = resolved.request.canonical, resolved.request.digest
 			}
 		}
 	}

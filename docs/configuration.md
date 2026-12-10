@@ -304,8 +304,17 @@ After the run, once every job process has stopped, the worker (as root, never as
 descriptor-relative and refuses symlinks, hard links, special files and mount crossings. It builds the signing
 manifest: exactly one `Products/Applications/*.app`, and below each listed bundle every `PlugIns`/`Extensions`
 `.appex`, `Frameworks` `.framework` and `Watch` `.app`, each with its `Info.plist` bundle identifier, executable,
-package type and version (decoded with `/usr/bin/plutil`), and the entitlements the build requested (from the
-`.xcent` files in derived data, `{}` if none). Apps and app extensions must carry `build_name` and
+package type and version (decoded with `/usr/bin/plutil`), and the entitlements the build requested with where they
+came from (`entitlements_source`): the bundle's `.xcent` in derived data (`xcent`), or else the
+`CODE_SIGN_ENTITLEMENTS` file of the target producing it (`build_settings`; `none_declared`, `{}`, when the target
+sets none). The worker queries `xcodebuild -showBuildSettings` for the archive's scheme and for every target of its
+projects; a target produces a bundle when its `FULL_PRODUCT_NAME` is the bundle's name and its
+`PRODUCT_BUNDLE_IDENTIFIER` is the bundle's identifier (or, when none has it, the one target of that name without
+one), the scheme's targets first. A bundle no target produces, or whose producing targets disagree, is recorded
+`unresolved` with an `unresolved_reason` and no entitlements; the archive still succeeds, but the signer refuses it.
+A failed settings query, an entitlements file outside the checkout or that is not a singly linked regular file of at
+most 1 MiB, a reference in it the worker cannot expand, or an expansion over 64 KiB fails the job. Apps and app
+extensions must carry `build_name` and
 `build_number` (frameworks are exempt); a duplicate bundle identifier, a Mach-O file under `Products` that is not
 a listed executable or a `Frameworks` `.dylib`, or a missing executable fails the job. It then seals the archive as
 a deterministic tar (sorted entries, owner 0, mtime 0, directories 0755, files 0755 if executable else 0644, every

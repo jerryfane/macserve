@@ -216,6 +216,14 @@ func (e *Engine) Sign(ctx context.Context, req Request) (*Signed, error) {
 	if m.Archive.Name != profiles.ArchiveArtifact || m.Archive.Root != profiles.ArchivePath {
 		return nil, refusal("signing manifest archive identity")
 	}
+	// A bundle whose requested entitlements the worker could not resolve is
+	// never signed, not even with none: its archive must be rebuilt with
+	// build settings that say what it requested.
+	for _, b := range m.Bundles {
+		if b.PackageType != "FMWK" && b.EntitlementsSource == worker.EntitlementsUnresolved {
+			return nil, refusal("bundle %s (%s) has unresolved entitlements: %s; rebuild the archive", b.Path, b.BundleID, b.UnresolvedReason)
+		}
+	}
 	teamID, err := e.policyTeam(m)
 	if err != nil {
 		return nil, err
