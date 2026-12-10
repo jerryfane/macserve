@@ -37,7 +37,9 @@ const (
 
 // archiveIntermediates is where xcodebuild archive, run with
 // -derivedDataPath ${DERIVED_DATA}, keeps each target's intermediates,
-// including the requested entitlements <bundle>.xcent.
+// including the requested entitlements <bundle>.xcent when Xcode processed
+// them (a signing build; the worker's unsigned archive writes none, so its
+// build settings name each target's entitlements file instead).
 var archiveIntermediates = []string{"derived-data", "Build", "Intermediates.noindex", "ArchiveIntermediates"}
 
 // plutilJSON is the default Options.PlistJSON: /usr/bin/plutil, run by the
@@ -77,7 +79,7 @@ func (x *execution) archiveEvidence(ctx context.Context) (returned error) {
 	}
 	defer workspace.Close()
 	maxBytes := x.engine.options.MaxArtifactBytes
-	tree, m, err := archiveManifest(ctx, workspace, *release, x.engine.options.PlistJSON, archiveLimits{entries: maxArchiveEntries, bytes: maxBytes})
+	tree, m, err := archiveManifest(ctx, workspace, *release, x.engine.options.PlistJSON, archiveLimits{entries: maxArchiveEntries, bytes: maxBytes}, x.archiveSettings)
 	if err != nil {
 		return err
 	}
@@ -120,8 +122,12 @@ func (x *execution) archiveEvidence(ctx context.Context) (returned error) {
 // archiveManifest opens the workspace's profiles.ArchivePath on the
 // workspace device, scans it within limits and returns the scanned tree
 // (whose root the caller closes) with its signing manifest, entitlements
-// included; Archive and Executables are left to the sealer.
-func archiveManifest(ctx context.Context, workspace *os.File, release model.ReleaseRequest, decode PlistDecoder, limits archiveLimits) (*archiveTree, SigningManifest, error) {
+// included; Archive and Executables are left to the sealer. A bundle's
+// requested entitlements are its .xcent (archiveEntitlements) or else those
+// its target's build settings name (archiveBuildSettings.entitlements); a
+// bundle no target produces requested none, except the root app, which
+// refuses the archive: the settings do not describe it.
+func archiveManifest(ctx context.Context, workspace *os.File, release model.ReleaseRequest, decode PlistDecoder, limits archiveLimits, settings *archiveBuildSettings) (*archiveTree, SigningManifest, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(workspace.Fd()), &top); err != nil {
 		return nil, SigningManifest{}, err
@@ -144,8 +150,16 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 		var requested requestedEntitlements
 		requested, err = archiveEntitlements(ctx, workspace, device, names, decode)
 		for i := 0; err == nil && i < len(m.Bundles); i++ {
-			if canonical, ok := requested[path.Base(m.Bundles[i].Path)]; ok {
-				m.Bundles[i].Entitlements, m.Bundles[i].EntitlementsSHA256, err = canonicalEntitlements(canonical)
+			b := &m.Bundles[i]
+			canonical, ok := requested[path.Base(b.Path)]
+			if !ok {
+				canonical, ok, err = settings.entitlements(ctx, workspace, device, *b, decode)
+				if err == nil && !ok && rootAppPattern.MatchString(b.Path) {
+					err = archiveRefusal("the archive's build settings name no target producing %s", strconv.Quote(path.Base(b.Path)))
+				}
+			}
+			if err == nil && ok {
+				b.Entitlements, b.EntitlementsSHA256, err = canonicalEntitlements(canonical)
 			}
 		}
 	}
@@ -198,23 +212,9 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 		}
 		file := os.NewFile(uintptr(fd), name)
 		defer file.Close()
-		var opened unix.Stat_t
-		if err := fstatFD(fd, &opened); err != nil {
-			return false, err
-		}
-		if opened.Mode&unix.S_IFMT != unix.S_IFREG || uint64(opened.Ino) != uint64(stat.Ino) || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {
-			return false, archiveRefusal("entitlements %s changed while reading", strconv.Quote(rel))
-		}
-		raw, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxInfoPlistBytes+1))
+		decoded, err := readEntitlementsFile(ctx, file, rel, device, uint64(stat.Ino), decode)
 		if err != nil {
 			return false, err
-		}
-		if len(raw) > maxInfoPlistBytes {
-			return false, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
-		}
-		decoded, err := decode(ctx, raw)
-		if err != nil {
-			return false, fmt.Errorf("decode %s: %w", strconv.Quote(rel), err)
 		}
 		canonical, _, err := canonicalEntitlements(decoded)
 		if err != nil {
@@ -230,4 +230,32 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 		return nil, err
 	}
 	return found, nil
+}
+
+// readEntitlementsFile reads and decodes an opened entitlements plist at
+// rel: still a singly linked regular file on the workspace device (and, when
+// ino is non-zero, the inode the caller listed) of at most maxInfoPlistBytes.
+func readEntitlementsFile(ctx context.Context, file *os.File, rel string, device, ino uint64, decode PlistDecoder) ([]byte, error) {
+	var opened unix.Stat_t
+	if err := fstatFD(int(file.Fd()), &opened); err != nil {
+		return nil, err
+	}
+	if opened.Mode&unix.S_IFMT != unix.S_IFREG || ino != 0 && uint64(opened.Ino) != ino || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {
+		if ino == 0 {
+			return nil, archiveRefusal("entitlements %s are not a singly linked regular file", strconv.Quote(rel))
+		}
+		return nil, archiveRefusal("entitlements %s changed while reading", strconv.Quote(rel))
+	}
+	raw, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxInfoPlistBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxInfoPlistBytes {
+		return nil, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
+	}
+	decoded, err := decode(ctx, raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", strconv.Quote(rel), err)
+	}
+	return decoded, nil
 }

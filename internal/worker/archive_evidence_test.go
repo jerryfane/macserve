@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -136,7 +137,7 @@ var fixtureLimits = archiveLimits{entries: maxArchiveEntries, bytes: 1 << 30}
 // it and returns the tar bytes and the encoded manifest.
 func sealWorkspace(t *testing.T, workspace *os.File, release model.ReleaseRequest) ([]byte, SigningManifest, []byte, error) {
 	t.Helper()
-	tree, m, err := archiveManifest(context.Background(), workspace, release, jsonPlists, fixtureLimits)
+	tree, m, err := archiveManifest(context.Background(), workspace, release, jsonPlists, fixtureLimits, nil)
 	if err != nil {
 		return nil, m, nil, err
 	}
@@ -375,7 +376,7 @@ func TestArchiveManifestRefusesUnsignableArchives(t *testing.T) {
 			if tc.limits != nil {
 				limits = *tc.limits
 			}
-			tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, limits)
+			tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, limits, nil)
 			if err == nil {
 				tree.root.Close()
 			}
@@ -402,7 +403,7 @@ func caseInsensitive(t *testing.T, dir string) bool {
 // between scanning and sealing refuses the seal.
 func TestSealArchiveRefusesOverBudgetAndChangedFiles(t *testing.T) {
 	dir, workspace := archiveWorkspace(t, archiveFixture())
-	tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits)
+	tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,9 +482,15 @@ func archiveTemplateJob(t *testing.T) model.Job {
 }
 
 // archiveHook plays xcodebuild archive: it writes files into the archive
-// command's workspace and records the command.
+// command's workspace and records the command. It answers the build settings
+// query that follows with the App target's settings (no
+// CODE_SIGN_ENTITLEMENTS).
 func archiveHook(t *testing.T, files map[string]archiveFile, archive *Command) func(context.Context, Command, io.Writer, io.Writer) (bool, ProcessResult, error) {
-	return func(_ context.Context, c Command, _, _ io.Writer) (bool, ProcessResult, error) {
+	return func(_ context.Context, c Command, out, _ io.Writer) (bool, ProcessResult, error) {
+		if slices.Contains(c.Args, "-showBuildSettings") {
+			fmt.Fprintf(out, "Resolve Package Graph\n\n[{\"action\":\"build\",\"target\":\"App\",\"buildSettings\":{\"FULL_PRODUCT_NAME\":\"App.app\",\"SRCROOT\":%q}}]\n", c.Dir)
+			return true, ProcessResult{CleanupOK: true}, nil
+		}
 		if !slices.Contains(c.Args, "archive") {
 			return false, ProcessResult{}, nil
 		}

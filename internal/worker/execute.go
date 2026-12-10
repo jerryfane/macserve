@@ -43,6 +43,9 @@ type execution struct {
 	// archiveSealed records that archiveEvidence wrote an ios_archive job's
 	// sealed archive and signing manifest into the protected evidence root.
 	archiveSealed bool
+	// archiveSettings is an ios_archive job's archive build settings,
+	// queried as the job right after its archive (queryArchiveSettings).
+	archiveSettings *archiveBuildSettings
 	// productsSealed records that exportTestProducts wrote a
 	// build-for-testing job's test-products.tar into the protected evidence
 	// root.
@@ -641,6 +644,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		runStderr = x.runnerLaunch.wrap(runStderr)
 	}
 	x.runOrdinaryExit, runErr = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), runStdout, runStderr, x.runEnvironment()...)
+	if runErr == nil && job.Request.Kind == model.IOSArchive {
+		returned = errors.Join(returned, x.queryArchiveSettings(ctx))
+	}
 	if err := stopWatch(); err != nil {
 		// A discovery listing whose cleanup failed or that found
 		// contamination fails the job like one of its own commands
@@ -841,6 +847,20 @@ func (x *execution) observe(ctx context.Context) error {
 // stall is positive (Command.StallTimeout). It reports whether the command
 // ended with an ordinary non-zero process exit.
 func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time.Duration, stdout, stderr io.Writer, env ...string) (bool, error) {
+	command, err := x.recipeCommand(recipe, stall, env...)
+	if err != nil {
+		return false, err
+	}
+	outcome, ordinaryNonZero, err := x.invokeRaw(ctx, command, stdout, stderr)
+	x.result.ExitCode = &outcome.ExitCode
+	x.result.Signal = outcome.Signal
+	return ordinaryNonZero, err
+}
+
+// recipeCommand is the job command of one recipe command (see recipe): its
+// placeholders substituted and, for xcodebuild, the worker's forced options
+// in place of the recipe's.
+func (x *execution) recipeCommand(recipe model.Command, stall time.Duration, env ...string) (Command, error) {
 	replacement := strings.NewReplacer("${CHECKOUT}", filepath.Join(x.workspace, "checkout"), "${WORKSPACE}", x.workspace, "${DERIVED_DATA}", filepath.Join(x.workspace, "derived-data"), "${RESULT_BUNDLE}", filepath.Join(x.workspace, "results.xcresult"), "${SIMULATOR_ID}", x.manifest.DeviceUDID, "${JOB_ID}", x.job.ID, "${DEVELOPER_DIR}", x.job.Profile.DeveloperDir, "${PRODUCTS}", filepath.Join(x.workspace, profiles.ProductsDir))
 	args := make([]string, len(recipe.Args))
 	for i, arg := range recipe.Args {
@@ -848,7 +868,7 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 	}
 	executable := recipe.Executable
 	if filepath.Base(executable) == "xcode-select" {
-		return false, errors.New("xcode-select is forbidden")
+		return Command{}, errors.New("xcode-select is forbidden")
 	}
 	isXcode := filepath.Base(executable) == "xcodebuild"
 	xcodeArgs := args
@@ -859,7 +879,7 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 				break
 			}
 			if arg == "xcode-select" {
-				return false, errors.New("xcode-select is forbidden")
+				return Command{}, errors.New("xcode-select is forbidden")
 			}
 		}
 	}
@@ -873,11 +893,11 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 				testing = true
 			}
 			if arg == "-allowProvisioningUpdates" || arg == "-allowProvisioningDeviceRegistration" || strings.HasPrefix(arg, "-download") {
-				return false, errors.New("Xcode profile or platform fetching is forbidden")
+				return Command{}, errors.New("Xcode profile or platform fetching is forbidden")
 			}
 			if slices.Contains(forcedXcodeOptions, arg) {
 				if i+1 == len(args) {
-					return false, errors.New("missing Xcode option value")
+					return Command{}, errors.New("missing Xcode option value")
 				}
 				i++
 				continue
@@ -897,20 +917,17 @@ func (x *execution) recipe(ctx context.Context, recipe model.Command, stall time
 	}
 	work := path.Join("checkout", x.job.Profile.WorkDir)
 	if err := noSymlinkPath(x.root, work); err != nil {
-		return false, err
+		return Command{}, err
 	}
 	info, err := x.root.Stat(work)
 	if err != nil || !info.IsDir() {
-		return false, errors.New("recipe working directory does not exist")
+		return Command{}, errors.New("recipe working directory does not exist")
 	}
 	command := x.command(executable, args)
 	command.Env = append(command.Env, env...)
 	command.Dir = filepath.Join(x.workspace, filepath.FromSlash(work))
 	command.StallTimeout = stall
-	outcome, ordinaryNonZero, err := x.invokeRaw(ctx, command, stdout, stderr)
-	x.result.ExitCode = &outcome.ExitCode
-	x.result.Signal = outcome.Signal
-	return ordinaryNonZero, err
+	return command, nil
 }
 
 // forcedXcodeOptions are the xcodebuild options (each with one value) the
