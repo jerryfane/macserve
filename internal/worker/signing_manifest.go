@@ -56,12 +56,37 @@ const (
 	maxEntitlementsBytes    = 64 << 10
 )
 
+// An unresolved bundle's reason is 1 to maxReasonBytes bytes from
+// reasonFirst to reasonLast (printable ASCII): reasonPattern validates it,
+// unresolvedReason makes one.
+const (
+	maxReasonBytes = 256
+	reasonFirst    = ' '
+	reasonLast     = '~'
+)
+
 var (
 	bundleIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
 	rootAppPattern    = regexp.MustCompile(`^Products/Applications/[^/]+\.app$`)
 	bundleNamePattern = regexp.MustCompile(`^[^/\x00-\x1f\x7f]{1,255}$`)
-	reasonPattern     = regexp.MustCompile(`^[ -~]{1,256}$`)
+	reasonPattern     = regexp.MustCompile(fmt.Sprintf(`^[%c-%c]{1,%d}$`, reasonFirst, reasonLast, maxReasonBytes))
 )
+
+// unresolvedReason makes reason a valid unresolved reason (reasonPattern):
+// each byte outside reasonFirst..reasonLast becomes '?', and a reason past
+// maxReasonBytes is cut to end in "...".
+func unresolvedReason(reason string) string {
+	bounded := []byte(reason)
+	for i, c := range bounded {
+		if c < reasonFirst || c > reasonLast {
+			bounded[i] = '?'
+		}
+	}
+	if len(bounded) > maxReasonBytes {
+		bounded = append(bounded[:maxReasonBytes-3], "..."...)
+	}
+	return string(bounded)
+}
 
 // SigningManifest is an ios_archive job's signing manifest
 // (signing-manifest.json): the deterministic description of the sealed

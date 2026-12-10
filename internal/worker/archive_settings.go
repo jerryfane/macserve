@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -248,36 +249,28 @@ type entitlementsResolution struct {
 }
 
 // unresolved is an unresolved resolution for reason, made a valid manifest
-// reason: printable ASCII (any other byte becomes '?'), at most 256 bytes.
+// reason (unresolvedReason).
 func unresolved(reason string) entitlementsResolution {
-	bounded := []byte(reason)
-	for i, c := range bounded {
-		if c < ' ' || c > '~' {
-			bounded[i] = '?'
-		}
-	}
-	if len(bounded) > 256 {
-		bounded = append(bounded[:253], "..."...)
-	}
-	return entitlementsResolution{source: EntitlementsUnresolved, reason: string(bounded)}
+	return entitlementsResolution{source: EntitlementsUnresolved, reason: unresolvedReason(reason)}
 }
 
 // entitlements resolves the entitlements a bundle requested from the rows
 // producing it (producingRows): the scheme rows', or, when no scheme row
 // produces it, the all-targets rows'. Each producing row's request is read
 // (targetEntitlements): rows that agree resolve the bundle; rows that
-// disagree, a row whose entitlements file the settings do not name exactly
-// or holds a reference the worker cannot expand exactly, or no producing
-// row (with the failed queries, if any) leave it unresolved. shared is
-// whether another signable bundle of the archive has the bundle's directory
-// name: then no row without PRODUCT_BUNDLE_IDENTIFIER may produce it.
-// Resolution never fails the archive: only an unsafe, oversized or
-// malformed entitlements file a producing row names, or an expansion past
-// maxEntitlementsBytes, is an error.
-func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, shared bool, decode PlistDecoder) (entitlementsResolution, error) {
-	rows := producingRows(s.scheme, bundle, !shared)
-	if len(rows) == 0 {
-		rows = producingRows(s.all, bundle, false)
+// disagree, a row whose entitlements file the settings do not name exactly,
+// is missing from the checkout or holds a reference the worker cannot
+// expand exactly, or no producing row (with the failed queries, if any)
+// leave it unresolved. Resolution never fails the archive: only an unsafe,
+// oversized or malformed entitlements or Info.plist file a row names, or an
+// expansion past maxEntitlementsBytes, is an error.
+func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
+	rows, err := s.producingRows(ctx, workspace, device, s.scheme, bundle, decode)
+	if err == nil && len(rows) == 0 {
+		rows, err = s.producingRows(ctx, workspace, device, s.all, bundle, decode)
+	}
+	if err != nil {
+		return entitlementsResolution{}, err
 	}
 	if len(rows) == 0 {
 		return unresolved(strings.Join(append([]string{"no producing target in build settings"}, s.failures...), "; ")), nil
@@ -303,13 +296,11 @@ func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.F
 // producingRows returns the rows that produce bundle: those whose
 // FULL_PRODUCT_NAME is the bundle's directory name and whose
 // PRODUCT_BUNDLE_IDENTIFIER is its Info.plist CFBundleIdentifier or, when
-// anonymous is set and no row of that product has that identifier, the one
-// distinct row of that product without PRODUCT_BUNDLE_IDENTIFIER (its
-// checked-in Info.plist holds the identifier). Only the scheme's rows, of
-// the targets the archive action built, may be anonymous producers: an
-// -alltargets row without an identifier may be any unused target of that
-// name. Any other row is no match, never evidence against one.
-func producingRows(rows []map[string]string, bundle SignableBundle, anonymous bool) []map[string]string {
+// no row of that product has that identifier, those without
+// PRODUCT_BUNDLE_IDENTIFIER whose own Info.plist proves the identifier
+// (infoPlistIdentity). Any other row is no match, never evidence against
+// one; only an unsafe, oversized or malformed Info.plist is an error.
+func (s *archiveBuildSettings) producingRows(ctx context.Context, workspace *os.File, device uint64, rows []map[string]string, bundle SignableBundle, decode PlistDecoder) ([]map[string]string, error) {
 	name := path.Base(bundle.Path)
 	var matches, unnamed []map[string]string
 	for _, settings := range rows {
@@ -320,15 +311,71 @@ func producingRows(rows []map[string]string, bundle SignableBundle, anonymous bo
 		case bundle.BundleID:
 			matches = append(matches, settings)
 		case "":
-			if !slices.ContainsFunc(unnamed, func(other map[string]string) bool { return maps.Equal(other, settings) }) {
-				unnamed = append(unnamed, settings)
-			}
+			unnamed = append(unnamed, settings)
 		}
 	}
-	if anonymous && len(matches) == 0 && len(unnamed) == 1 {
-		return unnamed
+	if len(matches) > 0 {
+		return matches, nil
 	}
-	return matches
+	for _, settings := range unnamed {
+		proven, err := s.infoPlistIdentity(ctx, workspace, device, settings, bundle, decode)
+		if err != nil {
+			return nil, err
+		}
+		if proven {
+			matches = append(matches, settings)
+		}
+	}
+	return matches, nil
+}
+
+// infoPlistIdentity reports whether a row's effective Info.plist proves it
+// produces bundle: its INFOPLIST_FILE, as Xcode resolves it (a relative
+// path from the row's SRCROOT), read below the checkout like an
+// entitlements file (openCheckoutFile, readCheckoutPlist), has a
+// CFBundleIdentifier that, expanded against the row's settings
+// (expandBuildSettings), is the bundle's. A row without that file, a path
+// or identifier the worker cannot expand exactly, a missing file and any
+// other identifier prove nothing; an unsafe, oversized or malformed file is
+// an error.
+func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (bool, error) {
+	name := settings["INFOPLIST_FILE"]
+	if name == "" || strings.ContainsRune(name, '$') {
+		return false, nil
+	}
+	if !path.IsAbs(name) {
+		root := settings["SRCROOT"]
+		if !path.IsAbs(root) {
+			return false, nil
+		}
+		name = root + "/" + name
+	}
+	file, rel, err := openCheckoutFile(workspace, device, s.workspace, name, "Info.plist")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	decoded, err := readCheckoutPlist(ctx, file, rel, device, 0, "Info.plist", decode)
+	if err != nil {
+		return false, err
+	}
+	var info map[string]any
+	if err := json.Unmarshal(decoded, &info); err != nil || info == nil {
+		return false, fmt.Errorf("Info.plist %s is not a dictionary", strconv.Quote(rel))
+	}
+	identifier, ok := info["CFBundleIdentifier"].(string)
+	if !ok {
+		return false, nil
+	}
+	lookup := func(setting string) (string, bool) {
+		v, ok := settings[setting]
+		return v, ok
+	}
+	expanded, err := expandBuildSettings(identifier, lookup, &expansionBudget{left: maxEntitlementsBytes})
+	return err == nil && expanded == bundle.BundleID, nil
 }
 
 // targetEntitlements reads one producing target's CODE_SIGN_ENTITLEMENTS
@@ -337,11 +384,13 @@ func producingRows(rows []map[string]string, bundle SignableBundle, anonymous bo
 // its build setting references (expandEntitlements) within
 // maxEntitlementsBytes. A target without CODE_SIGN_ENTITLEMENTS requested
 // none; one whose CODE_SIGN_ENTITLEMENTS is not expanded, or relative
-// without an absolute SRCROOT, names no file exactly, and a file holding a
-// reference the worker cannot expand exactly (unexpandableReference) says
-// not exactly what it requests: unresolved. An unsafe path, a file that is
-// not a singly linked regular file of at most 1 MiB, a malformed plist and
-// an expansion past maxEntitlementsBytes are errors.
+// without an absolute SRCROOT, names no file exactly, one whose file is
+// missing from the checkout (a signing-only build phase may generate it)
+// gives no evidence, and a file holding a reference the worker cannot
+// expand exactly (unexpandableReference) says not exactly what it
+// requests: unresolved. An unsafe path, a file that is not a singly linked
+// regular file of at most 1 MiB, a malformed plist and an expansion past
+// maxEntitlementsBytes are errors, whatever else the plist holds.
 func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	name := settings["CODE_SIGN_ENTITLEMENTS"]
 	if name == "" {
@@ -358,12 +407,15 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 		}
 		name = root + "/" + name
 	}
-	file, rel, err := openCheckoutFile(workspace, device, s.workspace, name)
+	file, rel, err := openCheckoutFile(workspace, device, s.workspace, name, "entitlements")
+	if errors.Is(err, fs.ErrNotExist) {
+		return unresolved(fmt.Sprintf("entitlements %s of the producing target do not exist", strconv.Quote(strings.TrimPrefix(name, s.workspace+"/")))), nil
+	}
 	if err != nil {
 		return entitlementsResolution{}, err
 	}
 	defer file.Close()
-	decoded, err := readEntitlementsFile(ctx, file, rel, device, 0, decode)
+	decoded, err := readCheckoutPlist(ctx, file, rel, device, 0, "entitlements", decode)
 	if err != nil {
 		return entitlementsResolution{}, err
 	}
@@ -383,10 +435,10 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 	budget := &expansionBudget{left: maxEntitlementsBytes}
 	expanded, err := expandEntitlements(value, lookup, budget)
 	if err != nil {
-		if reference := (*unexpandableReference)(nil); errors.As(err, &reference) {
-			return unresolved(fmt.Sprintf("entitlements %s: %v", strconv.Quote(rel), err)), nil
-		}
 		return entitlementsResolution{}, archiveRefusal("entitlements %s: %v", strconv.Quote(rel), err)
+	}
+	if budget.unexpandable != nil {
+		return unresolved(fmt.Sprintf("entitlements %s: %v", strconv.Quote(rel), budget.unexpandable)), nil
 	}
 	// json.Marshal of the decoded object (sorted keys, json.Number verbatim)
 	// is its canonical JSON, and the budget kept it within
@@ -399,15 +451,16 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 	return entitlementsResolution{request: entitlementsRequest{canonical, hex.EncodeToString(digest[:])}, source: EntitlementsFromBuildSettings}, nil
 }
 
-// openCheckoutFile opens the file at the absolute slash path name, which
-// must lie below the workspace's checkout directory, one component at a time
-// from the workspace descriptor: never through a symlink or mount point
-// (openDirAt), with ".." returning only to a directory already opened and
-// never above the checkout, so the path means what it would to the kernel.
-// It returns the file, opened without following a symlink, and its
-// workspace-relative path.
-func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name string) (*os.File, string, error) {
-	outside := archiveRefusal("entitlements %s are not a file below the checkout", strconv.Quote(name))
+// openCheckoutFile opens the kind file at the absolute slash path name,
+// which must lie below the workspace's checkout directory, one component at
+// a time from the workspace descriptor: never through a symlink or mount
+// point (openDirAt), with ".." returning only to a directory already opened
+// and never above the checkout, so the path means what it would to the
+// kernel. It returns the file, opened without following a symlink, and its
+// workspace-relative path. A missing component is an error wrapping
+// fs.ErrNotExist.
+func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name, kind string) (*os.File, string, error) {
+	outside := archiveRefusal("%s %s are not a file below the checkout", kind, strconv.Quote(name))
 	rel, ok := strings.CutPrefix(name, workspacePath+"/")
 	if !ok {
 		return nil, "", outside
@@ -441,7 +494,7 @@ func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name str
 		}
 		dir, err := openDirAt(parent, part, device)
 		if err != nil {
-			return nil, "", archiveRefusal("entitlements %s: open %s: %v", strconv.Quote(name), strconv.Quote(strings.Join(append(names, part), "/")), err)
+			return nil, "", archiveRefusal("%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(strings.Join(append(names, part), "/")), err)
 		}
 		dirs, names = append(dirs, dir), append(names, part)
 	}
@@ -451,7 +504,7 @@ func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name str
 	rel = strings.Join(append(names, leaf), "/")
 	fd, err := unix.Openat(int(dirs[len(dirs)-1].Fd()), leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, "", archiveRefusal("entitlements %s: open %s: %v", strconv.Quote(name), strconv.Quote(rel), err)
+		return nil, "", archiveRefusal("%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(rel), err)
 	}
 	return os.NewFile(uintptr(fd), rel), rel, nil
 }
@@ -459,8 +512,25 @@ func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name str
 // expansionBudget is the canonical JSON bytes an expanded entitlements plist
 // may still take: every piece is charged at its exact encoded size before it
 // is written, so expansion never grows past the budget and a plist whose
-// canonical JSON is exactly maxEntitlementsBytes fits.
-type expansionBudget struct{ left int }
+// canonical JSON is exactly maxEntitlementsBytes fits. unexpandable is the
+// first unexpandableReference expandEntitlements met, in key order.
+type expansionBudget struct {
+	left         int
+	unexpandable error
+}
+
+// note records err in b when it is an unexpandableReference, the first one
+// only, and returns nil for it: expansion goes on, so a hard failure later
+// in the plist still fails it. Any other error is returned.
+func (b *expansionBudget) note(err error) error {
+	if reference := (*unexpandableReference)(nil); errors.As(err, &reference) {
+		if b.unexpandable == nil {
+			b.unexpandable = err
+		}
+		return nil
+	}
+	return err
+}
 
 func (b *expansionBudget) spend(n int) error {
 	if n > b.left {
@@ -508,15 +578,19 @@ func jsonStringLen(s string) int {
 // value of a decoded entitlements plist (expandBuildSettings), as Xcode does
 // when it processes entitlements, charging budget exactly the canonical JSON
 // of the result: brackets and quotes, a comma between elements, keys with
-// their colons, and each string piece as escaped. A key holding '$' is
-// an unexpandableReference.
+// their colons, and each string piece as escaped. Keys are visited in
+// sorted order. A key holding '$' or a string the worker cannot expand
+// exactly is recorded in budget.unexpandable (its value left empty) and
+// expansion continues, so the error, an expansion past the budget, never
+// depends on which came first.
 func expandEntitlements(value any, lookup func(string) (string, bool), budget *expansionBudget) (any, error) {
 	switch v := value.(type) {
 	case string:
 		if err := budget.spend(2); err != nil {
 			return nil, err
 		}
-		return expandBuildSettings(v, lookup, budget)
+		expanded, err := expandBuildSettings(v, lookup, budget)
+		return expanded, budget.note(err)
 	case []any:
 		if err := budget.spend(2 + max(len(v)-1, 0)); err != nil {
 			return nil, err
@@ -535,9 +609,12 @@ func expandEntitlements(value any, lookup func(string) (string, bool), budget *e
 			return nil, err
 		}
 		out := make(map[string]any, len(v))
-		for key, item := range v {
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			item := v[key]
 			if strings.ContainsRune(key, '$') {
-				return nil, unexpandable("key %q holds a build setting reference", clip(key, 64))
+				if err := budget.note(unexpandable("key %q holds a build setting reference", clip(key, 64))); err != nil {
+					return nil, err
+				}
 			}
 			if err := budget.spend(jsonStringLen(key) + 3); err != nil {
 				return nil, err

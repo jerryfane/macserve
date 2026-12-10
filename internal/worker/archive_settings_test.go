@@ -265,17 +265,18 @@ func TestArchiveJobRecordsBundleWithoutTargetUnresolved(t *testing.T) {
 }
 
 // An app whose Info.plist is checked in with a literal CFBundleIdentifier
-// has a target without PRODUCT_BUNDLE_IDENTIFIER: being its product's one
-// such target, it produces the app, which requests no entitlements.
+// has a target without PRODUCT_BUNDLE_IDENTIFIER: its INFOPLIST_FILE holds
+// the app's identifier, so it produces the app, which requests no
+// entitlements.
 func TestArchiveJobMatchesTargetWithLiteralInfoPlist(t *testing.T) {
 	files := archiveFixture()
 	delete(files, appIntermediates+"/App.app.xcent")
 	literal := func(dir string) map[string]string {
-		settings := target(dir, "App.app", "", nil)
+		settings := target(dir, "App.app", "", map[string]string{"INFOPLIST_FILE": "App/Info.plist"})
 		delete(settings, "PRODUCT_BUNDLE_IDENTIFIER")
 		return settings
 	}
-	result, m, err, _ := settingsJob(t, files, nil, func(dir string) []map[string]string {
+	result, m, err, _ := settingsJob(t, files, map[string]string{"App/Info.plist": `{"CFBundleIdentifier":"com.example.app"}`}, func(dir string) []map[string]string {
 		return []map[string]string{literal(dir)}
 	}, func(dir string) []map[string]string {
 		return append(fixtureTargets(dir, nil)[1:], literal(dir), target(dir, "Lib.framework", "com.example.lib", nil))
@@ -289,6 +290,105 @@ func TestArchiveJobMatchesTargetWithLiteralInfoPlist(t *testing.T) {
 		fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
 		fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
 	})
+}
+
+// An app embeds a same-project extension the scheme query omits; the
+// project-wide query lists its target without PRODUCT_BUNDLE_IDENTIFIER,
+// its checked-in Info.plist holding the literal identifier: that proves it
+// produces the extension, which requests no entitlements. With a legacy
+// Widget.appex in the scheme, also without PRODUCT_BUNDLE_IDENTIFIER but
+// another identifier in its Info.plist, the legacy row proves nothing and
+// the real widget's exact project row, requesting an App Group, wins.
+func TestReviewR4LiteralExtension(t *testing.T) {
+	for _, schemeDecoy := range []bool{false, true} {
+		t.Run(fmt.Sprint("schemeDecoy=", schemeDecoy), func(t *testing.T) {
+			dir, workspace := archiveWorkspace(t, settingsFixture(`{}`))
+			files := map[string]archiveFile{
+				"checkout/Share/Info.plist":           {`{"CFBundleIdentifier":"com.example.app.widget"}`, 0644},
+				"checkout/Legacy/Info.plist":          {`{"CFBundleIdentifier":"com.example.legacy.widget"}`, 0644},
+				"checkout/Widget/Widget.entitlements": {`{"com.apple.security.application-groups":["group.com.example.app"]}`, 0644},
+			}
+			writeArchiveFiles(t, dir, files, sortedNames(files), 0755)
+			checkout := dir + "/checkout"
+			anonymous := func(plist string) map[string]string {
+				settings := target(checkout, "Widget.appex", "", map[string]string{"INFOPLIST_FILE": plist})
+				delete(settings, "PRODUCT_BUNDLE_IDENTIFIER")
+				return settings
+			}
+			scheme := []map[string]string{target(checkout, "App.app", "com.example.app", nil)}
+			all := []map[string]string{target(checkout, "App.app", "com.example.app", nil), target(checkout, "Watch.app", "com.example.app.watchkitapp", nil), target(checkout, "Lib.framework", "com.example.lib", nil)}
+			want := [2]string{EntitlementsNoneDeclared, `{}`}
+			if schemeDecoy {
+				scheme = append(scheme, anonymous("Legacy/Info.plist"))
+				all = append(all, target(checkout, "Widget.appex", "com.example.app.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Widget/Widget.entitlements"}))
+				want = [2]string{EntitlementsFromBuildSettings, `{"com.apple.security.application-groups":["group.com.example.app"]}`}
+			} else {
+				all = append(all, anonymous("Share/Info.plist"))
+			}
+			settings := &archiveBuildSettings{workspace: dir, scheme: scheme, all: all}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.root.Close()
+			wantBundles(t, m, map[string][2]string{
+				fixtureApp:                               {EntitlementsNoneDeclared, `{}`},
+				fixtureApp + "/PlugIns/Widget.appex":     want,
+				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsNoneDeclared, `{}`},
+				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+			})
+		})
+	}
+}
+
+// A CODE_SIGN_ENTITLEMENTS file a signing-only build phase generates is
+// missing after the unsigned archive: the bundle is unresolved, naming the
+// file, whether the file or a directory above it is missing; the archive
+// and the other bundles stand.
+func TestReviewR4MissingEntitlements(t *testing.T) {
+	for _, name := range []string{"App/Generated.entitlements", "Generated/Sub/App.entitlements"} {
+		t.Run(name, func(t *testing.T) {
+			dir, workspace := archiveWorkspace(t, settingsFixture(`{}`))
+			settings := &archiveBuildSettings{workspace: dir, scheme: app(map[string]string{"CODE_SIGN_ENTITLEMENTS": name})(dir)}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+			if err != nil {
+				t.Fatalf("missing entitlements failed the archive: %v", err)
+			}
+			tree.root.Close()
+			wantBundles(t, m, map[string][2]string{
+				fixtureApp:                               {EntitlementsUnresolved, `entitlements "checkout/` + name + `" of the producing target do not exist`},
+				fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
+				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
+				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
+			})
+		})
+	}
+}
+
+// An entitlements plist with both a reference the worker cannot expand and
+// an expansion past maxEntitlementsBytes fails the archive every time,
+// whichever key the map yields first.
+func TestReviewR4MixedExpansion(t *testing.T) {
+	big := strings.Repeat("a", 60<<10)
+	for _, entitlements := range []string{
+		`{"a":["$(NOT_A_SETTING)"],"z":["$(BIG)","$(BIG)"]}`,
+		`{"a":["$(BIG)","$(BIG)"],"z":["$(NOT_A_SETTING)"]}`,
+		`{"a":["$(BIG)","$(BIG)"],"$(KEY)":true}`,
+	} {
+		dir, workspace := archiveWorkspace(t, settingsFixture(entitlements))
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(workspace.Fd()), &stat); err != nil {
+			t.Fatal(err)
+		}
+		settings := &archiveBuildSettings{workspace: dir, scheme: app(map[string]string{"BIG": big})(dir)}
+		bundle := SignableBundle{Path: "Products/Applications/App.app", BundleID: "com.example.app", PackageType: "APPL"}
+		for i := range 64 {
+			got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, jsonPlists)
+			if err == nil || !strings.Contains(err.Error(), "exceed") {
+				t.Fatalf("%s run %d: got %s (%s), %v; want the expansion refused", entitlements, i, got.source, got.reason, err)
+			}
+		}
+	}
 }
 
 // The scheme's rows win: the archived ReleaseApp target's row resolves the
@@ -621,10 +721,10 @@ func TestArchiveManifestLeavesUnclearBundlesUnresolved(t *testing.T) {
 	}
 }
 
-// An -alltargets row without PRODUCT_BUNDLE_IDENTIFIER may be any unused
-// target of that name, whose checked-in Info.plist may name another
-// identifier: it never produces a bundle. The embedded Widget.appex, whose
-// only same-named row is such a row, is unresolved, not none_declared.
+// An -alltargets row without PRODUCT_BUNDLE_IDENTIFIER and without an
+// INFOPLIST_FILE proving the identifier may be any unused target of that
+// name: it never produces a bundle. The embedded Widget.appex, whose only
+// same-named row is such a row, is unresolved, not none_declared.
 func TestArchiveJobIgnoresAnonymousAllTargetsRow(t *testing.T) {
 	files := archiveFixture()
 	delete(files, appIntermediates+"/App.app.xcent")
@@ -1019,7 +1119,7 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 		if r.IntN(20) == 0 {
 			name = dir + "x/" + strings.Join(parts, "/")
 		}
-		file, rel, err := openCheckoutFile(workspace, uint64(stat.Dev), dir, name)
+		file, rel, err := openCheckoutFile(workspace, uint64(stat.Dev), dir, name, "entitlements")
 		wantRel, ok := walkCheckout(dir, name)
 		if (err == nil) != ok || rel != wantRel {
 			t.Fatalf("case %d: %q opened %q %v, want %q %v", i, name, rel, err, wantRel, ok)
@@ -1230,16 +1330,15 @@ func TestExpandEntitlementsChargeProperty(t *testing.T) {
 
 // Seeded property, its oracle built from explicit producer identities: each
 // case chooses who produces the root app (a scheme row with its
-// identifier, an -alltargets row with it, a scheme row without an
-// identifier, only an -alltargets row without one, or nobody), what each
+// identifier, an -alltargets row with it, a scheme or -alltargets row
+// without an identifier whose Info.plist proves it, or nobody), what each
 // producer's CODE_SIGN_ENTITLEMENTS names, and decoys that never produce
 // it (an unrelated same-named target, the identifier on another product,
 // an -alltargets row with the identifier when the scheme has a producer,
-// an anonymous -alltargets row of the same name), then asserts the sealed
+// a same-named row without an identifier whose Info.plist is absent,
+// missing, unexpandable or another bundle's), then asserts the sealed
 // resolution: never an error, the producers' request, unresolved when no
-// producer exists (a missing producer, an anonymous -alltargets row, an
-// anonymous scheme row of a shared name) with any failed query in the
-// reason.
+// producer exists with any failed query in the reason.
 func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 	dir := t.TempDir()
 	checkout := dir + "/checkout"
@@ -1248,6 +1347,9 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 	}
 	for name, content := range map[string]string{"a": `{"k":"a"}`, "b": `{"k":"b"}`, "c": `{"k":"a"}`, "d": `{"g":"group.$(GROUP)"}`} {
 		writeFile(t, checkout+"/"+name+".entitlements", content)
+	}
+	for name, content := range map[string]string{"own": `{"CFBundleIdentifier":"$(BASE).app"}`, "other": `{"CFBundleIdentifier":"com.example.other"}`, "macro": `{"CFBundleIdentifier":"$(PRODUCT_NAME:rfc1034identifier)"}`} {
+		writeFile(t, checkout+"/"+name+".plist", content)
 	}
 	workspace := openWorkspace(t, dir)
 	var stat unix.Stat_t
@@ -1274,6 +1376,7 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 		{"d.entitlements", `{"g":"group.1"}`, ""},
 		{"$(SRCROOT)/a.entitlements", "", "CODE_SIGN_ENTITLEMENTS of the producing target is not expanded"},
 		{"a.entitlements", "", "the producing target has no absolute SRCROOT"},
+		{"missing.entitlements", "", `entitlements "checkout/missing.entitlements" of the producing target do not exist`},
 	}
 	row := func(product, id string, c choice) map[string]string {
 		settings := map[string]string{"FULL_PRODUCT_NAME": product, "SRCROOT": checkout, "GROUP": "1"}
@@ -1288,12 +1391,22 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 		}
 		return settings
 	}
-	decoy := choices[2]
 	r := rand.New(rand.NewPCG(261, 2))
 	counts := map[string]int{}
+	// anonymous is a row of product without PRODUCT_BUNDLE_IDENTIFIER whose
+	// INFOPLIST_FILE is plist ("" for none), absolute so a relative SRCROOT
+	// does not matter.
+	anonymous := func(product, plist string, c choice) map[string]string {
+		settings := row(product, []string{"", "absent"}[r.IntN(2)], c)
+		settings["BASE"] = "com.example"
+		if plist != "" {
+			settings["INFOPLIST_FILE"] = checkout + "/" + plist
+		}
+		return settings
+	}
+	decoy := choices[2]
 	for i := range 600 {
 		producer := r.IntN(5)
-		shared := r.IntN(4) == 0
 		var failures []string
 		if r.IntN(4) == 0 {
 			failures = []string{"project settings query failed (exit 65)"}
@@ -1314,12 +1427,14 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 			if producer == schemeExact && r.IntN(2) == 0 {
 				all = append(all, row("App.app", "com.example.app", decoy))
 			}
-		case schemeAnonymous:
+		case schemeAnonymous, allAnonymous:
 			c := choices[r.IntN(len(choices))]
 			produced = append(produced, c)
-			scheme = append(scheme, row("App.app", []string{"", "absent"}[r.IntN(2)], c))
-		case allAnonymous:
-			all = append(all, row("App.app", []string{"", "absent"}[r.IntN(2)], choices[r.IntN(len(choices))]))
+			if producer == schemeAnonymous {
+				scheme = append(scheme, anonymous("App.app", "own.plist", c))
+			} else {
+				all = append(all, anonymous("App.app", "own.plist", c))
+			}
 		}
 		if r.IntN(2) == 0 {
 			scheme = append(scheme, row("App.app", "com.example.other", decoy))
@@ -1331,25 +1446,24 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 			scheme = append(scheme, row("Other.app", "com.example.app", decoy))
 		}
 		if r.IntN(2) == 0 {
-			all = append(all, row("App.appex", "", decoy))
+			all = append(all, anonymous("App.appex", "own.plist", decoy))
 		}
-		if producer != allAnonymous && r.IntN(2) == 0 {
-			all = append(all, row("App.app", "", decoy))
+		for _, rows := range []*[]map[string]string{&scheme, &all} {
+			if r.IntN(2) == 0 {
+				*rows = append(*rows, anonymous("App.app", []string{"", "other.plist", "macro.plist", "missing.plist"}[r.IntN(4)], decoy))
+			}
 		}
 		r.Shuffle(len(scheme), func(i, j int) { scheme[i], scheme[j] = scheme[j], scheme[i] })
 		r.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
-		if producer == schemeAnonymous && shared {
-			produced = nil
-		}
 
 		settings := &archiveBuildSettings{workspace: dir, scheme: scheme, all: all, failures: failures}
-		got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, shared, jsonPlists)
+		got, err := settings.entitlements(context.Background(), workspace, uint64(stat.Dev), bundle, jsonPlists)
 		if err != nil {
 			t.Fatalf("case %d: resolution failed the archive: %v", i, err)
 		}
 		counts[got.source]++
 		fail := func(want string) {
-			t.Fatalf("case %d (producer %d, shared %v, produced %+v): got %s %s (%s), want %s\nscheme %v\nall %v", i, producer, shared, produced, got.source, got.request.canonical, got.reason, want, scheme, all)
+			t.Fatalf("case %d (producer %d, produced %+v): got %s %s (%s), want %s\nscheme %v\nall %v", i, producer, produced, got.source, got.request.canonical, got.reason, want, scheme, all)
 		}
 		if len(produced) == 0 {
 			if want := strings.Join(append([]string{noTarget}, failures...), "; "); got.source != EntitlementsUnresolved || got.reason != want {

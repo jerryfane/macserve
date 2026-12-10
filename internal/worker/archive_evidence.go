@@ -164,7 +164,7 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 				continue
 			}
 			var resolved entitlementsResolution
-			if resolved, err = settings.entitlements(ctx, workspace, device, *b, !unique[path.Base(b.Path)], decode); err != nil {
+			if resolved, err = settings.entitlements(ctx, workspace, device, *b, decode); err != nil {
 				break
 			}
 			b.EntitlementsSource, b.UnresolvedReason = resolved.source, resolved.reason
@@ -211,10 +211,10 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 			return kind == unix.S_IFDIR, nil
 		}
 		if kind != unix.S_IFREG || uint64(stat.Nlink) != 1 {
-			return false, archiveRefusal("entitlements %s are not a singly linked regular file", strconv.Quote(rel))
+			return false, archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))
 		}
 		if stat.Size > maxInfoPlistBytes {
-			return false, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
+			return false, archiveRefusal("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
 		}
 		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
@@ -222,7 +222,7 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 		}
 		file := os.NewFile(uintptr(fd), name)
 		defer file.Close()
-		decoded, err := readEntitlementsFile(ctx, file, rel, device, uint64(stat.Ino), decode)
+		decoded, err := readCheckoutPlist(ctx, file, rel, device, uint64(stat.Ino), "entitlements", decode)
 		if err != nil {
 			return false, err
 		}
@@ -242,10 +242,10 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 	return found, nil
 }
 
-// readEntitlementsFile reads and decodes an opened entitlements plist at
-// rel: still a singly linked regular file on the workspace device (and, when
+// readCheckoutPlist reads and decodes an opened kind plist (entitlements,
+// Info.plist) at rel: still a singly linked regular file on the workspace device (and, when
 // ino is non-zero, the inode the caller listed) of at most maxInfoPlistBytes.
-func readEntitlementsFile(ctx context.Context, file *os.File, rel string, device, ino uint64, decode PlistDecoder) ([]byte, error) {
+func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, ino uint64, kind string, decode PlistDecoder) ([]byte, error) {
 	var opened unix.Stat_t
 	if err := fstatFD(int(file.Fd()), &opened); err != nil {
 		return nil, err
@@ -254,7 +254,7 @@ func readEntitlementsFile(ctx context.Context, file *os.File, rel string, device
 		if ino == 0 {
 			return nil, archiveRefusal("entitlements %s are not a singly linked regular file", strconv.Quote(rel))
 		}
-		return nil, archiveRefusal("entitlements %s changed while reading", strconv.Quote(rel))
+		return nil, archiveRefusal("%s %s changed while reading", kind, strconv.Quote(rel))
 	}
 	raw, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxInfoPlistBytes+1))
 	if err != nil {

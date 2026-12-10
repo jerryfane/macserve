@@ -310,14 +310,15 @@ of the archive has the same name), or else the `CODE_SIGN_ENTITLEMENTS` file of 
 (`build_settings`; `none_declared`, `{}`, when the target sets none). The worker queries
 `xcodebuild -showBuildSettings` for the archive's scheme and for every target of its projects; a target produces a
 bundle when its `FULL_PRODUCT_NAME` is the bundle's name and its `PRODUCT_BUNDLE_IDENTIFIER` is the bundle's
-identifier (or, when none has it, the one scheme target of that name without one, if the name is unique in the
-archive), the scheme's targets first. A bundle no target produces, whose producing targets disagree, or whose
+identifier (or, when none has it, a target of that name without one whose checked-in `INFOPLIST_FILE`
+`CFBundleIdentifier`, expanded against its settings, is the bundle's), the scheme's targets first. A bundle no
+target produces, whose producing targets disagree, whose entitlements file is missing from the checkout, or whose
 entitlements file holds a reference the worker cannot expand exactly (an operator such as
 `:rfc1034identifier`, an undefined or nested setting) is recorded `unresolved` with an `unresolved_reason` and no
 entitlements; the archive still succeeds. The signer refuses an unresolved app or app extension; an unresolved
 framework is signed without entitlements. A settings query that exits non-zero cleanly lists nothing (the bundles
 only it would have listed are unresolved, the reason naming the failed query); a cancelled, timed-out, contaminated
-or oversized query, an entitlements file outside the checkout, malformed, or not a singly linked regular file of at
+or oversized query, an entitlements or `INFOPLIST_FILE` file outside the checkout, malformed, or not a singly linked regular file of at
 most 1 MiB, or an expansion over 64 KiB fails the job. Apps and app extensions must carry `build_name` and
 `build_number` (frameworks are exempt); a duplicate bundle identifier, a Mach-O file under `Products` that is not
 a listed executable or a `Frameworks` `.dylib`, or a missing executable fails the job. It then seals the archive as
