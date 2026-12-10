@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"github.com/jerryfane/macserve/internal/worker"
 )
 
 // Entitlement keys the profile derives rather than the build requests.
@@ -26,7 +28,8 @@ const (
 // it of an App Store profile, and TestFlight requires it of the build) and
 // keychain-access-groups (the bundle's own <team>.<bundle id> group from
 // the profile's wildcard when the build requested none). Requested values
-// may use $(AppIdentifierPrefix) and $(TeamIdentifierPrefix), which resolve
+// may use the signing manifest's team prefix macros (worker.TeamPrefixMacros:
+// $(AppIdentifierPrefix) and $(TeamIdentifierPrefix)), which resolve
 // to "<team>.". A requested key the profile lacks, a value it does not
 // allow, a malformed value or a missing required key refuses the bundle.
 func finalEntitlements(requested json.RawMessage, profile Profile, required []string) (map[string]any, error) {
@@ -186,12 +189,16 @@ func matchesAny(patterns []any, s string) bool {
 	return false
 }
 
-// resolveMacros substitutes the team prefix macros in every string and
-// refuses any other $( build setting reference.
+// resolveMacros substitutes the signing manifest's team prefix macros
+// (worker.TeamPrefixMacros) in every string and refuses any other $( build
+// setting reference.
 func resolveMacros(value any, prefix string) (any, error) {
 	switch v := value.(type) {
 	case string:
-		s := strings.ReplaceAll(strings.ReplaceAll(v, "$(AppIdentifierPrefix)", prefix), "$(TeamIdentifierPrefix)", prefix)
+		s := v
+		for _, name := range worker.TeamPrefixMacros() {
+			s = strings.ReplaceAll(s, "$("+name+")", prefix)
+		}
 		if strings.Contains(s, "$(") || strings.Contains(s, "${") {
 			return nil, fmt.Errorf("unresolved build setting in %q", v)
 		}

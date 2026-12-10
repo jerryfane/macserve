@@ -317,7 +317,9 @@ func entitlementsJSON(t *testing.T, value map[string]any) (json.RawMessage, stri
 
 var fixtureRelease = model.ReleaseRequest{BuildName: "2.0.1", BuildNumber: "17"}
 
-// manifestFor is the canonical signing manifest of a tar.
+// manifestFor is the canonical signing manifest of a tar: the app requests
+// appEntitlements from its build settings, the extension declares none, and
+// the framework, which is signed without entitlements, is unresolved.
 func manifestFor(t *testing.T, tarBytes []byte, entries []tarEntry, appEntitlements map[string]any) worker.SigningManifest {
 	t.Helper()
 	sum := sha256.Sum256(tarBytes)
@@ -327,9 +329,9 @@ func manifestFor(t *testing.T, tarBytes []byte, entries []tarEntry, appEntitleme
 		Schema: worker.SigningManifestSchema, BuildName: fixtureRelease.BuildName, BuildNumber: fixtureRelease.BuildNumber,
 		Archive: worker.SealedArchive{Name: profiles.ArchiveArtifact, Root: profiles.ArchivePath, SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(tarBytes)), Entries: len(entries)},
 		Bundles: []worker.SignableBundle{
-			{Path: appPath, BundleID: appID, Executable: "Example", PackageType: "APPL", ShortVersion: "2.0.1", Version: "17", Entitlements: appEnt, EntitlementsSHA256: appSHA},
-			{Path: fmwkPath, BundleID: "com.example.lib", Executable: "Lib", PackageType: "FMWK", Entitlements: empty, EntitlementsSHA256: emptySHA},
-			{Path: extPath, BundleID: extID, Executable: "Widget", PackageType: "XPC!", ShortVersion: "2.0.1", Version: "17", Entitlements: empty, EntitlementsSHA256: emptySHA},
+			{Path: appPath, BundleID: appID, Executable: "Example", PackageType: "APPL", ShortVersion: "2.0.1", Version: "17", Entitlements: appEnt, EntitlementsSHA256: appSHA, EntitlementsSource: worker.EntitlementsFromBuildSettings},
+			{Path: fmwkPath, BundleID: "com.example.lib", Executable: "Lib", PackageType: "FMWK", EntitlementsSource: worker.EntitlementsUnresolved, UnresolvedReason: "no producing target in build settings"},
+			{Path: extPath, BundleID: extID, Executable: "Widget", PackageType: "XPC!", ShortVersion: "2.0.1", Version: "17", Entitlements: empty, EntitlementsSHA256: emptySHA, EntitlementsSource: worker.EntitlementsNoneDeclared},
 		},
 		Dylibs:      []string{dylib},
 		Executables: executablesOf(entries),

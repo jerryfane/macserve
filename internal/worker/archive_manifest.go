@@ -31,9 +31,16 @@ var machOMagics = [][]byte{
 // bundle extension it holds.
 var signableContainers = map[string]string{"PlugIns": ".appex", "Extensions": ".appex", "Frameworks": ".framework", "Watch": ".app"}
 
-// requestedEntitlements is the canonical entitlements JSON a bundle's build
-// requested, by bundle directory name (see archiveEntitlements).
-type requestedEntitlements map[string]json.RawMessage
+// entitlementsRequest is the entitlements a bundle's build requested: their
+// canonical JSON (canonicalEntitlements) and its SHA-256, computed once.
+type entitlementsRequest struct {
+	canonical json.RawMessage
+	digest    string
+}
+
+// requestedEntitlements is each .xcent's request, by bundle directory name
+// (see archiveEntitlements).
+type requestedEntitlements map[string]entitlementsRequest
 
 // isMachO reports whether a scanned regular file starts with a Mach-O magic.
 func (t *archiveTree) isMachO(n archiveNode) (bool, error) {
@@ -102,8 +109,8 @@ func readInfoPlist(ctx context.Context, tree *archiveTree, bundle string, decode
 // at release's version; unique bundle identifiers; and every Mach-O file
 // under Products either a listed bundle's executable or a .dylib directly in
 // a listed app or app extension's Frameworks directory (Dylibs). Archive and
-// Executables are the sealer's; every bundle's entitlements are {} until
-// archiveManifest adds the requested ones.
+// Executables are the sealer's; each bundle's entitlements and their
+// provenance are archiveManifest's.
 func buildSigningManifest(ctx context.Context, tree *archiveTree, release model.ReleaseRequest, decode PlistDecoder) (SigningManifest, error) {
 	m := SigningManifest{Schema: SigningManifestSchema, BuildName: release.BuildName, BuildNumber: release.BuildNumber, Dylibs: []string{}, Executables: []string{}}
 	applications, ok := tree.node("Products/Applications")
@@ -167,10 +174,6 @@ func buildSigningManifest(ctx context.Context, tree *archiveTree, release model.
 					}
 				}
 			}
-		}
-		b.Entitlements = json.RawMessage("{}")
-		if b.Entitlements, b.EntitlementsSHA256, err = canonicalEntitlements(b.Entitlements); err != nil {
-			return m, err
 		}
 		m.Bundles = append(m.Bundles, b)
 	}

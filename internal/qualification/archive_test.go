@@ -102,7 +102,7 @@ func archiveRun(t *testing.T, dir string, edit func(*worker.SigningManifest)) wo
 	m := worker.SigningManifest{
 		Schema: worker.SigningManifestSchema, BuildName: release.BuildName, BuildNumber: release.BuildNumber,
 		Archive:     worker.SealedArchive{Name: profiles.ArchiveArtifact, Root: profiles.ArchivePath, SHA256: tarDigest, SizeBytes: 10240, Entries: 6},
-		Bundles:     []worker.SignableBundle{{Path: "Products/Applications/App.app", BundleID: "com.example.app", Executable: "App", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: json.RawMessage(`{}`), EntitlementsSHA256: hashHex([]byte(`{}`))}},
+		Bundles:     []worker.SignableBundle{{Path: "Products/Applications/App.app", BundleID: "com.example.app", Executable: "App", PackageType: "APPL", ShortVersion: "1.4.0", Version: "42", Entitlements: json.RawMessage(`{}`), EntitlementsSHA256: hashHex([]byte(`{}`)), EntitlementsSource: worker.EntitlementsNoneDeclared}},
 		Dylibs:      []string{},
 		Executables: []string{"Products/Applications/App.app/App"},
 	}

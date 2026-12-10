@@ -484,7 +484,9 @@ including cleanup, release and GitHub App default-branch provenance consistent w
 the request's job ID; and `signing_manifest_sha256` equal to the manifest file. It then copies the archive
 privately, requires the manifest's size and SHA-256, and extracts the copy refusing anything but root-owned
 `0755` directories and `0755`/`0644` regular files below `App.xcarchive/`, traversal, duplicate or case-colliding
-names, and any `0755` set other than the manifest's executables. It refuses an existing `embedded.mobileprovision`,
+names, and any `0755` set other than the manifest's executables. It refuses a signing manifest older than schema 2
+(no entitlements provenance; rebuild the archive), an app or app extension whose entitlements the worker recorded
+`unresolved`, an existing `embedded.mobileprovision`,
 a bundle the admin policy does not list, and a profile that is not this bundle's unexpired App Store profile for the
 team and configured certificate (no `ProvisionedDevices`/`ProvisionsAllDevices`, `beta-reports-active` true, exact
 `application-identifier`, `get-task-allow` false). Each app and app extension is signed with the requested
