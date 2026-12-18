@@ -885,6 +885,18 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 				}
 				continue
 			}
+			if allowed && policy.ProfileSkipPaths {
+				skipped, failure, err := p.skipRun(ctx, policy, pull, run, input, observed, currentKeys, now)
+				if err != nil {
+					return atHead(pull, run, err)
+				}
+				if skipped {
+					if failure != nil {
+						failures = append(failures, atHead(pull, run, failure))
+					}
+					continue
+				}
+			}
 			currentKeys[input.Run.Key] = allowed
 			if allowed {
 				_, err = p.options.Store.AdmitGitHub(ctx, input, now)
@@ -1039,15 +1051,8 @@ func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull
 	if err != nil {
 		return nil, err
 	}
-	if summary := p.skipSummary(ctx, policy, pull, entry, observed); summary != "" {
-		existing, err := p.options.Store.GitHubRun(ctx, key)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if err != nil || existing.JobID == "" {
-			currentKeys[key] = true
-			return p.options.Store.SkipGitHub(ctx, input.Run, pull.Number, summary, now), nil
-		}
+	if skipped, failure, err := p.skipRun(ctx, policy, pull, entry, input, observed, currentKeys, now); skipped || err != nil {
+		return failure, err
 	}
 	if reason := shardProblem(config, input.Admission.Profile); reason != "" {
 		currentKeys[key] = false
@@ -1184,6 +1189,27 @@ func (p *Poller) admitConsumer(ctx context.Context, policy githubwire.Policy, pu
 		return errors.Join(failure, p.options.Store.BlockGitHub(ctx, input.Run, s.blocked, now)), nil
 	}
 	return errors.Join(failure, p.options.Store.AwaitGitHub(ctx, input.Run, s.producer.Run.Key, pull.Number, now)), nil
+}
+
+// skipRun skips entry's run at pull's head when skipSummary selects every
+// changed file and the run has no job yet (admitted before, or by an owner
+// rerun). skipped reports that the run was skipped so the caller does not
+// admit it; failure is a store refusal the poll reports and continues past;
+// err ends the repository's poll.
+func (p *Poller) skipRun(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, input store.GitHubAdmission, observed map[string]bool, currentKeys map[string]bool, now time.Time) (skipped bool, failure, err error) {
+	summary := p.skipSummary(ctx, policy, pull, entry, observed)
+	if summary == "" {
+		return false, nil, nil
+	}
+	existing, err := p.options.Store.GitHubRun(ctx, input.Run.Key)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, nil, err
+	}
+	if err == nil && existing.JobID != "" {
+		return false, nil, nil
+	}
+	currentKeys[input.Run.Key] = true
+	return true, p.options.Store.SkipGitHub(ctx, input.Run, pull.Number, summary, now), nil
 }
 
 // skipSummary is why the policy's matrix_skip_paths, or else entry's own

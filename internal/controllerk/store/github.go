@@ -804,13 +804,13 @@ func (s *Store) BlockGitHub(ctx context.Context, r GitHubRun, reason string, now
 	return nil
 }
 
-// SkipGitHub records that a matrix run of pull request pull is not run (why:
-// summary), published as a neutral check, without admitting code. The run
-// keeps its pull request like an admitted run, so an owner rerun can still
-// start its first attempt. Only a run without an attempt can be skipped:
-// ErrConflict refuses a run that already has a job.
+// SkipGitHub records that a run (matrix entry or profile) of pull request pull
+// is not run (why: summary), published as a neutral check, without admitting
+// code. The run keeps its pull request like an admitted run, so an owner rerun
+// can still start its first attempt. Only a run without an attempt can be
+// skipped: ErrConflict refuses a run that already has a job.
 func (s *Store) SkipGitHub(ctx context.Context, r GitHubRun, pull int, summary string, now time.Time) error {
-	if !validOpaque(r.Key, 256) || r.RepositoryID <= 0 || !controllerconfig.ValidRepository(r.Repository) || !validSHA(r.SHA) || !validOpaque(r.Profile, 256) || !validOpaque(r.Shard, 32) || r.PolicyRevision <= 0 || pull <= 0 || !validReason(summary) || summary == "" || !validTime(now) {
+	if !validOpaque(r.Key, 256) || r.RepositoryID <= 0 || !controllerconfig.ValidRepository(r.Repository) || !validSHA(r.SHA) || !validOpaque(r.Profile, 256) || r.Shard != "" && !validOpaque(r.Shard, 32) || r.PolicyRevision <= 0 || pull <= 0 || !validReason(summary) || summary == "" || !validTime(now) {
 		return ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

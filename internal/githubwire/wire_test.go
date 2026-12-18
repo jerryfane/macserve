@@ -57,14 +57,55 @@ func TestCheckMatrixEntryTimeoutAndSkipPaths(t *testing.T) {
 		mutate func(*MatrixEntry)
 		want   string
 	}{
-		"negative timeout":       {func(e *MatrixEntry) { e.TimeoutSeconds = -1 }, "mac-evidence/full/ipad timeout_seconds -1"},
-		"no include glob":        {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Exclude: []string{"docs/**"}} }, "matrix entry mac-evidence/full/ipad skip_paths has 1 to 32 include"},
-		"invalid glob":           {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Include: []string{"../docs"}} }, `skip_paths glob "../docs" is invalid`},
-		"repeated exclude glob":  {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Include: []string{"a"}, Exclude: []string{"b", "b"}} }, `skip_paths glob "b" is invalid or repeated`},
-		"too many include globs": {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Include: strings.Split(strings.Repeat("a,", MaxSkipPaths)+"b", ",")} }, "skip_paths has 1 to 32"},
+		"negative timeout":      {func(e *MatrixEntry) { e.TimeoutSeconds = -1 }, "mac-evidence/full/ipad timeout_seconds -1"},
+		"no include glob":       {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Exclude: []string{"docs/**"}} }, "matrix entry mac-evidence/full/ipad skip_paths has 1 to 32 include"},
+		"invalid glob":          {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Include: []string{"../docs"}} }, `skip_paths glob "../docs" is invalid`},
+		"repeated exclude glob": {func(e *MatrixEntry) { e.SkipPaths = &SkipPaths{Include: []string{"a"}, Exclude: []string{"b", "b"}} }, `skip_paths glob "b" is invalid or repeated`},
+		"too many include globs": {func(e *MatrixEntry) {
+			e.SkipPaths = &SkipPaths{Include: strings.Split(strings.Repeat("a,", MaxSkipPaths)+"b", ",")}
+		}, "skip_paths has 1 to 32"},
 	} {
 		policy := tieredPolicy()
 		tc.mutate(&policy.Matrix[1])
+		if err := policy.CheckMatrix(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: accepted or wrong error %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// profile_skip_paths requires a repository-form policy with a matrix and
+// matrix_skip_paths.
+func TestCheckMatrixProfileSkipPaths(t *testing.T) {
+	policy := tieredPolicy()
+	policy.MatrixSkipPaths = &SkipPaths{Include: []string{"docs/**"}}
+	policy.ProfileSkipPaths = true
+	if err := policy.CheckMatrix(); err != nil {
+		t.Fatalf("valid profile_skip_paths refused: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		mutate func(*Policy)
+		want   string
+	}{
+		"without matrix_skip_paths": {
+			mutate: func(p *Policy) { p.MatrixSkipPaths = nil; p.ProfileSkipPaths = true },
+			want:   "profile_skip_paths requires matrix_skip_paths",
+		},
+		"without matrix": {
+			mutate: func(p *Policy) {
+				p.Matrix, p.MatrixSkipDrafts, p.MatrixFullLabel, p.MatrixSkipPaths = nil, false, "", nil
+				p.ProfileSkipPaths = true
+			},
+			want: "profile_skip_paths",
+		},
+		"owner form": {
+			mutate: func(p *Policy) {
+				*p = Policy{Owner: "acme", OwnerID: 1, Profiles: []string{"build"}, ProfileSkipPaths: true}
+			},
+			want: "profile_skip_paths",
+		},
+	} {
+		policy := tieredPolicy()
+		tc.mutate(&policy)
 		if err := policy.CheckMatrix(); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: accepted or wrong error %v, want %q", name, err, tc.want)
 		}

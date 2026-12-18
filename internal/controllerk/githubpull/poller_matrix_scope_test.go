@@ -341,3 +341,132 @@ func TestMatrixOwnerRerunRespectsSkipDrafts(t *testing.T) {
 		t.Fatalf("ready rerun: %+v %v %v", run, started, err)
 	}
 }
+
+// profile_skip_paths opts a policy's non-matrix profile checks into the same
+// matrix_skip_paths decision and neutral publication, with the same
+// any-doubt-runs rules. When unset, profile checks still run.
+func TestProfileSkipPaths(t *testing.T) {
+	base := headSHA('b')
+	many := make([]string, githubapi.MaxCompareFiles)
+	for i := range many {
+		many[i] = fmt.Sprintf("docs/page-%d.md", i)
+	}
+	for name, tc := range map[string]struct {
+		optIn       bool
+		files       []githubapi.ChangedFile // nil: the comparison fails
+		base        string
+		skipProfile bool
+		skipMatrix  bool
+		globs       string
+	}{
+		"opted in, all files match": {
+			optIn: true, files: modified("README.md"),
+			skipProfile: true, skipMatrix: true, globs: "**/*.md",
+		},
+		"opted in, one non-matching file": {
+			optIn: true, files: modified("docs/x.md", "App/a.swift"),
+		},
+		"not opted in, all files match": {
+			optIn: false, files: modified("README.md"),
+			skipProfile: false, skipMatrix: true, globs: "**/*.md",
+		},
+		"opted in, comparison fails": {
+			optIn: true,
+		},
+		"opted in, possibly truncated": {
+			optIn: true, files: modified(many...),
+		},
+		"opted in, no base commit": {
+			optIn: true, files: modified("README.md"), base: "-",
+		},
+		"opted in, empty diff": {
+			optIn: true, files: []githubapi.ChangedFile{},
+		},
+		"opted in, rename without previous_filename": {
+			optIn: true, files: []githubapi.ChangedFile{{Filename: "docs/b.md", Status: "renamed"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			policy := matrixPolicy()
+			policy.MatrixSkipPaths = herdrupSkipPaths()
+			policy.ProfileSkipPaths = tc.optIn
+			f := newMatrixFixture(t, policy)
+			pull := matrixPull(1, headSHA('1'))
+			pull.BaseSHA = base
+			if tc.base == "-" {
+				pull.BaseSHA = ""
+			}
+			f.pull(matrixRepo, pull, matrixConfig)
+			if tc.files != nil {
+				f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('1')] = tc.files
+			}
+			f.poll(t)
+			f.poll(t)
+			runs, checks := f.runsByCheck(t, headSHA('1')), f.checksOf(headSHA('1'))
+			if len(runs) != 5 || len(checks) != 5 {
+				t.Fatalf("runs %v checks %v", runs, checks)
+			}
+			build := "mac-evidence/" + nativeBuild
+			buildRun, buildCheck := runs[build], checks[build]
+			if !tc.skipProfile {
+				if buildRun.JobID == "" || buildRun.Skipped != "" || buildCheck.Status != "queued" {
+					t.Fatalf("%s should run: run %+v check %+v", build, buildRun, buildCheck)
+				}
+			} else {
+				want := fmt.Sprintf("all %d changed files match the policy's matrix_skip_paths (%s)", len(tc.files), tc.globs)
+				if buildRun.JobID != "" || !strings.Contains(buildRun.Skipped, want) || buildCheck.Status != "completed" || buildCheck.Conclusion != "neutral" || buildCheck.Output.Title != "Not run: docs/version-only change" || buildCheck.Output.Summary != buildRun.Skipped || buildCheck.ExternalID != "skipped:"+buildRun.Key {
+					t.Fatalf("%s should be skipped (%q): run %+v check %+v", build, want, buildRun, buildCheck)
+				}
+			}
+			for _, entry := range policy.Matrix {
+				checkName := githubwire.CheckName(entry.Profile, entry.Tier, entry.Shard)
+				run, check := runs[checkName], checks[checkName]
+				if !tc.skipMatrix {
+					if run.JobID == "" || run.Skipped != "" || check.Status != "queued" {
+						t.Fatalf("%s should run: run %+v check %+v", checkName, run, check)
+					}
+					continue
+				}
+				want := fmt.Sprintf("all %d changed files match the policy's matrix_skip_paths (%s)", len(tc.files), tc.globs)
+				if run.JobID != "" || !strings.Contains(run.Skipped, want) || check.Status != "completed" || check.Conclusion != "neutral" || check.Output.Title != "Not run: docs/version-only change" || check.Output.Summary != run.Skipped {
+					t.Fatalf("%s should be skipped (%q): run %+v check %+v", checkName, want, run, check)
+				}
+			}
+			f.remote.mu.Lock()
+			compares := f.remote.compares
+			f.remote.mu.Unlock()
+			if want := map[bool]int{true: 1, false: 0}[pull.BaseSHA != ""]; compares != want {
+				t.Fatalf("%d comparisons for two polls of one head, want %d", compares, want)
+			}
+		})
+	}
+
+	// Owner rerun on a skipped profile check starts its first attempt, and a
+	// later poll keeps it.
+	ctx := context.Background()
+	policy := matrixPolicy()
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	policy.ProfileSkipPaths = true
+	f := newMatrixFixture(t, policy)
+	pull := matrixPull(1, headSHA('1'))
+	pull.BaseSHA = base
+	f.pull(matrixRepo, pull, matrixConfig)
+	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('1')] = modified("README.md")
+	f.poll(t)
+	build := "mac-evidence/" + nativeBuild
+	skipped := f.runsByCheck(t, headSHA('1'))[build]
+	if skipped.JobID != "" || skipped.Skipped == "" {
+		t.Fatalf("skipped profile run %+v", skipped)
+	}
+	run, started, err := f.p.Rerun(ctx, matrixRepoID, "", headSHA('1'), nativeBuild, "", f.options.Now())
+	if err != nil || !started || run.Key != skipped.Key || run.JobID == "" || run.Skipped != "" {
+		t.Fatalf("rerun of a skipped profile run: %+v %v %v", run, started, err)
+	}
+	f.poll(t)
+	if after := f.runsByCheck(t, headSHA('1'))[build]; after.JobID != run.JobID || after.Skipped != "" {
+		t.Fatalf("poll after rerun: %+v", after)
+	}
+	if check := f.checksOf(headSHA('1'))[build]; check.Status != "queued" || check.ExternalID != run.JobID {
+		t.Fatalf("check after rerun %+v", check)
+	}
+}

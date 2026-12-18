@@ -55,7 +55,10 @@ import (
 // matched by its path, a renamed one by both its previous and its new path.
 // Any doubt (a failed or possibly truncated comparison, no base commit, a
 // rename without its previous path, a copied, mode-changed, unchanged or
-// unknown-status file, no changed file) runs the matrix.
+// unknown-status file, no changed file) runs the matrix. With
+// ProfileSkipPaths (which requires MatrixSkipPaths), a head that
+// MatrixSkipPaths skips also skips the policy's non-matrix profile checks the
+// same way (neutral check, no job), under the same any-doubt-runs rules.
 type Policy struct {
 	RepositoryID     int64         `json:"repository_id,omitempty"`
 	Repository       string        `json:"repository,omitempty"`
@@ -69,6 +72,7 @@ type Policy struct {
 	MatrixSkipDrafts bool          `json:"matrix_skip_drafts,omitempty"`
 	MatrixFullLabel  string        `json:"matrix_full_label,omitempty"`
 	MatrixSkipPaths  *SkipPaths    `json:"matrix_skip_paths,omitempty"`
+	ProfileSkipPaths bool          `json:"profile_skip_paths,omitempty"`
 	PolicyRevision   int           `json:"policy_revision"`
 	ActionsBotID     int64         `json:"actions_bot_id"`
 	ActionsAppID     int64         `json:"actions_app_id"`
@@ -206,26 +210,26 @@ const (
 // maxLabelRunes is GitHub's limit on a label name.
 const maxLabelRunes = 50
 
-// CheckMatrix refuses a matrix (or matrix_skip_drafts, matrix_skip_paths or
-// matrix_full_label) on an owner-form policy, any option without a matrix, a
-// matrix entry that is not one of the policy's profiles, has an invalid shard
-// name, an incomplete simulator, a tier other than fast or full or a
-// timeout_seconds below zero, or repeats a profile and shard, tiered and
-// untiered entries in one matrix, two entries with one tier and shard (one
-// check name), an entry whose build is not one of the policy's profiles or is
-// a profile with matrix entries, a matrix_full_label without
-// matrix_skip_drafts and a full entry or that is not a GitHub label name, and
-// skip paths (the policy's or an entry's) without an include glob, with more
-// than MaxSkipPaths globs in a list, or with an invalid (ValidSkipPath) or
-// repeated glob. Whether the profile is a simulator template pinning that
-// simulator, whether an entry's timeout is within the template's maximum, and
-// whether a build is a build template that can produce test products for the
-// entry's kind, is checked against the profile registry when the controller
-// starts.
+// CheckMatrix refuses a matrix (or matrix_skip_drafts, matrix_skip_paths,
+// profile_skip_paths or matrix_full_label) on an owner-form policy, any option
+// without a matrix, a matrix entry that is not one of the policy's profiles,
+// has an invalid shard name, an incomplete simulator, a tier other than fast
+// or full or a timeout_seconds below zero, or repeats a profile and shard,
+// tiered and untiered entries in one matrix, two entries with one tier and
+// shard (one check name), an entry whose build is not one of the policy's
+// profiles or is a profile with matrix entries, a matrix_full_label without
+// matrix_skip_drafts and a full entry or that is not a GitHub label name,
+// profile_skip_paths without matrix_skip_paths, and skip paths (the policy's
+// or an entry's) without an include glob, with more than MaxSkipPaths globs
+// in a list, or with an invalid (ValidSkipPath) or repeated glob. Whether the
+// profile is a simulator template pinning that simulator, whether an entry's
+// timeout is within the template's maximum, and whether a build is a build
+// template that can produce test products for the entry's kind, is checked
+// against the profile registry when the controller starts.
 func (p Policy) CheckMatrix() error {
-	options := p.MatrixSkipDrafts || p.MatrixSkipPaths != nil || p.MatrixFullLabel != ""
+	options := p.MatrixSkipDrafts || p.MatrixSkipPaths != nil || p.ProfileSkipPaths || p.MatrixFullLabel != ""
 	if p.OwnerScoped() && (len(p.Matrix) != 0 || options) || options && len(p.Matrix) == 0 {
-		return errors.New("a GitHub policy matrix (and matrix_skip_drafts, matrix_skip_paths and matrix_full_label) requires the repository form and at least one entry")
+		return errors.New("a GitHub policy matrix (and matrix_skip_drafts, matrix_skip_paths, profile_skip_paths and matrix_full_label) requires the repository form and at least one entry")
 	}
 	seen := make(map[[2]string]bool, len(p.Matrix))
 	names := make(map[string]bool, len(p.Matrix))
@@ -268,6 +272,9 @@ func (p Policy) CheckMatrix() error {
 		if !utf8.ValidString(label) || utf8.RuneCountInString(label) > maxLabelRunes || strings.TrimSpace(label) != label || strings.ContainsFunc(label, unicode.IsControl) {
 			return fmt.Errorf("GitHub policy matrix_full_label %q is not a GitHub label name", label)
 		}
+	}
+	if p.ProfileSkipPaths && p.MatrixSkipPaths == nil {
+		return errors.New("GitHub policy profile_skip_paths requires matrix_skip_paths")
 	}
 	if s := p.MatrixSkipPaths; s != nil {
 		return s.check("matrix_skip_paths")
