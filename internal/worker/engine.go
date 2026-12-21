@@ -97,6 +97,8 @@ type Engine struct {
 	mounts func() ([]mounttable.Entry, error)
 	// pause waits d or until ctx ends (contextPause); tests replace it.
 	pause func(ctx context.Context, d time.Duration) error
+	// controls holds each active job's movable deadline controller (job_control.go).
+	controls map[string]*movableDeadline
 }
 
 // VerifiedTree returns the Git tree the engine computed from jobID's

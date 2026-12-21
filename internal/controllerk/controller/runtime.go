@@ -21,9 +21,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// execution is one claimed lease. Its job is the claim's record and never
-// changes: its lease token, worker epoch and deadline are the lease's. Fields
-// a heartbeat reads are guarded as Controller.beatMu says.
+// execution is one claimed lease. Its lease token and worker epoch never
+// change while active; its job.Deadline may be extended when an
+// administrative pause resumes (written holding c.mu and c.beatMu, read
+// holding either). Other fields a heartbeat reads are guarded as
+// Controller.beatMu says.
 type execution struct {
 	job    model.Job
 	source source.Descriptor
@@ -56,15 +58,29 @@ type execution struct {
 	// is when no other unheld execution was active any more, so the idle
 	// check could run.
 	heldAt, idleSince time.Time
+	// qos, qosUntil, paused and pausedAt hold per-job administrative control
+	// state delivered via heartbeat replies; written holding c.mu and
+	// c.beatMu (qos/qosUntil may also auto-revert under c.beatMu in
+	// heartbeat), read holding either. pausedIntervals is guarded by c.mu.
+	qos             string
+	qosUntil        time.Time
+	paused          bool
+	pausedAt        time.Time
+	pausedIntervals []model.PauseInterval
 }
 
-// judgedAt is when a's deadline is judged: when its completion was held, a
-// wait that is not part of the job's execution, or else now.
+// judgedAt is when a's deadline is judged: frozen at heldAt while a
+// completion waits for an idle check, and at pausedAt while an
+// administrative pause holds the job, or else now.
 func (a *execution) judgedAt(now time.Time) time.Time {
-	if !a.heldAt.IsZero() {
-		return a.heldAt
+	t := now
+	if !a.heldAt.IsZero() && a.heldAt.Before(t) {
+		t = a.heldAt
 	}
-	return now
+	if a.paused && !a.pausedAt.IsZero() && a.pausedAt.Before(t) {
+		t = a.pausedAt
+	}
+	return t
 }
 
 // execution returns the active execution of job id, or nil. Callers hold c.mu

@@ -2,13 +2,46 @@
 
 package worker
 
-import "context"
+import (
+	"context"
+	"syscall"
+)
+
+const (
+	prioDarwinProcess = 4      // PRIO_DARWIN_PROCESS
+	prioDarwinBG      = 0x1000 // PRIO_DARWIN_BG
+)
 
 func backgroundCommand(executable string, args []string) (string, []string) {
 	wrapped := make([]string, 0, 8+len(args))
 	wrapped = append(wrapped, "-b", "-c", "background", "/usr/bin/nice", "-n", "10", executable)
 	wrapped = append(wrapped, args...)
 	return "/usr/sbin/taskpolicy", wrapped
+}
+
+// setProcessQoS applies or clears PRIO_DARWIN_BG on pid. When background is
+// true and the process is already in Darwin background QoS (for example,
+// started under taskpolicy -b -c background), it leaves the process untouched
+// and reports changed=false so a subsequent normal request will not clear its
+// original background QoS.
+func setProcessQoS(pid int, background bool) (bool, error) {
+	if background {
+		r1, _, errno := syscall.Syscall(syscall.SYS_GETPRIORITY, uintptr(prioDarwinProcess), uintptr(pid), 0)
+		if errno != 0 {
+			return false, errno
+		}
+		if r1 != 0 {
+			return false, nil
+		}
+	}
+	prio := uintptr(0)
+	if background {
+		prio = uintptr(prioDarwinBG)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_SETPRIORITY, uintptr(prioDarwinProcess), uintptr(pid), prio); errno != 0 {
+		return false, errno
+	}
+	return true, nil
 }
 
 // inspectProcesses lists processes from the kernel in-process, so cleanup

@@ -124,8 +124,9 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
   counting the same failure repeatedly.
   Required selectors match canonical test IDs or suite identity/prefix, never a bare display-name fallback.
   Test JSON capture and parsing share the same 32 MiB input bound.
-- `internal/workerclient`: authenticated Unix peer credentials, heartbeat cancellation, streamed logs and
-  durable completion replay. Retrying delivery does not execute the job again. Uncertain cleanup stops dispatch.
+- `internal/workerclient`: authenticated Unix peer credentials, heartbeat cancellation, per-job QoS and
+  pause/resume control with movable deadlines, streamed logs and durable completion replay. Retrying delivery
+  does not execute the job again. Uncertain cleanup stops dispatch.
   Transiently failed heartbeat, log and stage requests are retried within the controller's lease window; log
   chunks carry a per-lease `seq` the store records once (see configuration, #174).
 - `internal/source`: isolated controller-side Git fetch, exact commit/tree verification and bounded deterministic
@@ -533,7 +534,10 @@ and a survivor quarantines the account). A worker that stops while a completion 
 lanes and runs that `Recover` first. The controller claims nothing while a completion is held and keeps it on its
 heartbeats while another unheld lease is active, then for the idle check and delivery
 (cleanup + delivery + heartbeat windows); a held job's deadline is judged when it was held, so the wait never times it
-out. A lost heartbeat (a worker restart) ends it as for any lease: interrupted, quiescence required. While
+out. Heartbeat replies (`protocol.Heartbeat`) also carry per-job administrative control (`qos` and `paused`) alongside
+`cancel` and the movable `deadline`: the worker freezes its local deadline timer and stall watchdog while paused,
+signals `SIGSTOP`/`SIGCONT` via `_job-signal`, applies or reverts `PRIO_DARWIN_BG` on the job's labelled process set
+via `_job-qos`, and always sends `SIGCONT` before `SIGTERM` during cleanup or cancellation. A lost heartbeat (a worker restart) ends it as for any lease: interrupted, quiescence required. While
 draining, the broker claims nothing, lets running jobs finish, and the next idle `Recover` runs the full quiesce and
 admission: contamination quarantines exactly as with one job, a clean account resumes intake. Only a completion with
 `cleanup_ok=false` fences the epoch, so only it makes the worker register a new one; an unattributed process seen beside

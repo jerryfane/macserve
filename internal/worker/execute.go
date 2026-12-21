@@ -287,8 +287,8 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if job.Deadline != nil && job.Deadline.Before(deadline) {
 		deadline = *job.Deadline
 	}
-	ctx, deadlineCancel := context.WithDeadline(parent, deadline)
-	defer deadlineCancel()
+	ctx, stopControl := e.initJobControl(job.ID, parent, deadline)
+	defer stopControl()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	x := &execution{engine: e, job: job, result: &result, workspace: filepath.Join(e.options.WorkspaceRoot, job.ID), sink: sink, cancel: cancel, logs: &logState{}, manifest: manifest{JobID: job.ID, DeveloperDir: job.Profile.DeveloperDir}}

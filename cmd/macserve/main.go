@@ -30,13 +30,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, count)
 		return 0
-	case "_job-exec", "_job-signal", "_job-login-items":
+	case "_job-exec", "_job-signal", "_job-qos", "_job-login-items":
 		var err error
-		if args[0] == "_job-exec" {
+		switch args[0] {
+		case "_job-exec":
 			err = worker.PrivateJobExec(args[1:])
-		} else if args[0] == "_job-login-items" {
+		case "_job-login-items":
 			err = worker.PrivateJobLoginItems(args[1:])
-		} else {
+		case "_job-qos":
+			err = worker.PrivateJobQoS(args[1:])
+		default:
 			err = worker.PrivateJobSignal(args[1:])
 		}
 		if err != nil {

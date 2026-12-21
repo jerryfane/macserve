@@ -37,9 +37,16 @@ type Lease struct {
 	Source worker.Source `json:"source"`
 }
 
+const (
+	QoSBackground = "background"
+	QoSNormal     = "normal"
+)
+
 type Heartbeat struct {
 	Cancel   bool      `json:"cancel"`
 	Deadline time.Time `json:"deadline"`
+	QoS      string    `json:"qos,omitempty"`
+	Paused   bool      `json:"paused,omitempty"`
 }
 
 // Stage reports a lease's stage. Held (with Finalizing) reports that the

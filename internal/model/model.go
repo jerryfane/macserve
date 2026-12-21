@@ -524,6 +524,15 @@ type Job struct {
 	// alters the job's state, exit code, reason, logs or signed receipt; pull
 	// mode uses it to start at most one automatic rerun when eligible.
 	InfraRetry InfraRetry `json:"infra_retry,omitempty"`
+	// PausedIntervals records administrative pause intervals of a build job
+	// whose deadline was extended on resume; omitted when never paused.
+	PausedIntervals []PauseInterval `json:"paused_intervals,omitempty"`
+}
+
+// PauseInterval records one administrative pause of a running build job.
+type PauseInterval struct {
+	PausedAt  time.Time `json:"paused_at"`
+	ResumedAt time.Time `json:"resumed_at"`
 }
 
 // InfraRetry names an infrastructure retry hint recorded with a failed job.

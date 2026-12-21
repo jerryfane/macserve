@@ -533,6 +533,29 @@ func (c *Controller) checkActive(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	// Enforce admin QoS auto-revert (30 min) and pause auto-resume (30 min)
+	// before checking deadlines.
+	for i, a := range executions {
+		if !c.holds(a) {
+			continue
+		}
+		if a.qos == protocol.QoSBackground && !a.qosUntil.IsZero() && !now.Before(a.qosUntil) {
+			c.beatMu.Lock()
+			a.qos = ""
+			a.qosUntil = time.Time{}
+			c.beatMu.Unlock()
+		}
+		if a.paused && !a.pausedAt.IsZero() && !now.Before(a.pausedAt.Add(AdminPauseMaxDuration)) {
+			if extended, err := c.resumeExecution(ctx, a, now); err == nil {
+				d := extended
+				jobs[i].Deadline = &d
+			}
+		}
+		if a.job.Deadline != nil && (jobs[i].Deadline == nil || a.job.Deadline.After(*jobs[i].Deadline)) {
+			d := *a.job.Deadline
+			jobs[i].Deadline = &d
+		}
+	}
 	// A job past its deadline records the deadline as its cause before any
 	// readiness cancellation can.
 	for i, a := range executions {
@@ -569,6 +592,10 @@ func (c *Controller) checkExecution(ctx context.Context, a *execution, now time.
 	if c.closed || !c.holds(a) {
 		c.mu.Unlock()
 		return
+	}
+	if a.job.Deadline != nil && (job.Deadline == nil || a.job.Deadline.After(*job.Deadline)) {
+		d := *a.job.Deadline
+		job.Deadline = &d
 	}
 	deadline := job.Deadline != nil && !a.judgedAt(now).Before(*job.Deadline)
 	if job.CancelRequested && a.cancellingSince.IsZero() {

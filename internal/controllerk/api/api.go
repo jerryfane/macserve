@@ -52,7 +52,13 @@ type Options struct {
 	// (githubpull.Poller.CheckName), which a tiered matrix entry takes from
 	// its policy; required with GitHubRerun.
 	GitHubCheckName func(store.GitHubRun) string
-	Now             func() time.Time
+	// JobQoS, JobPause and JobResume are the controller's per-job admin
+	// control hooks for POST /v1/admin/jobs/{id}/qos, /pause and /resume;
+	// nil refuses the corresponding route with 422.
+	JobQoS    func(ctx context.Context, id, mode string) (controller.JobQoSStatus, error)
+	JobPause  func(ctx context.Context, id string) (controller.JobPauseStatus, error)
+	JobResume func(ctx context.Context, id string) (controller.JobPauseStatus, error)
+	Now       func() time.Time
 	// ServiceVersion is the controller's build version, reported as
 	// capabilities' service_version: the release tag for a release build.
 	ServiceVersion string
@@ -242,6 +248,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, state)
 	case path == "/v1/admin/github/rerun" && r.Method == http.MethodPost:
 		h.githubRerun(w, r)
+	case strings.HasPrefix(path, "/v1/admin/jobs/") && r.Method == http.MethodPost:
+		h.adminJob(w, r, p)
 	default:
 		writeError(w, store.ErrNotFound)
 	}
@@ -263,6 +271,14 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code, message = 403, "forbidden", "permission denied"
 	case errors.Is(err, ErrNoGitHubPull):
 		status, code, message = 422, "unsupported_request", ErrNoGitHubPull.Error()
+	case errors.Is(err, ErrNoAdminJobControl):
+		status, code, message = 422, "unsupported_request", ErrNoAdminJobControl.Error()
+	case errors.Is(err, controller.ErrJobPauseUnsupported):
+		status, code, message = 422, "unsupported_request", controller.ErrJobPauseUnsupported.Error()
+	case errors.Is(err, controller.ErrJobNotRunning):
+		status, code, message = 409, "job_not_running", controller.ErrJobNotRunning.Error()
+	case errors.Is(err, controller.ErrJobPauseDeadline):
+		status, code, message = 409, "pause_deadline_too_close", controller.ErrJobPauseDeadline.Error()
 	case errors.Is(err, githubpull.ErrIneligible):
 		status, code, message = 409, "not_eligible", "the head is no longer an eligible open pull request head of that run"
 	case errors.Is(err, githubpull.ErrNoProducts):

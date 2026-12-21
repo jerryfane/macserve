@@ -75,6 +75,16 @@ func incomplete(p Payload) []string {
 	require(p.Request.Kind.Known(), "job kind")
 	require(p.ExitCode != nil && *p.ExitCode == 0 && p.Signal == "", "successful exit")
 	require(!p.CreatedAt.IsZero() && !p.StartedAt.IsZero() && !p.FinishedAt.IsZero() && !p.SealedAt.IsZero() && !p.StartedAt.Before(p.CreatedAt) && !p.FinishedAt.Before(p.StartedAt) && !p.SealedAt.Before(p.FinishedAt) && p.Deadline != nil && !p.Deadline.Before(p.StartedAt) && p.WorkerEpoch != "", "execution timing")
+	if len(p.PausedIntervals) > 0 {
+		validIntervals := true
+		for _, iv := range p.PausedIntervals {
+			if iv.PausedAt.IsZero() || iv.ResumedAt.IsZero() || iv.ResumedAt.Before(iv.PausedAt) {
+				validIntervals = false
+				break
+			}
+		}
+		require(validIntervals, "paused intervals")
+	}
 	// Final evidence extraction and cleanup may finish after the execution deadline.
 	require(p.Resources.TimeoutSeconds > 0 && p.Resources.TimeoutSeconds == p.Request.TimeoutSeconds && p.Resources.MemoryLimitMiB > 0 && p.Resources.PeakMemoryMiB >= 0 && p.Resources.CleanupRequired && p.Resources.CleanupOK, "resource and cleanup policy")
 	// Success needs a well-formed lane record whose cleanup reached a verdict:

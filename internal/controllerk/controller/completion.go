@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -200,8 +201,21 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 	if a.finalizingSince.IsZero() {
 		a.finalizingSince = c.options.Now()
 	}
-	// A held completion's deadline is judged when it was held.
+	// A held completion's deadline is judged when it was held; a paused job
+	// freezes its deadline at pausedAt and closes its pause interval.
 	heldAt := a.heldAt
+	pausedAt := time.Time{}
+	if a.paused {
+		pausedAt = a.pausedAt
+	}
+	pausedIntervals := slices.Clone(a.pausedIntervals)
+	if a.paused && !a.pausedAt.IsZero() {
+		now := c.options.Now().UTC()
+		if now.Before(a.pausedAt) {
+			now = a.pausedAt
+		}
+		pausedIntervals = append(pausedIntervals, model.PauseInterval{PausedAt: a.pausedAt.UTC(), ResumedAt: now})
+	}
 	source := a.source.Source
 	c.mu.Unlock()
 	normalized, err := c.verifyResult(ctx, job, result, source)
@@ -226,11 +240,15 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 			return err
 		}
 		judged := c.options.Now()
-		if !heldAt.IsZero() {
+		if !heldAt.IsZero() && heldAt.Before(judged) {
 			judged = heldAt
 		}
+		if !pausedAt.IsZero() && pausedAt.Before(judged) {
+			judged = pausedAt
+		}
+		current.PausedIntervals = pausedIntervals
 		normalizeCancellation(&normalized, current, judged)
-		completion := Completion{InputDigest: digest, Result: normalized}
+		completion := Completion{InputDigest: digest, Result: normalized, PausedIntervals: pausedIntervals}
 		if len(seal.Seal) > 0 {
 			completion.Seal = &seal
 		}

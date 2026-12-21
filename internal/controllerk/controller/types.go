@@ -22,6 +22,15 @@ var (
 	// completion records an unsuccessful terminal result, keeping the
 	// worker's cleanup proof, instead of leaving the job unfinished.
 	ErrReceiptRefused = errors.New("receipt refused")
+	// ErrJobNotRunning refuses admin job control (qos, pause, resume) on a
+	// job that is not currently running on the worker.
+	ErrJobNotRunning = errors.New("job is not currently running")
+	// ErrJobPauseUnsupported refuses pausing any job other than a plain build
+	// job without build_for_testing.
+	ErrJobPauseUnsupported = errors.New("only plain build jobs without build_for_testing can be paused")
+	// ErrJobPauseDeadline refuses pausing a build job whose remaining
+	// deadline is below AdminPauseMinRemaining.
+	ErrJobPauseDeadline = errors.New("remaining job deadline must be at least 10 minutes to pause")
 )
 
 // DispatchCancel is a BeforeDispatch refusal that cancels the job for Cause,
@@ -87,10 +96,27 @@ type Sealing struct {
 }
 
 type Completion struct {
-	InputDigest string          `json:"input_digest"`
-	Result      worker.Result   `json:"result"`
-	Receipt     json.RawMessage `json:"receipt,omitempty"`
+	InputDigest     string                `json:"input_digest"`
+	Result          worker.Result         `json:"result"`
+	Receipt         json.RawMessage       `json:"receipt,omitempty"`
+	PausedIntervals []model.PauseInterval `json:"paused_intervals,omitempty"`
 	// Seal is the worker's build seal; completions recorded before seals
 	// have none.
 	Seal *buildseal.Envelope `json:"seal,omitempty"`
+}
+
+// JobQoSStatus is the reply of SetJobQoS.
+type JobQoSStatus struct {
+	JobID    string     `json:"job_id"`
+	Mode     string     `json:"mode"`
+	RevertAt *time.Time `json:"revert_at,omitempty"`
+}
+
+// JobPauseStatus is the reply of PauseJob and ResumeJob.
+type JobPauseStatus struct {
+	JobID        string     `json:"job_id"`
+	Paused       bool       `json:"paused"`
+	PausedAt     *time.Time `json:"paused_at,omitempty"`
+	AutoResumeAt *time.Time `json:"auto_resume_at,omitempty"`
+	Deadline     *time.Time `json:"deadline,omitempty"`
 }
