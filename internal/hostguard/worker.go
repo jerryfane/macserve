@@ -44,13 +44,33 @@ func BrokerIdentity(jobUID, jobGID, controllerUID, ownerUID uint32) error {
 	if err := JobLoginListable(ctx, account.Username); err != nil {
 		return err
 	}
-	// This only checks an existing domain. It never creates a GUI login.
-	cmd := exec.CommandContext(ctx, "/bin/launchctl", "print", "gui/"+account.Uid)
+	return jobGUISession(ctx, account.Uid, &syscall.Credential{Uid: jobUID, Gid: jobGID, Groups: []uint32{}}, "/bin/launchctl")
+}
+
+// jobGUISession checks that the job account's GUI domain exists. It only
+// prints an existing domain; it never creates a GUI login. cred nil runs the
+// check as the caller (tests).
+func jobGUISession(ctx context.Context, uid string, cred *syscall.Credential, launchctlPath string) error {
+	cmd := exec.Command(launchctlPath, "print", "gui/"+uid)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C", "LC_ALL=C"}
 	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: jobUID, Gid: jobGID, Groups: []uint32{}}}
-	cmd.WaitDelay = 100 * time.Millisecond
-	if err := cmd.Run(); err != nil {
+	if cred != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+	}
+	_, err, cutShort := runToDeadline(ctx, cmd)
+	if cutShort {
+		// Still running at its deadline, the check observed nothing:
+		// inconclusive, not a missing session (#215, Studio 2026-12-21
+		// 04:16:49Z: a killed check published isolation_unavailable and
+		// cancelled running jobs; the next probe found the session). The
+		// check runs as the job account, which could stop it; that only
+		// withholds evidence, and maintenance turns repeated probes without
+		// evidence into invalid health after the probe outage bound. Any
+		// command that ended before the deadline, including one the job
+		// signalled, is judged on its own status.
+		return fmt.Errorf("dedicated job GUI session check cut short: %w", ctx.Err())
+	}
+	if err != nil {
 		return fmt.Errorf("dedicated job GUI session unavailable: %w", err)
 	}
 	return nil
