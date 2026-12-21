@@ -614,3 +614,36 @@ func TestGitHubAdmissionDeadlineCancelDefersPublicationUntilRerun(t *testing.T) 
 		})
 	}
 }
+
+// #283 review (F1): a run the poller holds back instead of rerunning (a PR
+// turned draft, awaiting products) left its timeout-only admission
+// cancellation unpublished for as long as it stayed eligible. The deferral
+// is bounded: the cancellation publishes once admissionDeadlineDeferral has
+// passed without a rerun.
+func TestGitHubAdmissionDeadlineDeferralIsBoundedWithoutRerun(t *testing.T) {
+	ctx := context.Background()
+	s, _ := githubStore(t)
+	first, err := s.AdmitGitHub(ctx, githubFixture(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaintainGitHub(ctx, first.RepositoryID, map[string]bool{first.Key: true}, testNow); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := s.NextGitHubPublication(ctx, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	cancelQueued(t, s, first, model.CancelReason{Source: model.CancelWorkerAdmission, Detail: "lane admission: context deadline exceeded"}, testNow)
+	almost := testNow.Add(admissionDeadlineDeferral - time.Second)
+	if pub, err := s.NextGitHubPublication(ctx, almost); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deadline cancel published inside the deferral: %+v %v", pub, err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow.Add(admissionDeadlineDeferral))
+	if err != nil || pub.Run.JobID != first.JobID || pub.Run.CheckID != 71 {
+		t.Fatalf("held-back deadline cancel after the deferral: %+v %v", pub, err)
+	}
+}

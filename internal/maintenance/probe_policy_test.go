@@ -290,6 +290,16 @@ func TestMidStatusReadRaceBlocksAdmissionWithoutCancelling(t *testing.T) {
 	if status.Valid || err != nil {
 		t.Fatalf("unreadable mid evidence: valid=%t err=%v", status.Valid, err)
 	}
+	// #286: the status read's own 5 s cap under a live probe deadline (and
+	// a killed ACL inspection) is no evidence either, not a mismatch finding.
+	for _, inner := range []error{fmt.Errorf("status read: %w", context.DeadlineExceeded), fmt.Errorf("acl: %w", exec.ErrWaitDelay)} {
+		live, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		status, err = midPersistenceStatus(live, worker.Options{}, read(inner))
+		cancel()
+		if status.Valid || !withoutEvidence(err) {
+			t.Fatalf("mid read %v: valid=%t err=%v", inner, status.Valid, err)
+		}
+	}
 	status, err = midPersistenceStatus(context.Background(), worker.Options{}, read(nil))
 	if !status.Valid || err != nil {
 		t.Fatalf("clean mid read: valid=%t err=%v", status.Valid, err)

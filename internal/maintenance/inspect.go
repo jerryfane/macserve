@@ -59,10 +59,11 @@ func Check(ctx context.Context, c Config) (health.Health, error) {
 // midPersistenceStatus is the probe's mid-inspection persistence status read.
 // Missing or unreadable evidence is recorded as invalid persistence, never
 // readiness, and the probe continues, preserving the last successful
-// timestamp without claiming a fresh scan. A read without evidence, the
-// probe's deadline or a raced read (worker.ErrAttestationReadUnstable), is
-// returned so withoutEvidence carries the last valid health instead of
-// cancelling, as for observe's first status read (#215).
+// timestamp without claiming a fresh scan. A read that failed without
+// evidence (withoutEvidence: the probe's deadline, the status read's own 5 s
+// cap, a killed ACL inspection, a raced read) is returned so publication
+// carries the last valid health instead of cancelling, as for observe's
+// first status read (#215, #286).
 func midPersistenceStatus(ctx context.Context, opts worker.Options, read func(context.Context, worker.Options) (worker.PersistenceAttestationMetadata, error)) (worker.PersistenceAttestationMetadata, error) {
 	status, err := read(ctx, opts)
 	if err == nil {
@@ -72,7 +73,7 @@ func midPersistenceStatus(ctx context.Context, opts worker.Options, read func(co
 	if ctx.Err() != nil {
 		return status, ctx.Err()
 	}
-	if errors.Is(err, worker.ErrAttestationReadUnstable) {
+	if withoutEvidence(err) {
 		return status, err
 	}
 	return status, nil
