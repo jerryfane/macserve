@@ -319,3 +319,30 @@ func TestVerifyHotPersistenceSharesReadLockAndBlocksOnWriter(t *testing.T) {
 		t.Fatalf("verifyHotPersistence bypassed writer LOCK_EX: inspected=%t err=%v", inspected, err)
 	}
 }
+
+// #283 review (F2): hot admissions hold the shared lock for up to a bracket
+// (hotInspectionShare) and several lanes overlap after a drain pause lifts;
+// a revocation that waited only 1s for the exclusive lock failed behind them
+// and left a contaminated attestation valid. A writer waits readers out.
+func TestRevocationWaitsOutOverlappingAdmissionReaders(t *testing.T) {
+	options, expected := attestationFixture(t)
+	attestFixture(t, options, expected, false)
+	lockPath := filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock")
+	reader, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := syscall.Flock(int(reader.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	released := time.AfterFunc(2*time.Second, func() { syscall.Flock(int(reader.Fd()), syscall.LOCK_UN) })
+	defer released.Stop()
+	if err := revokePersistenceAttestation(options, ErrContamination); err != nil {
+		t.Fatalf("revocation failed behind an admission reader: %v", err)
+	}
+	status, err := PersistenceAttestationStatus(context.Background(), options)
+	if err != nil || status.Valid || !status.NeedsReview {
+		t.Fatalf("status after revocation: %+v %v", status, err)
+	}
+}

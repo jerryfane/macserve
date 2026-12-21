@@ -912,6 +912,10 @@ func (s *Store) ObserveGitHubHead(ctx context.Context, repoID int64, pr int, sha
 	return err
 }
 
+// admissionDeadlineDeferral bounds how long NextGitHubPublication holds back
+// a timeout-only admission cancellation waiting for its automatic rerun.
+const admissionDeadlineDeferral = 5 * time.Minute
+
 // isAdmissionDeadlineCancel reports a job cancelled solely because worker
 // admission ran out of its own deadline without observing a positive finding
 // (#280: 8 occurrences on Studio 2026-12-14..21, e.g. j_95064355 -> j_916ae93f).
@@ -970,7 +974,7 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 		failures    int
 		deadlineCut bool
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT o.run_key,o.generation,o.failures,r.blocked,r.skipped,COALESCE(j.state,''),j.cancel_reason
+	rows, err := tx.QueryContext(ctx, `SELECT o.run_key,o.generation,o.failures,r.blocked,r.skipped,COALESCE(j.state,''),j.cancel_reason,COALESCE(j.updated_at,0)
  FROM github_outbox o JOIN github_runs r ON r.run_key=o.run_key LEFT JOIN jobs j ON j.id=r.current_job
  WHERE o.next_at<=? AND o.lease_until<=?
  ORDER BY r.current_job='' AND r.blocked<>'',CASE WHEN j.updated_at>o.next_at THEN 0 ELSE o.next_at END,r.check_id<>0,COALESCE(j.updated_at,0),o.run_key`, now.UnixNano(), now.UnixNano())
@@ -982,11 +986,15 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 		var c candidate
 		var blocked, skipped, state string
 		var cancelReason []byte
-		if err = rows.Scan(&c.key, &c.generation, &c.failures, &blocked, &skipped, &state, &cancelReason); err != nil {
+		var updated int64
+		if err = rows.Scan(&c.key, &c.generation, &c.failures, &blocked, &skipped, &state, &cancelReason, &updated); err != nil {
 			rows.Close()
 			return GitHubPublication{}, err
 		}
-		c.deadlineCut = blocked == "" && skipped == "" && isAdmissionDeadlineCancel(model.State(state), cancelReason)
+		// The deferral is bounded in time: a run the poller holds back
+		// (draft, awaiting products) instead of rerunning still publishes
+		// its cancellation once admissionDeadlineDeferral has passed.
+		c.deadlineCut = blocked == "" && skipped == "" && now.Sub(time.Unix(0, updated)) < admissionDeadlineDeferral && isAdmissionDeadlineCancel(model.State(state), cancelReason)
 		candidates = append(candidates, c)
 		if !c.deadlineCut {
 			break

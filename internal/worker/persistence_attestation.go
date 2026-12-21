@@ -32,6 +32,13 @@ const persistenceAttestationFile = "persistence-attestation.json"
 
 const persistenceAttestationLockTimeout = time.Second
 
+// persistenceAttestationWriteLockTimeout bounds a writer's wait for the
+// exclusive lock (revocation, review, scan publish). Hot admissions hold the
+// shared lock for up to hotInspectionShare per bracket, and several lanes'
+// brackets overlap after a drain pause lifts, so writers wait out two
+// brackets: a revocation must not fail behind readers (#283 review).
+const persistenceAttestationWriteLockTimeout = 2*hotInspectionShare + persistenceAttestationLockTimeout
+
 var errPersistenceAttestationRevoked = errors.New("persistence attestation unavailable or revoked; reviewed acceptance and reset required")
 
 // errPersistenceRebindRefused marks a stored attestation that a strict build
@@ -127,7 +134,7 @@ func withAttestationLock(options Options, operation func(*os.Root) error) error 
 }
 
 func withAttestationLockContext(ctx context.Context, options Options, operation func(*os.Root) error) error {
-	return withAttestationFileLock(ctx, options, persistenceAttestationFile+".lock", persistenceAttestationLockTimeout, operation)
+	return withAttestationFileLock(ctx, options, persistenceAttestationFile+".lock", persistenceAttestationWriteLockTimeout, operation)
 }
 
 // withAttestationReadLockContext runs a read-only operation holding a shared
@@ -363,7 +370,7 @@ func revokeAttestation(root *os.Root, record persistenceAttestation, cause error
 }
 
 func revokePersistenceAttestation(options Options, cause error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), persistenceAttestationLockTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), persistenceAttestationWriteLockTimeout)
 	defer cancel()
 	return withAttestationLockContext(ctx, options, func(root *os.Root) error {
 		record, _, err := readAttestationContext(ctx, options)
@@ -390,7 +397,7 @@ func revokePersistenceAttestationRevision(ctx context.Context, options Options, 
 }
 
 func markPersistenceReviewed(options Options) error {
-	ctx, cancel := context.WithTimeout(context.Background(), persistenceAttestationLockTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), persistenceAttestationWriteLockTimeout)
 	defer cancel()
 	return withAttestationLockContext(ctx, options, func(root *os.Root) error {
 		record, _, err := readAttestationContext(ctx, options)
@@ -522,7 +529,7 @@ func scanAndPublish(ctx context.Context, options Options, reset bool, collect fu
 				}
 				// Preserve full-scan failure evidence even after its deadline,
 				// without allowing cleanup to block behind a stuck publisher.
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(scanCtx), persistenceAttestationLockTimeout)
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(scanCtx), persistenceAttestationWriteLockTimeout)
 				defer cancel()
 				result = errors.Join(result, revokePersistenceAttestationRevision(cleanupCtx, options, revision, result))
 			}
