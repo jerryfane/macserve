@@ -179,7 +179,8 @@ func (s *Signer) Seal(ctx context.Context, job model.Job, result worker.Result) 
 		// Omitted when absent, so other jobs' input digests are unchanged.
 		ReleaseProvenance *model.ReleaseProvenance `json:",omitempty"`
 		Products          *Products                `json:",omitempty"`
-	}{job.ID, job.Principal, job.ProfileDigest, job.RequestDigest, job.WorkerEpoch, job.Request, job.Profile, job.CreatedAt, job.Deadline, s.options.Service, repository, approval, result, job.ReleaseProvenance, products}
+		PausedIntervals   []model.PauseInterval    `json:",omitempty"`
+	}{job.ID, job.Principal, job.ProfileDigest, job.RequestDigest, job.WorkerEpoch, job.Request, job.Profile, job.CreatedAt, job.Deadline, s.options.Service, repository, approval, result, job.ReleaseProvenance, products, job.PausedIntervals}
 	inputDigest, err := valueDigest(input)
 	if err != nil {
 		return nil, err
@@ -212,6 +213,7 @@ func (s *Signer) Seal(ctx context.Context, job model.Job, result worker.Result) 
 	p := Payload{Schema: payloadSchema, JobID: job.ID, AttemptID: approval.AttemptID, InputDigest: inputDigest, Service: s.options.Service, Repository: repository, Approval: approval, Request: job.Request, ProfileDigest: job.ProfileDigest, ProfileVersion: job.Profile.Version, Source: result.Source, Observation: observed(result.Observation), State: result.State, Reason: result.Reason, ExitCode: result.ExitCode, Signal: result.Signal, CreatedAt: job.CreatedAt, StartedAt: result.StartedAt, FinishedAt: result.FinishedAt, Deadline: job.Deadline, SealedAt: s.options.Now().UTC(), WorkerEpoch: job.WorkerEpoch, Resources: ResourcePolicy{TimeoutSeconds: job.Request.TimeoutSeconds, MemoryLimitMiB: job.Profile.MemoryLimitMiB, PeakMemoryMiB: result.PeakMemoryMiB, HostPeakMemoryMiB: result.HostPeakMemoryMiB, CleanupRequired: true, CleanupOK: result.CleanupOK}, Concurrency: lanes(result), Tests: testEvidence(job.Request.Kind, required, job.Profile.RetryIterations(), result.Summary), Logs: []evidence.Artifact{}, LogsTruncated: result.LogsTruncated, CommandCount: len(result.Commands), ArtifactCount: len(result.Artifacts), Details: &Details{Profile: job.Profile, Result: result}}
 	p.RequestDigest = job.RequestDigest
 	p.Products = products
+	p.PausedIntervals = job.PausedIntervals
 	if job.Request.Kind == model.IOSArchive {
 		p.Release, p.ReleaseProvenance = job.Request.Release, job.ReleaseProvenance
 		for _, a := range result.Artifacts {

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -476,6 +477,7 @@ func (r *nativeRunner) Quiesce(ctx context.Context) error {
 	if err := r.loadBaseline(); err != nil {
 		return err
 	}
+	r.resumeAllPaused(ctx)
 	return r.scope.quiesce(ctx)
 }
 
@@ -541,6 +543,28 @@ func nativeRunnerFor(options Options) *nativeRunner {
 		})
 	}
 	runner.signalProcess = runner.scope.signal
+	runner.qosProcess = func(ctx context.Context, p processSample, mode string) (bool, error) {
+		var changed bool
+		err := signalWithRetry(ctx, func(ctx context.Context) error {
+			cmd := exec.CommandContext(ctx, options.HelperPath, "_job-qos", strconv.Itoa(p.pid), p.start, mode)
+			cmd.Dir = "/"
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: options.JobUID, Gid: options.JobGID, Groups: []uint32{}}}
+			cmd.WaitDelay = inspectWaitDelay
+			stdout := &boundedBuffer{max: 128}
+			diagnostic := &boundedBuffer{max: 4096}
+			cmd.Stdout = stdout
+			cmd.Stderr = diagnostic
+			err := cmd.Run()
+			if err != nil || diagnostic.err != nil {
+				return fmt.Errorf("qos job process pid=%d start=%q mode=%s: %w; helper stderr=%q",
+					p.pid, p.start, mode, errors.Join(err, diagnostic.err), diagnostic.String())
+			}
+			changed = strings.TrimSpace(stdout.String()) == "demoted"
+			return nil
+		})
+		return changed, err
+	}
 	runner.cleanupConfirm = cmp.Or(options.ProcessCleanupTimeout, DefaultProcessCleanupTimeout)
 	runner.workspaceRoot = options.WorkspaceRoot
 	runner.describe = describeProcess
@@ -610,7 +634,7 @@ func PrivateJobSignal(args []string) error {
 		return errors.New("invalid signal PID")
 	}
 	sig, err := strconv.Atoi(args[2])
-	if err != nil || (syscall.Signal(sig) != syscall.SIGTERM && syscall.Signal(sig) != syscall.SIGKILL) {
+	if err != nil || !allowedJobSignal(syscall.Signal(sig)) {
 		return errors.New("invalid cleanup signal")
 	}
 	samples, err := identityProcesses(context.Background())
@@ -618,6 +642,64 @@ func PrivateJobSignal(args []string) error {
 		return err
 	}
 	return signalIdentity(samples, pid, args[1], os.Geteuid(), syscall.Signal(sig), syscall.Kill)
+}
+
+func allowedJobSignal(sig syscall.Signal) bool {
+	return sig == syscall.SIGTERM || sig == syscall.SIGKILL || sig == syscall.SIGSTOP || sig == syscall.SIGCONT
+}
+
+// PrivateJobQoS is the unprivileged job-UID helper for per-job QoS control
+// (_job-qos <pid> <start> background|normal). It verifies pid+start+uid
+// identity before adjusting Darwin background QoS.
+func PrivateJobQoS(args []string) error {
+	if os.Geteuid() == 0 || os.Getuid() != os.Geteuid() || len(args) != 3 {
+		return errors.New("private qos requires unprivileged job identity")
+	}
+	pid, err := strconv.Atoi(args[0])
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		return errors.New("invalid qos PID")
+	}
+	mode := args[2]
+	if mode != "background" && mode != "normal" {
+		return errors.New("invalid qos mode")
+	}
+	samples, err := identityProcesses(context.Background())
+	if err != nil {
+		return err
+	}
+	changed, err := qosIdentity(samples, pid, args[1], os.Geteuid(), mode, setProcessQoS)
+	if err != nil {
+		return err
+	}
+	if mode == "background" && changed {
+		_, _ = fmt.Fprintln(os.Stdout, "demoted")
+	} else {
+		_, _ = fmt.Fprintln(os.Stdout, "unchanged")
+	}
+	return nil
+}
+
+func qosIdentity(samples []processSample, pid int, start string, uid int, mode string, apply func(int, bool) (bool, error)) (bool, error) {
+	if uid == 0 || pid <= 1 || start == "" || (mode != "background" && mode != "normal") {
+		return false, errors.New("unsafe qos identity")
+	}
+	for _, p := range samples {
+		if p.pid != pid {
+			continue
+		}
+		if p.uid != uid || p.start != start {
+			return false, errors.New("qos target identity changed")
+		}
+		if p.zombie {
+			return false, nil
+		}
+		changed, err := apply(pid, mode == "background")
+		if err != nil && !errors.Is(err, syscall.ESRCH) {
+			return false, fmt.Errorf("qos job process: %w", err)
+		}
+		return changed, nil
+	}
+	return false, nil
 }
 
 func signalIdentity(samples []processSample, pid int, start string, uid int, sig syscall.Signal, kill func(int, syscall.Signal) error) error {

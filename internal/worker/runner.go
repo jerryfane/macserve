@@ -76,6 +76,13 @@ type nativeRunner struct {
 	launchDir      string
 	scope          *processScope
 	signalProcess  func(context.Context, processSample, syscall.Signal) error
+	qosProcess     func(context.Context, processSample, string) (bool, error)
+	// Per-job administrative pause and QoS tracking (job_control.go).
+	controlMu   sync.Mutex
+	pausedJobs  map[string]bool
+	pausedProcs map[string]map[processInstance]bool
+	qosDemoted  map[string]map[processInstance]bool
+	qosSkipped  map[string]map[processInstance]bool
 	// cleanupConfirm is how long a protected cleanup keeps re-listing and
 	// SIGKILLing its group after the signalling window before its verdict
 	// (cleanupProtectedGroup). NewNativeRunner sets it from
@@ -588,6 +595,7 @@ func (r *nativeRunner) Run(ctx context.Context, command Command, stdout, stderr 
 		fmt.Fprintf(r.diagnostics, "macserve worker: %s: memory monitoring degraded: no sample completed for %s (%d failed; %s); the command keeps running and its budget is enforced on the next completed sample\n", label, unobserved.Round(time.Millisecond), failures, cause)
 	}
 	stalled := false
+	prevPoll := time.Now()
 	sampleMemory()
 	for runErr == nil {
 		reap()
@@ -600,10 +608,22 @@ func (r *nativeRunner) Run(ctx context.Context, command Command, stdout, stderr 
 		case p := <-pipes:
 			recordPipe(p)
 		case <-poll.C:
-			if silent := time.Since(time.Unix(0, lastOutput.Load())); command.StallTimeout > 0 && silent >= command.StallTimeout {
+			now := time.Now()
+			if r.isJobPaused(command.JobID) {
+				if dt := now.Sub(prevPoll); dt > 0 {
+					for {
+						old := lastOutput.Load()
+						next := min(old+int64(dt), now.UnixNano())
+						if lastOutput.CompareAndSwap(old, next) {
+							break
+						}
+					}
+				}
+			} else if silent := now.Sub(time.Unix(0, lastOutput.Load())); command.StallTimeout > 0 && silent >= command.StallTimeout {
 				runErr = fmt.Errorf("%w: no job output for %s", ErrStalled, command.StallTimeout)
 				stalled = true
 			}
+			prevPoll = now
 		case c := <-charges:
 			recordCharge(c)
 		case <-memory.C:
@@ -755,6 +775,8 @@ func (r *nativeRunner) cleanupGroup(child processInstance, uid int, reap func(),
 		}
 	}
 	termUntil := time.Now().Add(r.termGrace)
+	// A stopped process cannot handle SIGTERM until resumed.
+	signal(syscall.SIGCONT, r.termGrace)
 	signal(syscall.SIGTERM, r.termGrace)
 	clean := wait(time.Until(termUntil))
 	if !clean {
@@ -834,6 +856,7 @@ func (r *nativeRunner) cleanupProtectedGroup(child processInstance, uid int, rea
 	window := begun.Add(r.termGrace + r.killGrace)
 	until := window.Add(r.cleanupConfirm)
 	killed := map[processInstance]bool{}
+	continued := map[processInstance]bool{}
 	pause := r.pollInterval
 	var listErr, signalErr error
 	for time.Now().Before(until) {
@@ -847,7 +870,7 @@ func (r *nativeRunner) cleanupProtectedGroup(child processInstance, uid int, rea
 			return nil
 		}
 		if len(members) > 0 {
-			signalErr = r.signalMembers(members, launcher, termUntil, min(time.Until(until), r.signalTimeout), killed)
+			signalErr = r.signalMembers(members, launcher, termUntil, min(time.Until(until), r.signalTimeout), killed, continued)
 		}
 		if !time.Now().Before(window) {
 			pause = min(2*pause, cleanupBackoffMax)
@@ -865,7 +888,7 @@ func (r *nativeRunner) cleanupProtectedGroup(child processInstance, uid int, rea
 			}
 		}
 		if len(pending) > 0 {
-			signalErr = r.signalMembers(pending, launcher, termUntil, r.signalTimeout, killed)
+			signalErr = r.signalMembers(pending, launcher, termUntil, r.signalTimeout, killed, continued)
 			for settle := time.Now().Add(r.killGrace); time.Now().Before(settle); time.Sleep(min(r.pollInterval, time.Until(settle))) {
 				reap()
 				if members, err, _ := r.listGroup(time.Until(settle), group, uid, launcher); err == nil && len(members) == 0 && reaped() {
@@ -950,9 +973,20 @@ func (r *nativeRunner) groupMembers(samples []processSample, group, uid int, zom
 // other member through the job-UID signal helper. It records each member a
 // SIGKILL reached in killed and returns the last failed signal, which the
 // next round retries.
-func (r *nativeRunner) signalMembers(members []processSample, launcher func(processSample) bool, termUntil time.Time, timeout time.Duration, killed map[processInstance]bool) error {
+func (r *nativeRunner) signalMembers(members []processSample, launcher func(processSample) bool, termUntil time.Time, timeout time.Duration, killed, continued map[processInstance]bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	sendOne := func(p processSample, sig syscall.Signal) error {
+		if launcher(p) {
+			if err := r.kill(p.pid, sig); errors.Is(err, syscall.ESRCH) {
+				return nil
+			} else if err != nil {
+				return fmt.Errorf("signal launcher pid=%d start=%q signal=%d: %w", p.pid, p.start, sig, err)
+			}
+			return nil
+		}
+		return r.signalProcess(ctx, p, sig)
+	}
 	var failed error
 	for _, p := range members {
 		if ctx.Err() != nil {
@@ -962,20 +996,17 @@ func (r *nativeRunner) signalMembers(members []processSample, launcher func(proc
 		if !time.Now().Before(termUntil) {
 			sig = syscall.SIGKILL
 		}
-		var err error
-		if launcher(p) {
-			if err = r.kill(p.pid, sig); errors.Is(err, syscall.ESRCH) {
-				err = nil
-			} else if err != nil {
-				err = fmt.Errorf("signal launcher pid=%d start=%q signal=%d: %w", p.pid, p.start, sig, err)
+		key := processInstance{p.pid, p.start}
+		if sig == syscall.SIGTERM && !continued[key] {
+			if err := sendOne(p, syscall.SIGCONT); err == nil {
+				continued[key] = true
 			}
-		} else {
-			err = r.signalProcess(ctx, p, sig)
 		}
+		err := sendOne(p, sig)
 		if err != nil {
 			failed = cleanupFailure("protected cleanup: signal", err)
 		} else if sig == syscall.SIGKILL {
-			killed[processInstance{p.pid, p.start}] = true
+			killed[key] = true
 		}
 	}
 	return failed

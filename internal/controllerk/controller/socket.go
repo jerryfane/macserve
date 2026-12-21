@@ -207,12 +207,13 @@ func leaseMatches(r *http.Request, job model.Job) error {
 // heartbeat succeeded for the lease window (#167, #174).
 const heartbeatStoreWait = 500 * time.Millisecond
 
-// heartbeat renews a delivered lease and tells the worker whether to cancel.
-// It never takes c.mu, which other paths hold across store calls; its
-// in-memory state is guarded by c.beatMu. The job's current record decides,
-// as before, when the store answers within heartbeatStoreWait. When it does
-// not, the lease is checked against the execution's claim record (its lease
-// token, epoch and deadline never change while it is active), and the
+// heartbeat renews a delivered lease and tells the worker whether to cancel,
+// pause, or adjust QoS. It never takes c.mu, which other paths hold across
+// store calls; its in-memory state is guarded by c.beatMu. The job's current
+// record decides, as before, when the store answers within heartbeatStoreWait.
+// When it does not, the lease is checked against the execution's claim record
+// (its lease token and epoch never change while it is active; its deadline
+// may advance when a pause resumes, guarded by c.mu and c.beatMu), and the
 // cancellation is the one last observed (cancelSeen: the store publishes
 // every cancellation request it commits through OnCancel, and every monitor
 // tick and heartbeat refresh it), so a cancel committed before the store
@@ -243,10 +244,25 @@ func (c *Controller) heartbeat(w http.ResponseWriter, r *http.Request) {
 		if job.Deadline == nil {
 			return protocol.Heartbeat{}, store.ErrLease
 		}
+		deadline := *job.Deadline
+		if a.job.Deadline != nil && a.job.Deadline.After(deadline) {
+			deadline = *a.job.Deadline
+		}
+		now := c.options.Now()
+		if a.qos == protocol.QoSBackground && !a.qosUntil.IsZero() && !now.Before(a.qosUntil) {
+			a.qos = ""
+			a.qosUntil = time.Time{}
+		}
 		a.cancelSeen = a.cancelSeen || job.CancelRequested
-		a.heartbeat = c.options.Now()
+		a.heartbeat = now
 		c.lastSeen = a.heartbeat
-		return protocol.Heartbeat{Cancel: c.closed || a.cancelSeen || !a.judgedAt(c.options.Now()).Before(*job.Deadline), Deadline: *job.Deadline}, nil
+		cancelJob := c.closed || a.cancelSeen || !a.judgedAt(now).Before(deadline)
+		reply := protocol.Heartbeat{Cancel: cancelJob, Deadline: deadline}
+		if !cancelJob {
+			reply.QoS = a.qos
+			reply.Paused = a.paused
+		}
+		return reply, nil
 	}()
 	respond(w, r, value, err)
 }

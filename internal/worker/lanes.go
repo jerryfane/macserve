@@ -615,6 +615,8 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 	if r.scope == nil || r.scope.signal == nil {
 		return errors.New("protected job process scope is required")
 	}
+	// If this job was paused, resume its stopped processes before SIGTERM.
+	_ = r.SetJobPaused(ctx, jobID, false)
 	tracker := r.laneTracker()
 	s := r.scope
 	begun := time.Now()

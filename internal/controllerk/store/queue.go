@@ -353,6 +353,40 @@ func active(state model.State) bool {
 	return state == model.Preparing || state == model.Running || state == model.Cancelling || state == model.Finalizing
 }
 
+// ExtendDeadline atomically extends a running job's deadline by delta for
+// the given active lease, used when a paused build job resumes.
+func (s *Store) ExtendDeadline(ctx context.Context, id, lease string, delta time.Duration, now time.Time) (time.Time, error) {
+	if delta <= 0 || !validTime(now) {
+		return time.Time{}, ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	job, err := getTx(ctx, tx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if lease == "" || job.LeaseToken != lease {
+		return time.Time{}, ErrLease
+	}
+	if !active(job.State) || job.Deadline == nil {
+		return time.Time{}, ErrTransition
+	}
+	extended := job.Deadline.Add(delta)
+	if !validTime(extended) {
+		return time.Time{}, ErrInvalid
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET deadline=?,updated_at=? WHERE id=?", extended.UnixNano(), now.UnixNano(), id); err != nil {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, err
+	}
+	return extended, nil
+}
+
 func (s *Store) Transition(ctx context.Context, id, lease string, from, to model.State, reason string, now time.Time) error {
 	if !active(from) || !active(to) || !from.CanTransition(to) {
 		return ErrTransition

@@ -44,6 +44,131 @@ type Executor interface {
 	LaneReady(context.Context) error
 }
 
+// jobController is the optional Executor hook for applying per-job heartbeat
+// control state (movable deadline, pause/resume, and background QoS).
+type jobController interface {
+	ApplyJobControl(ctx context.Context, jobID string, deadline time.Time, paused bool, qos string)
+}
+
+// movableDeadline cancels a lease context when its deadline elapses, freezing
+// the timer while paused and advancing it when a resumed heartbeat carries a
+// later deadline.
+type movableDeadline struct {
+	mu         sync.Mutex
+	parent     context.Context
+	stopParent func() bool
+	done       chan struct{}
+	err        error
+	deadline   time.Time
+	paused     bool
+	stopped    bool
+	timer      *time.Timer
+}
+
+func (m *movableDeadline) Deadline() (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.paused || m.deadline.IsZero() {
+		return time.Time{}, false
+	}
+	return m.deadline, true
+}
+
+func (m *movableDeadline) Done() <-chan struct{} { return m.done }
+
+func (m *movableDeadline) Err() error {
+	m.mu.Lock()
+	err := m.err
+	m.mu.Unlock()
+	return err
+}
+
+func (m *movableDeadline) Value(key any) any { return m.parent.Value(key) }
+
+func (m *movableDeadline) finishLocked(err error) {
+	if m.err != nil {
+		return
+	}
+	m.err = err
+	m.stopped = true
+	if m.timer != nil {
+		m.timer.Stop()
+		m.timer = nil
+	}
+	close(m.done)
+}
+
+func newMovableDeadline(parent context.Context, deadline time.Time) (context.Context, *movableDeadline) {
+	md := &movableDeadline{
+		parent:   parent,
+		done:     make(chan struct{}),
+		deadline: deadline,
+	}
+	md.stopParent = context.AfterFunc(parent, func() {
+		md.mu.Lock()
+		md.finishLocked(parent.Err())
+		md.mu.Unlock()
+	})
+	md.mu.Lock()
+	if err := parent.Err(); err != nil {
+		md.finishLocked(err)
+	} else {
+		md.armLocked()
+	}
+	md.mu.Unlock()
+	return md, md
+}
+
+func (m *movableDeadline) armLocked() {
+	if m.timer != nil {
+		m.timer.Stop()
+		m.timer = nil
+	}
+	if m.stopped || m.paused || m.deadline.IsZero() {
+		return
+	}
+	remaining := time.Until(m.deadline)
+	if remaining <= 0 {
+		m.finishLocked(context.DeadlineExceeded)
+		return
+	}
+	m.timer = time.AfterFunc(remaining, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.stopped || m.paused {
+			return
+		}
+		if !time.Now().Before(m.deadline) {
+			m.finishLocked(context.DeadlineExceeded)
+			return
+		}
+		m.armLocked()
+	})
+}
+
+func (m *movableDeadline) Update(deadline time.Time, paused bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	if !deadline.IsZero() && deadline.After(m.deadline) {
+		m.deadline = deadline
+	}
+	m.paused = paused
+	m.armLocked()
+}
+
+func (m *movableDeadline) Stop() {
+	m.mu.Lock()
+	m.finishLocked(context.Canceled)
+	stopParent := m.stopParent
+	m.mu.Unlock()
+	if stopParent != nil {
+		stopParent()
+	}
+}
+
 type Client struct {
 	config  Config
 	engine  Executor
@@ -514,8 +639,8 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	lease.Job.LeaseToken = lease.Token
 	// Every request of this lease carries the epoch it was leased under.
 	epoch := lease.Job.WorkerEpoch
-	ctx, deadlineCancel := context.WithDeadline(parent, *lease.Job.Deadline)
-	defer deadlineCancel()
+	ctx, deadlineTimer := newMovableDeadline(parent, *lease.Job.Deadline)
+	defer deadlineTimer.Stop()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// The heartbeat retries a transiently failed request (retry) and ends
@@ -554,10 +679,17 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 					return
 				}
 				if pulse.Cancel {
+					if jc, ok := c.engine.(jobController); ok {
+						jc.ApplyJobControl(beatCtx, lease.Job.ID, pulse.Deadline, false, "")
+					}
 					cancel(context.Canceled)
 					return
 				}
-				if pulse.Deadline.IsZero() || time.Now().After(pulse.Deadline) {
+				deadlineTimer.Update(pulse.Deadline, pulse.Paused)
+				if jc, ok := c.engine.(jobController); ok {
+					jc.ApplyJobControl(beatCtx, lease.Job.ID, pulse.Deadline, pulse.Paused, pulse.QoS)
+				}
+				if !pulse.Paused && (pulse.Deadline.IsZero() || time.Now().After(pulse.Deadline)) {
 					cancel(context.DeadlineExceeded)
 					return
 				}

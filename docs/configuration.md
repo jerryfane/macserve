@@ -133,6 +133,23 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   generation. A resume of a service that is not paused, at the current generation, succeeds and changes nothing.
   Check `features` first: a controller without it refuses the PUT field (`400`, unknown field) but ignores the
   DELETE query parameter, so its resume would be unconditional.
+- Per-job admin QoS (v0.1.87, feature `admin_job_qos`): `POST /v1/admin/jobs/{id}/qos` (scope `service:admin`)
+  with strict JSON body `{"mode":"background"|"normal"}` adjusts Darwin background QoS (`PRIO_DARWIN_BG`) on a
+  running (delivered) job's labelled process set, including simulator descendants that left the process group.
+  `background` is re-applied on each worker heartbeat (5 s) so newly spawned simulator processes are demoted too,
+  and auto-reverts to `normal` 30 minutes after the last `background` request. `normal` stops re-applying and
+  clears `PRIO_DARWIN_BG` only on processes the qos verb itself demoted, leaving the job command tree's original
+  `taskpolicy -b -c background` untouched. Allowed for any job kind; does not extend deadlines. Every request is
+  audit-logged with caller provenance.
+- Per-job admin pause/resume (v0.1.87, feature `admin_job_pause`): `POST /v1/admin/jobs/{id}/pause` and
+  `POST /v1/admin/jobs/{id}/resume` (scope `service:admin`, empty body or `{}`) pause and resume a running plain
+  `build` job (`kind == "build"`, `build_for_testing == false`) with at least 10 minutes of deadline remaining.
+  Simulator kinds, `build_for_testing`, `ios_archive`, non-running jobs, and jobs with less than 10 minutes
+  remaining are refused (`422`/`409`). The worker signals `SIGSTOP`/`SIGCONT` to the job's labelled process set.
+  While paused, the job deadline and stall watchdog clocks are frozen; on resume (manual or automatic after
+  30 minutes), the deadline is extended atomically by the paused duration and the pause interval is recorded in
+  the completion record and signed receipt. Cancellation or cleanup always sends `SIGCONT` before `SIGTERM`.
+  Every request is audit-logged with caller provenance.
 - `POST /v1/jobs/{id}/sign` (scope `release:sign`; the job's own principal or `service:admin`) signs a succeeded
   `ios_archive` job through the code signer: `202` while signing, `200` once signed, a failed signing is retried.
   `GET /v1/jobs/{id}/signing` reports the signing sub-status. The agent then uploads the signed `App.ipa` with
