@@ -117,6 +117,11 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   exit code, error/reason, logs, test evidence and signed failure receipt unchanged; receipts never carry
   `infra_retry`. Pull mode uses the hint to start at most one automatic rerun (see
   [receipts-and-github.md](receipts-and-github.md)).
+- A finished job whose worker recorded workspace usage carries read-only `peak_workspace_bytes` in
+  `GET /v1/jobs/{id}` and `GET /v1/jobs` (the maximum charged bytes observed across the job's workspace during
+  prepare checks, 5 s monitor samples and the final deferred check, persisted in the same lease-bound completion
+  transaction; store schema version 11). Jobs before schema version 11, or not yet executed, omit it; receipts
+  never carry `peak_workspace_bytes` and are byte-identical with or without it.
 - `PUT /v1/admin/pause` accepts `{"reason":"benchmark","mode":"drain"}` or `cancel_active`.
   Poll `GET /v1/admin/state` until `quiescent=true` before benchmarking; acceptance of pause is not quiescence.
   `DELETE /v1/admin/pause` clears only manual pause. An optional owner-controlled pause marker also blocks dispatch.

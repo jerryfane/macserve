@@ -99,7 +99,7 @@ func finishJob(t *testing.T, s *Store, job model.Job, state model.State, cleanup
 			t.Fatal(err)
 		}
 	}
-	if err := s.Finish(ctx, job.ID, job.LeaseToken, state, json.RawMessage(`{"exit_code":0}`), cleanup, "finished", "", now); err != nil {
+	if err := s.Finish(ctx, job.ID, job.LeaseToken, state, json.RawMessage(`{"exit_code":0}`), cleanup, "finished", "", 0, now); err != nil {
 		t.Fatal(err)
 	}
 }

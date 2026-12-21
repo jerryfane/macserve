@@ -3,16 +3,21 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/model"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,10 +57,10 @@ func TestWorkspaceBudgetChargesSparseFilesAllocatedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := workspaceBudget(root, 30<<30, nil); err != nil {
-		t.Fatalf("sparse compilation cache exceeded the 30 GiB budget: %v", err)
+	if total, err := workspaceBudget(root, 30<<30, nil); err != nil || total != allocated {
+		t.Fatalf("sparse compilation cache exceeded the 30 GiB budget: total=%d want=%d err=%v", total, allocated, err)
 	}
-	if err := workspaceBudget(root, allocated-1, nil); err == nil {
+	if _, err := workspaceBudget(root, allocated-1, nil); err == nil {
 		t.Fatal("allocated bytes of the sparse files were not charged")
 	}
 }
@@ -96,7 +101,7 @@ func TestWorkspaceWalksRefuseMountPoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := workspaceBudgetWith(root, 1<<40, statat, nil); !errors.Is(err, errWorkspaceMount) || !strings.Contains(err.Error(), `"checkout/ios/mounted"`) {
+	if _, err := workspaceBudgetWith(root, 1<<40, statat, nil); !errors.Is(err, errWorkspaceMount) || !strings.Contains(err.Error(), `"checkout/ios/mounted"`) {
 		t.Fatalf("budget walk = %v, want mount refusal", err)
 	}
 	digests, err := lockfilesWith(context.Background(), root, uint32(os.Geteuid()), false, statat)
@@ -179,5 +184,94 @@ func TestQuiesceBoundsProcessesThatKeepAppearing(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed < quiesceSettleGraces*s.grace || elapsed > time.Second {
 		t.Fatalf("bound reached after %v", elapsed)
+	}
+}
+
+// A job whose workspace grows during execution and shrinks before it finishes
+// must report the peak sample (not the last sample) on Result.PeakWorkspaceBytes,
+// while omitting it from Result JSON so build seals and receipts stay unchanged.
+func TestExecuteReportsPeakWorkspaceBytesMaxNotLast(t *testing.T) {
+	var spikeCharged atomic.Int64
+	var lastSample atomic.Int64
+	sampled := make(chan struct{})
+	var sampleOnce sync.Once
+	var spikeRan atomic.Bool
+
+	runner := &fakeRunner{}
+	runner.hook = func(ctx context.Context, c Command, _, _ io.Writer) (bool, ProcessResult, error) {
+		if c.Executable != "/usr/bin/xcodebuild" || !slices.Contains(c.Args, "build") {
+			return false, ProcessResult{}, nil
+		}
+		spikeRan.Store(true)
+		// c.Dir is <workspace>/checkout; write a 2 MiB file in derived-data,
+		// wait for the monitor to sample it, then remove it before returning.
+		workspace := filepath.Dir(c.Dir)
+		spikePath := filepath.Join(workspace, "derived-data", "spike.bin")
+		if err := os.WriteFile(spikePath, bytes.Repeat([]byte{0xa5}, 2<<20), 0600); err != nil {
+			return true, ProcessResult{CleanupOK: true, ExitCode: 1}, err
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(spikePath, &st); err != nil {
+			return true, ProcessResult{CleanupOK: true, ExitCode: 1}, err
+		}
+		charged, err := chargedBytes(&st)
+		if err != nil {
+			return true, ProcessResult{CleanupOK: true, ExitCode: 1}, err
+		}
+		spikeCharged.Store(charged)
+		select {
+		case <-sampled:
+		case <-ctx.Done():
+			return true, ProcessResult{CleanupOK: true, ExitCode: -1}, ctx.Err()
+		}
+		if err := os.Remove(spikePath); err != nil {
+			return true, ProcessResult{CleanupOK: true, ExitCode: 1}, err
+		}
+		return true, ProcessResult{CleanupOK: true, PeakMemoryMiB: 123}, nil
+	}
+
+	engine := engineFixture(t, runner)
+	engine.workspaceMonitorInterval = 5 * time.Millisecond
+	engine.onWorkspaceSample = func(total int64) {
+		lastSample.Store(total)
+		if want := spikeCharged.Load(); want > 0 && total >= want {
+			sampleOnce.Do(func() { close(sampled) })
+		}
+	}
+
+	job := fixtureJob(t, model.Build)
+	source, data := sourceFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := engine.Execute(ctx, job, source, bytes.NewReader(data), nil, nil)
+	if err != nil || result.State != model.Succeeded {
+		t.Fatalf("Execute = %+v, %v; want succeeded", result, err)
+	}
+	if !spikeRan.Load() {
+		t.Fatal("build command hook did not run")
+	}
+	wantMin := spikeCharged.Load()
+	if wantMin <= 0 {
+		t.Fatalf("spikeCharged = %d, want > 0", wantMin)
+	}
+	if got := lastSample.Load(); got >= wantMin {
+		t.Fatalf("last sample = %d, expected workspace to shrink below spike %d before final check", got, wantMin)
+	}
+	if result.PeakWorkspaceBytes < wantMin {
+		t.Fatalf("PeakWorkspaceBytes = %d, want >= %d (last sample was %d)", result.PeakWorkspaceBytes, wantMin, lastSample.Load())
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["peak_workspace_bytes"]; ok {
+		t.Fatalf("Result JSON must omit peak_workspace_bytes: %s", encoded)
+	}
+	if _, ok := fields["PeakWorkspaceBytes"]; ok {
+		t.Fatalf("Result JSON must omit PeakWorkspaceBytes: %s", encoded)
 	}
 }

@@ -43,8 +43,11 @@ func TestEnqueueBuildForTestingAdmission(t *testing.T) {
 	}
 }
 
+// undoPeakWorkspaceBytesSchema returns a current database to version 10.
+const undoPeakWorkspaceBytesSchema = "ALTER TABLE jobs DROP COLUMN peak_workspace_bytes;"
+
 // undoInfraRetrySchema returns a current database to version 9.
-const undoInfraRetrySchema = "ALTER TABLE jobs DROP COLUMN infra_retry;"
+const undoInfraRetrySchema = undoPeakWorkspaceBytesSchema + "ALTER TABLE jobs DROP COLUMN infra_retry;"
 
 // undoProductsSchema returns a current database to version 8, for tests
 // that emulate an older database.

@@ -157,6 +157,10 @@ func jobView(job model.Job) map[string]any {
 	if job.InfraRetry != "" {
 		view["infra_retry"] = job.InfraRetry
 	}
+	// Peak workspace bytes observed during execution; the receipt never carries it.
+	if job.PeakWorkspaceBytes > 0 {
+		view["peak_workspace_bytes"] = job.PeakWorkspaceBytes
+	}
 	if len(job.Result) > 0 {
 		var completion controller.Completion
 		if json.Unmarshal(job.Result, &completion) == nil {

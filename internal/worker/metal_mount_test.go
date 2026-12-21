@@ -326,10 +326,10 @@ func TestWorkspaceWalksSkipOnlyTheMetalToolchainImage(t *testing.T) {
 	}
 	defer root.Close()
 	check := engine.metalToolchainCheck("job")
-	if err := workspaceBudgetWith(root, 1<<40, lstatAt, check); err != nil {
+	if _, err := workspaceBudgetWith(root, 1<<40, lstatAt, check); err != nil {
 		t.Fatalf("budget walk with the Metal toolchain image: %v", err)
 	}
-	if err := workspaceBudgetWith(root, 1<<40, lstatAt, nil); !errors.Is(err, errWorkspaceMount) || !strings.Contains(err.Error(), `"home/Library/Developer/DVTDownloads/MetalToolchain/mounts/`+studioMetalAsset+`"`) {
+	if _, err := workspaceBudgetWith(root, 1<<40, lstatAt, nil); !errors.Is(err, errWorkspaceMount) || !strings.Contains(err.Error(), `"home/Library/Developer/DVTDownloads/MetalToolchain/mounts/`+studioMetalAsset+`"`) {
 		t.Fatalf("budget walk without the check = %v, want the v0.1.42 refusal", err)
 	}
 	if err := engine.workspacePass(context.Background(), "job", false, false); err != nil {
@@ -344,7 +344,7 @@ func TestWorkspaceWalksSkipOnlyTheMetalToolchainImage(t *testing.T) {
 	image.mu.Lock()
 	image.record.Flags &^= mounttable.ReadOnly
 	image.mu.Unlock()
-	if err := workspaceBudgetWith(root, 1<<40, lstatAt, check); !errors.Is(err, errWorkspaceMount) {
+	if _, err := workspaceBudgetWith(root, 1<<40, lstatAt, check); !errors.Is(err, errWorkspaceMount) {
 		t.Fatalf("budget walk with a writable image = %v, want refusal", err)
 	}
 	if err := engine.workspacePass(context.Background(), "job", false, false); !errors.Is(err, ErrContamination) {

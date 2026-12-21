@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/evidence"
@@ -49,8 +50,9 @@ type execution struct {
 	productsSealed bool
 	stdout, stderr *logWriter
 	cancel         context.CancelFunc
-	logs           *logState
-	memoryBaseline MemoryBaseline
+	logs               *logState
+	memoryBaseline     MemoryBaseline
+	peakWorkspaceBytes atomic.Int64
 }
 
 type logState struct {
@@ -461,6 +463,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			classifyRunnerLaunchRefused(job.Request.Kind, *result.ExitCode, x.runnerLaunch.matched(), result.Summary, evidenceStatus == testEvidenceNoResultBundle) {
 			result.InfraRetry = model.InfraRetryRunnerLaunchRefused
 		}
+		result.PeakWorkspaceBytes = x.peakWorkspaceBytes.Load()
 		result.FinishedAt = e.options.Now()
 	}()
 	if solo {
@@ -560,7 +563,11 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	diskFailure := make(chan error, 1)
 	go func() {
 		defer close(monitorDone)
-		ticker := time.NewTicker(5 * time.Second)
+		interval := e.workspaceMonitorInterval
+		if interval <= 0 {
+			interval = 5 * time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1014,7 +1021,7 @@ func noSymlinkPath(root *os.Root, name string) error {
 // mount tolerate accepts, which is neither descended nor charged. Exported
 // artifacts keep their own logical-size bound: evidence.Collect copies them
 // densely.
-func workspaceBudget(root *os.Root, limit int64, tolerate nestedMountCheck) error {
+func workspaceBudget(root *os.Root, limit int64, tolerate nestedMountCheck) (int64, error) {
 	return workspaceBudgetWith(root, limit, lstatAt, tolerate)
 }
 
@@ -1022,23 +1029,40 @@ func workspaceBudget(root *os.Root, limit int64, tolerate nestedMountCheck) erro
 // toolchain image (metalToolchainCheck): its bytes are Apple's read-only
 // asset, stored outside the workspace.
 func (x *execution) budget(limit int64) error {
-	return workspaceBudget(x.root, limit, x.engine.metalToolchainCheck(x.job.ID))
+	total, err := workspaceBudget(x.root, limit, x.engine.metalToolchainCheck(x.job.ID))
+	x.recordWorkspaceBytes(total)
+	if fn := x.engine.onWorkspaceSample; fn != nil {
+		fn(total)
+	}
+	return err
 }
 
-func workspaceBudgetWith(root *os.Root, limit int64, statat statAt, tolerate nestedMountCheck) error {
+func (x *execution) recordWorkspaceBytes(total int64) {
+	for {
+		cur := x.peakWorkspaceBytes.Load()
+		if total <= cur {
+			return
+		}
+		if x.peakWorkspaceBytes.CompareAndSwap(cur, total) {
+			return
+		}
+	}
+}
+
+func workspaceBudgetWith(root *os.Root, limit int64, statat statAt, tolerate nestedMountCheck) (int64, error) {
 	dir, err := root.Open(".")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer dir.Close()
 	var top unix.Stat_t
 	if err := unix.Fstat(int(dir.Fd()), &top); err != nil {
-		return err
+		return 0, err
 	}
 	type inode struct{ dev, ino uint64 }
 	seen := make(map[inode]bool)
 	var total int64
-	return walkSameDevice(context.Background(), dir, ".", uint64(top.Dev), statat, tolerate, func(_ *os.File, _, _ string, stat *unix.Stat_t) error {
+	err = walkSameDevice(context.Background(), dir, ".", uint64(top.Dev), statat, tolerate, func(_ *os.File, _, _ string, stat *unix.Stat_t) error {
 		kind := stat.Mode & unix.S_IFMT
 		if kind == unix.S_IFDIR {
 			return nil
@@ -1061,6 +1085,7 @@ func workspaceBudgetWith(root *os.Root, limit int64, statat statAt, tolerate nes
 		total += size
 		return nil
 	})
+	return total, err
 }
 
 // lockfiles digests the dependency lockfiles under checkout; a Flutter job

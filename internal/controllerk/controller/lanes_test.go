@@ -130,7 +130,7 @@ func TestTwoLanesRunIndependentLeases(t *testing.T) {
 			t.Fatalf("heartbeat %s: %d", lease.Job.ID, code)
 		}
 	}
-	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if code := lifecycleRequest(t, f.controller, first, "/heartbeat", struct{}{}); code != http.StatusGone {
@@ -142,7 +142,7 @@ func TestTwoLanesRunIndependentLeases(t *testing.T) {
 	if code := lifecycleRequest(t, f.controller, second, "/heartbeat", struct{}{}); code != http.StatusOK {
 		t.Fatalf("sibling heartbeat after completion %d", code)
 	}
-	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, lease := range []protocol.Lease{first, second} {
@@ -235,7 +235,7 @@ func TestSecondLaneAdmitsConsumerWhereBuildIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	result.Observation.Recipe = &model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run}
-	if err := fc.controller.complete(ctx, producerLease.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := fc.controller.complete(ctx, producerLease.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	ref := model.ProductsRef{ProducerJobID: producerLease.Job.ID, SHA256: consumed.SHA256, Xctestrun: result.Observation.Xctestrun}
@@ -339,7 +339,7 @@ func TestCleanupFailureFencesClaimsWhileSiblingCompletes(t *testing.T) {
 	f.claim(t, "epoch-a", first.Job.ID, second.Job.ID)
 	result := f.result(t, first)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if job := f.job(t, first.Job.ID); job.State != model.Failed || job.CleanupOK {
@@ -359,7 +359,7 @@ func TestCleanupFailureFencesClaimsWhileSiblingCompletes(t *testing.T) {
 	if err := f.controller.register(context.Background(), protocol.Registration{Epoch: "epoch-b", Quiescent: true, Lanes: 3}); !errors.Is(err, store.ErrTransition) {
 		t.Fatalf("new epoch registered under a live sibling: %v", err)
 	}
-	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if job := f.job(t, second.Job.ID); job.State != model.Succeeded || !job.CleanupOK {
@@ -394,7 +394,7 @@ func TestDrainRefusedLeaseWaitsForNewEpoch(t *testing.T) {
 	}
 	result := f.result(t, first)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	refusal := f.result(t, second)
@@ -627,7 +627,7 @@ func TestPollBeforeCleanupReportCannotClaimDrainRefusedJob(t *testing.T) {
 	}
 	result := f.result(t, first)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	f.register(t, "epoch-b", 3)
@@ -838,7 +838,7 @@ func undeliveredLeaseReturnsToQueue(t *testing.T, kind model.Kind) {
 	if ids := f.activeIDs(); len(ids) != 1 || ids[0] != first.Job.ID {
 		t.Fatalf("active %v", ids)
 	}
-	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	// Idle, the worker asks again: the requeued job keeps its place.
@@ -851,7 +851,7 @@ func undeliveredLeaseReturnsToQueue(t *testing.T, kind model.Kind) {
 		t.Fatalf("later job: %s", job.State)
 	}
 	// Alone, a prepared lease waits for the worker's idle recovery.
-	if err := f.controller.complete(context.Background(), lease.Job, f.result(t, lease), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, f.result(t, lease), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	f.claim(t, "epoch-a")
@@ -940,7 +940,7 @@ func TestSimulatorStartsAreStaggered(t *testing.T) {
 	claims(3*time.Minute, ui[2])
 	leases = append(leases, delivers(3*time.Minute, ui[2]))
 	runs(built)
-	if err := f.controller.complete(context.Background(), built.Job, f.result(t, built), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), built.Job, f.result(t, built), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	for i, at := range []time.Duration{4 * time.Minute, 5 * time.Minute, 6 * time.Minute} {
@@ -1030,7 +1030,7 @@ func TestHeldCompletionWaitsForIdleCheck(t *testing.T) {
 	if job := f.job(t, first.Job.ID); job.State != model.Finalizing || job.CancelRequested {
 		t.Fatalf("held completion: %s cancel=%t", job.State, job.CancelRequested)
 	}
-	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), second.Job, f.result(t, second), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if lease, err := f.controller.next(context.Background(), "epoch-a", []string{first.Job.ID}); lease != nil || err != nil {
@@ -1040,7 +1040,7 @@ func TestHeldCompletionWaitsForIdleCheck(t *testing.T) {
 	if job := f.job(t, waiting.ID); job.State != model.Queued {
 		t.Fatalf("claimed beside a held completion: %s", job.State)
 	}
-	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), first.Job, f.result(t, first), buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if job := f.job(t, first.Job.ID); job.State != model.Succeeded || !job.CleanupOK {
@@ -1078,7 +1078,7 @@ func TestHeldCompletionEndsWithoutWorker(t *testing.T) {
 			if job := f.job(t, lease.Job.ID); job.State != model.Interrupted || job.CleanupOK || job.Reason != "worker heartbeat lost; quiescence required" {
 				t.Fatalf("held completion without its idle check: %s %q", job.State, job.Reason)
 			}
-			if err := f.controller.complete(context.Background(), lease.Job, worker.Result{State: model.Succeeded, CleanupOK: true}, buildseal.Envelope{}, ""); !errors.Is(err, store.ErrLease) {
+			if err := f.controller.complete(context.Background(), lease.Job, worker.Result{State: model.Succeeded, CleanupOK: true}, buildseal.Envelope{}, "", 0); !errors.Is(err, store.ErrLease) {
 				t.Fatalf("late completion of an ended hold: %v", err)
 			}
 			f.register(t, "epoch-b", 2)

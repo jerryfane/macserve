@@ -91,12 +91,16 @@ const HeartbeatTimeout = 30 * time.Second
 // without altering the job's failed verdict, exit code, reason, logs or
 // receipt; the controller persists it in the same lease-bound completion
 // transaction and pull mode uses it to start at most one automatic rerun.
+// PeakWorkspaceBytes is the peak charged bytes the worker observed across the
+// job's workspace during execution; it is job-record metadata only and receipts
+// never carry it.
 type Completion struct {
-	Result           worker.Result      `json:"result"`
-	Seal             buildseal.Envelope `json:"seal"`
-	AdmissionRefused AdmissionRefusal   `json:"admission_refused,omitempty"`
-	Stalled          bool               `json:"stalled,omitempty"`
-	InfraRetry       model.InfraRetry   `json:"infra_retry,omitempty"`
+	Result             worker.Result      `json:"result"`
+	Seal               buildseal.Envelope `json:"seal"`
+	AdmissionRefused   AdmissionRefusal   `json:"admission_refused,omitempty"`
+	Stalled            bool               `json:"stalled,omitempty"`
+	InfraRetry         model.InfraRetry   `json:"infra_retry,omitempty"`
+	PeakWorkspaceBytes int64              `json:"peak_workspace_bytes,omitempty"`
 }
 
 // CompletionReply is the controller's answer (200) to a completion whose
