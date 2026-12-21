@@ -99,6 +99,17 @@ type Engine struct {
 	pause func(ctx context.Context, d time.Duration) error
 	// controls holds each active job's movable deadline controller (job_control.go).
 	controls map[string]*movableDeadline
+	// sweepMu avoids concurrent sweeps racing on the same Deleting-* entries
+	// when multiple lanes finish together.
+	sweepMu sync.Mutex
+	// jobTempDir resolves the job account's DARWIN_USER_TEMP_DIR; nil uses
+	// getconf for nativeRunner and skips the sweep for fake test runners.
+	jobTempDir func(context.Context) (string, error)
+	// sweepBase is the filesystem root for job temp dir traversal ("/" when
+	// empty; a temp dir in tests).
+	sweepBase string
+	// sweepLog logs non-fatal sweep failures (log.Printf when nil).
+	sweepLog func(format string, args ...any)
 }
 
 // VerifiedTree returns the Git tree the engine computed from jobID's

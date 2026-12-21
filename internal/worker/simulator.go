@@ -996,6 +996,7 @@ func (e *Engine) cleanup(ctx context.Context, m *manifest) error {
 	if err := e.root.Remove("manifests/" + m.JobID + ".json"); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	e.sweepStaleDeletingDirs(ctx)
 	return nil
 }
 

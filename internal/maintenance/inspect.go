@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"time"
 
@@ -175,6 +176,9 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		identity: func() error {
 			return hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID)
 		},
+		jobTempDir: func(tempCtx context.Context) (string, error) {
+			return worker.JobTempDir(tempCtx, wc.JobUID, wc.JobGID)
+		},
 		console: func() bool {
 			// Recorded, not refused: health stays publishable and is invalid while a
 			// foreground job session (or any non-owner account) owns the console.
@@ -264,6 +268,7 @@ type inspectPhase struct {
 	probeBudget   time.Duration
 	censusBudget  time.Duration
 	identity      func() error
+	jobTempDir    func(context.Context) (string, error)
 	console       func() bool
 	readProtected func() (protectedInputs, error)
 	baseline      func(context.Context) (string, []worker.ProcessIdentity, error)
@@ -297,6 +302,13 @@ func (p inspectPhase) run(
 	}
 	if err := p.identity(); err != nil {
 		return CoexistenceState{}, err
+	}
+	if p.jobTempDir != nil {
+		tmpDir, err := p.jobTempDir(ctx)
+		if err != nil {
+			return CoexistenceState{}, fmt.Errorf("mutable census job temp dir: %w", err)
+		}
+		roots = append(slices.Clone(roots), tmpDir)
 	}
 	var err error
 	if bg != nil {
