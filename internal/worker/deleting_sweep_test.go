@@ -307,15 +307,16 @@ func TestJobTempDirCachesAndReResolvesOnValidationFailure(t *testing.T) {
 
 	calls := 0
 	currentRaw := raw
-	saved := defaultJobTempDirCache
-	t.Cleanup(func() { defaultJobTempDirCache = saved })
-	defaultJobTempDirCache = &jobTempDirCache{
-		base: base,
-		resolve: func(context.Context, uint32, uint32) (string, error) {
-			calls++
-			return currentRaw, nil
-		},
+	reset := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
+		defaultJobTempDirCache.mu.Lock()
+		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
+		defaultJobTempDirCache.mu.Unlock()
 	}
+	t.Cleanup(func() { reset("", nil) })
+	reset(base, func(context.Context, uint32, uint32) (string, error) {
+		calls++
+		return currentRaw, nil
+	})
 
 	got1, err := JobTempDir(context.Background(), uid, gid)
 	if err != nil || got1 != "/private/var/folders/ab/cdef0123456789/T" {

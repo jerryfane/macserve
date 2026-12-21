@@ -102,7 +102,7 @@ type jobTempDirCache struct {
 	entries map[jobTempDirKey]string
 }
 
-var defaultJobTempDirCache = &jobTempDirCache{}
+var defaultJobTempDirCache jobTempDirCache
 
 func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.File, unix.Stat_t, string, error) {
 	base := c.base
