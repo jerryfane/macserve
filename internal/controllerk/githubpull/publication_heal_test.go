@@ -76,7 +76,7 @@ func busyMatrix(t *testing.T) (*ownerFixture, string) {
 func (f *ownerFixture) finishRerun(t *testing.T, sha string, run store.GitHubRun) githubapi.Check {
 	t.Helper()
 	ctx := context.Background()
-	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false)
+	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate)
 	if err != nil || job.ID != run.JobID {
 		t.Fatalf("claimed %s, want the rerun %s: %v", job.ID, run.JobID, err)
 	}

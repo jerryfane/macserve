@@ -126,7 +126,7 @@ func TestInfraRetryPublication(t *testing.T) {
 	ctx := context.Background()
 	finishWithHint := func(t *testing.T, f *ownerFixture, epoch string) {
 		t.Helper()
-		claimed, err := f.s.Claim(ctx, epoch, f.options.Now(), 1, false)
+		claimed, err := f.s.Claim(ctx, epoch, f.options.Now(), 1, false, testGate)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestInfraRetryPublication(t *testing.T) {
 		first := f.runsByCheck(t, headSHA('1'))[checkName]
 
 		// Claim and move to running; publish shows in_progress.
-		claimed, err := f.s.Claim(ctx, "epoch-1", f.options.Now(), 1, false)
+		claimed, err := f.s.Claim(ctx, "epoch-1", f.options.Now(), 1, false, testGate)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +284,7 @@ func TestReview241PublicationBoundaries(t *testing.T) {
 	finishJobWithHint := func(t *testing.T, s *store.Store, jobID string, now time.Time) {
 		t.Helper()
 		for {
-			claimed, err := s.Claim(ctx, "epoch-probe", now, 1, false)
+			claimed, err := s.Claim(ctx, "epoch-probe", now, 1, false, testGate)
 			if err != nil {
 				t.Fatalf("claim for %s: %v", jobID, err)
 			}
@@ -442,7 +442,7 @@ func TestReview241ExactHeadProbes(t *testing.T) {
 	finishJobWithHint := func(t *testing.T, s *store.Store, jobID string, now time.Time) {
 		t.Helper()
 		for {
-			claimed, err := s.Claim(ctx, "epoch-probe-r2", now, 1, false)
+			claimed, err := s.Claim(ctx, "epoch-probe-r2", now, 1, false, testGate)
 			if err != nil {
 				t.Fatalf("claim for %s: %v", jobID, err)
 			}
@@ -505,7 +505,7 @@ func TestIndependent241RetiredPolicyDoesNotGrantSuccess(t *testing.T) {
 	f.poll(t)
 	first := f.active(t, 501)[0]
 
-	claimed, err := f.s.Claim(ctx, "epoch-retired-success", f.options.Now(), 1, false)
+	claimed, err := f.s.Claim(ctx, "epoch-retired-success", f.options.Now(), 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestIndependent241RetiredPolicyAfterRetryAdmission(t *testing.T) {
 	f.poll(t)
 	first := f.active(t, 501)[0]
 
-	claimed, err := f.s.Claim(ctx, "epoch-retired-admitted", f.options.Now(), 1, false)
+	claimed, err := f.s.Claim(ctx, "epoch-retired-admitted", f.options.Now(), 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -691,7 +691,7 @@ func TestIndependent241DelayedCloseAfterPrune(t *testing.T) {
 	f.poll(t)
 	first := f.active(t, 501)[0]
 
-	claimed, err := f.s.Claim(ctx, "epoch-delayed-prune", f.options.Now(), 1, false)
+	claimed, err := f.s.Claim(ctx, "epoch-delayed-prune", f.options.Now(), 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +752,7 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 	}
 
 	// Claim the running UI shard so it is in flight while the producer is rerun.
-	firstLease, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false)
+	firstLease, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false, testGate)
 	if err != nil || firstLease.ID != first.JobID {
 		t.Fatalf("claim shard %s: got %s, err %v", first.JobID, firstLease.ID, err)
 	}
@@ -801,7 +801,7 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 
 	// Fail the automatic rerun with the same hint: at most one automatic rerun
 	// may happen, so it publishes completed/failure and stands.
-	claimed, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false)
+	claimed, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false, testGate)
 	if err != nil || claimed.ID != rerun.JobID {
 		t.Fatalf("claim rerun %s: got %s, err %v", rerun.JobID, claimed.ID, err)
 	}

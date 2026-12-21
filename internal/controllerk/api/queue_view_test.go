@@ -66,7 +66,7 @@ func TestListFiltersStatesAndPagesNewestFirst(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	running := f.submit(t, "one")
-	if claimed, err := f.db.Claim(ctx, "epoch", testTime, 2, false); err != nil || claimed.ID != running.ID {
+	if claimed, err := f.db.Claim(ctx, "epoch", testTime, 2, false, testGate); err != nil || claimed.ID != running.ID {
 		t.Fatalf("claim: %+v %v", claimed, err)
 	}
 	cancelled := f.submit(t, "two")
@@ -162,7 +162,7 @@ func TestWaitingFollowsFairOrderWithoutLeakingOtherRepositories(t *testing.T) {
 	var claimed []model.Job
 	for i := range lanes {
 		f.submit(t, "lane-"+string(rune('a'+i)))
-		job, err := f.db.Claim(ctx, "epoch", testTime, lanes, false)
+		job, err := f.db.Claim(ctx, "epoch", testTime, lanes, false, testGate)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +240,7 @@ func TestWaitingFollowsFairOrderWithoutLeakingOtherRepositories(t *testing.T) {
 	}
 	expect(otherToken, o1, "next in line", 5, 1, 0)
 	expect(testToken, a7, "jobs ahead are starting", 5, 1, 2)
-	if job, err := f.db.Claim(ctx, "epoch", testTime.Add(time.Second), lanes, false); err != nil || job.ID != o1.ID {
+	if job, err := f.db.Claim(ctx, "epoch", testTime.Add(time.Second), lanes, false, testGate); err != nil || job.ID != o1.ID {
 		t.Fatalf("claim: %+v %v", job, err)
 	}
 	// The other repository was claimed last, so this repository goes first.
@@ -251,7 +251,7 @@ func TestWaitingFollowsFairOrderWithoutLeakingOtherRepositories(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(testToken, a7, "next in line", 5, 1, 0)
-	if job, err := f.db.Claim(ctx, "epoch", testTime.Add(2*time.Second), lanes, false); err != nil || job.ID != a7.ID {
+	if job, err := f.db.Claim(ctx, "epoch", testTime.Add(2*time.Second), lanes, false, testGate); err != nil || job.ID != a7.ID {
 		t.Fatalf("claim: %+v %v", job, err)
 	}
 	if got := waiting(testToken, a7); got != nil {
@@ -271,16 +271,17 @@ func mapsEqual(a, b map[string]any) bool {
 	return true
 }
 
-// Dispatch checks the disk reservation for one more lane (Controller.next)
-// before it asks Store.Claim, which checks for an active exclusive job; a
-// queued job reports whichever holds it first.
-func TestWaitingReportsDiskBeforeActiveExclusiveJob(t *testing.T) {
+// Store.Claim checks for an active exclusive job before inspecting the fair
+// head's per-kind disk reserve; beside a non-exclusive job, waiting.reason
+// reports "disk budget" according to the running and next jobs' per-kind
+// reserves (both free-space and accounted-budget limbs).
+func TestWaitingReportsExclusiveAndPerKindDiskBudget(t *testing.T) {
 	heads := &fakeHeads{head: githubapi.BranchHead{RepositoryID: 77, Branch: "main", SHA: strings.Repeat("c", 40)}}
 	f, archive := archiveSetup(t, heads, "jobs:submit", "jobs:read", "release:archive")
-	var free int64
+	gate := health.GateState{Ready: true, Blockers: []string{}, FreeBytes: 1 << 40}
 	f.options.Status = func(ctx context.Context) (controller.Status, error) {
 		s, err := f.db.ServiceState(ctx)
-		return controller.Status{Service: s, WorkerReady: true, MaxConcurrentJobs: 2, Gate: health.GateState{Ready: true, Blockers: []string{}, FreeBytes: free}}, err
+		return controller.Status{Service: s, WorkerReady: true, MaxConcurrentJobs: 2, Gate: gate}, err
 	}
 	h, err := New(f.options)
 	if err != nil {
@@ -290,24 +291,59 @@ func TestWaitingReportsDiskBeforeActiveExclusiveJob(t *testing.T) {
 	if code, body := submitArchive(t, f, "archive", archive); code != 202 {
 		t.Fatalf("archive: %d %s", code, body)
 	}
-	if claimed, err := f.db.Claim(context.Background(), "epoch", testTime, 2, false); err != nil || claimed.Request.Kind != model.IOSArchive {
-		t.Fatalf("claim: %+v %v", claimed, err)
+	claimedArchive, err := f.db.Claim(context.Background(), "epoch", testTime, 2, false, testGate)
+	if err != nil || claimedArchive.Request.Kind != model.IOSArchive {
+		t.Fatalf("claim: %+v %v", claimedArchive, err)
 	}
 	build := model.Request{Repo: archive.Repo, SHA: archive.SHA, Kind: model.Build, Profile: "org-build-v1", Xcode: archive.Xcode}
-	if code, body := submitArchive(t, f, "build", build); code != 202 {
-		t.Fatalf("build: %d %s", code, body)
+	if code, body := submitArchive(t, f, "build-1", build); code != 202 {
+		t.Fatalf("build-1: %d %s", code, body)
 	}
-	queued, err := f.db.Lookup(context.Background(), "releaser", "build")
-	if err != nil || queued.State != model.Queued {
-		t.Fatalf("queued build: %+v %v", queued, err)
+	queued1, err := f.db.Lookup(context.Background(), "releaser", "build-1")
+	if err != nil || queued1.State != model.Queued {
+		t.Fatalf("queued build-1: %+v %v", queued1, err)
 	}
-	// A second lane needs the 120 GiB floor and two 30 GiB reservations.
-	for gib, want := range map[int64]string{170: "disk budget", 1 << 10: "an exclusive job is running"} {
-		free = gib << 30
-		w := perform(h, "GET", "/v1/jobs/"+queued.ID, archiveToken, "", "")
+	// Active exclusive job is checked before per-head disk admission.
+	for _, free := range []int64{170 << 30, 1 << 40} {
+		gate = health.GateState{Ready: true, Blockers: []string{}, FreeBytes: free}
+		w := perform(h, "GET", "/v1/jobs/"+queued1.ID, archiveToken, "", "")
 		waiting, _ := decodeView(t, w.Body.Bytes())["waiting"].(map[string]any)
-		if w.Code != 200 || waiting["reason"] != want || waiting["lanes_busy"] != float64(1) || waiting["lanes"] != float64(2) {
-			t.Fatalf("%d GiB free: %d %v, want %q", gib, w.Code, waiting, want)
+		if w.Code != 200 || waiting["reason"] != "an exclusive job is running" || waiting["lanes_busy"] != float64(1) || waiting["lanes"] != float64(2) {
+			t.Fatalf("%d GiB free with active exclusive: %d %v", free>>30, w.Code, waiting)
+		}
+	}
+
+	// Finish the exclusive archive and run build-1 beside a queued build-2.
+	if err := f.db.FailPreparation(context.Background(), claimedArchive.ID, claimedArchive.LeaseToken, model.Failed, true, "done", testTime.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Claim(context.Background(), "epoch", testTime.Add(2*time.Second), 2, false, testGate); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := submitArchive(t, f, "build-2", build); code != 202 {
+		t.Fatalf("build-2: %d %s", code, body)
+	}
+	queued2, err := f.db.Lookup(context.Background(), "releaser", "build-2")
+	if err != nil || queued2.State != model.Queued {
+		t.Fatalf("queued build-2: %+v %v", queued2, err)
+	}
+	// Two builds (30 + 30 GiB) need 180 GiB free and at most 50 GiB used (110 - 60).
+	cases := []struct {
+		name string
+		gate health.GateState
+		want string
+	}{
+		{"below free floor", health.GateState{Ready: true, Blockers: []string{}, FreeBytes: 180<<30 - 1}, "disk budget"},
+		{"at free floor", health.GateState{Ready: true, Blockers: []string{}, FreeBytes: 180 << 30}, "next in line"},
+		{"above accounted budget", health.GateState{Ready: true, Blockers: []string{}, FreeBytes: 1 << 40, UsedBytes: 50<<30 + 1}, "disk budget"},
+		{"at accounted budget", health.GateState{Ready: true, Blockers: []string{}, FreeBytes: 1 << 40, UsedBytes: 50 << 30}, "next in line"},
+	}
+	for _, tc := range cases {
+		gate = tc.gate
+		w := perform(h, "GET", "/v1/jobs/"+queued2.ID, archiveToken, "", "")
+		waiting, _ := decodeView(t, w.Body.Bytes())["waiting"].(map[string]any)
+		if w.Code != 200 || waiting["reason"] != tc.want || waiting["lanes_busy"] != float64(1) || waiting["lanes"] != float64(2) {
+			t.Fatalf("%s: %d %v, want %q", tc.name, w.Code, waiting, tc.want)
 		}
 	}
 }

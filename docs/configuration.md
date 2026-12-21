@@ -70,13 +70,15 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   scheduler's order: `service unavailable` (the controller status could not be read), `service quarantined`,
   `service paused`, `worker unavailable` (no live worker asking for work), `worker idle check` (a completion waits for
   the worker's idle check, which holds every start), `host not ready` (see `blocked_by`), `all lanes busy`,
-  `disk budget` (no disk reservation for one more lane), `an exclusive job is running`, `concurrent script limit
+  `an exclusive job is running`, `concurrent script limit
   reached` (for a concurrent `simulator_script` job when two are already active, which waits without holding the jobs
   behind it), `an exclusive
   job is next`, `simulator start stagger` (the next job uses a simulator while another simulator job is starting),
-  `memory budget` (the next job would exceed the 192 GiB concurrent cap), `next in line` (this job is claimed on the
-  worker's next request), or `jobs ahead are starting` (a lane is free and the job ahead of it is claimed first).
-  The last five describe the claim order's head, which holds the jobs behind it too. `waiting` is advisory and
+  `memory budget` (the next job would exceed the 192 GiB concurrent cap), `disk budget` (the summed per-kind disk
+  reserves of the active jobs and the next job do not fit the free-space floor or accounted disk budget), `next in
+  line` (this job is claimed on the worker's next request), or `jobs ahead are starting` (a lane is free and the job
+  ahead of it is claimed first).
+  The last six describe the claim order's head, which holds the jobs behind it too. `waiting` is advisory and
   approximate: it is read from the queue, service state, readiness gate and controller state without claiming, a
   claim may land a moment later, and the claim order of jobs behind the head shifts each time a repository's job
   is claimed. A job no longer queued has none.
@@ -463,29 +465,36 @@ was held. A valid record is logged as `published health … blockers=…` when i
 `host_memory_pressure`, `service_disk_budget_exceeded`) differ from the previous record's. Toolchain
 qualification is the controller's own comparison and appears only in its lines.
 
-Disk admission reserves 30 GiB per job while preserving 120 GiB free: a job is claimed beside N running ones only
-with at least 120 + 30·(N+1) GiB free and at most budget − 30·(N+1) GiB accounted. Below 100 GiB free active work is
-cancelled. The total accounted mutable-data budget is 50 + 30·`max_concurrent_jobs` GiB; maintenance, `doctor` and the
-controller read `max_concurrent_jobs` from `controller.json` (lowered by `lanes.json`). The products pool (below) is
+Disk admission preserves 120 GiB free (below 100 GiB free active work is cancelled). For the first lane, the
+readiness gate reserves a flat 30 GiB (requiring at least 150 GiB free and at most budget − 30 GiB accounted). For
+each lane beyond the first, the controller checks per-kind disk reserves against the active jobs and the next job:
+`build` (including `build_for_testing` producers) and `ios_archive` reserve 30 GiB, `simulator_script` 20 GiB,
+`unit_test` and `simulator_ui_test` 15 GiB, and test-kind consumers (`products` set) 10 GiB. A job is claimed
+beside running ones only with at least `120 + sum(reserve(running)) + reserve(next)` GiB free and at most
+`budget − (sum(reserve(running)) + reserve(next))` GiB accounted. The total accounted mutable-data budget remains
+50 + 30·`max_concurrent_jobs` GiB; maintenance, `doctor` and the controller read `max_concurrent_jobs` from
+`controller.json` (lowered by `lanes.json`). The products pool (below) is
 not part of that accounted figure: it is bounded by its own 16 GiB cap, eviction and pinning, so a full pool never
 takes a lane's reservation (#204). Its bytes still count against free space, for admission and for the 100 GiB
 cancel. Maintenance's census reports them apart in health (`products_bytes`, the part of `accounted_bytes` under
 `var/controller/products`); the gate, `doctor` and the budget blockers judge `accounted_bytes` − `products_bytes`,
 the gate's `used_bytes`, and `doctor` names the pool's bytes beside it. That subtraction fails closed: without a
 `products_bytes` the census measured (absent, negative, or more than `accounted_bytes`) every accounted byte
-counts, and pool bytes beyond 16 GiB count too. Claiming the last lane, beside `max_concurrent_jobs` − 1 running
-jobs, needs:
+counts, and pool bytes beyond 16 GiB count too. Worst-case (all `build`, 30 GiB each), claiming the last lane
+beside `max_concurrent_jobs` − 1 running jobs needs:
 
-| lanes | accounted budget | free disk to claim the last lane | accounted (without the products pool) to claim the last lane |
-| ----- | ---------------- | -------------------------------- | ------------------------------------------------------------ |
-| 1     | 80 GiB           | 150 GiB                          | at most 50 GiB                                               |
-| 2     | 110 GiB          | 180 GiB                          | at most 50 GiB                                               |
-| 3     | 140 GiB          | 210 GiB                          | at most 50 GiB                                               |
-| 4     | 170 GiB          | 240 GiB                          | at most 50 GiB                                               |
-| 5     | 200 GiB          | 270 GiB                          | at most 50 GiB                                               |
-| 6     | 230 GiB          | 300 GiB                          | at most 50 GiB                                               |
+| lanes | accounted budget | free disk to claim the last lane (all 30 GiB builds) | accounted (without the products pool) to claim the last lane (all 30 GiB builds) |
+| ----- | ---------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1     | 80 GiB           | 150 GiB                                              | at most 50 GiB                                                                   |
+| 2     | 110 GiB          | 180 GiB                                              | at most 50 GiB                                                                   |
+| 3     | 140 GiB          | 210 GiB                                              | at most 50 GiB                                                                   |
+| 4     | 170 GiB          | 240 GiB                                              | at most 50 GiB                                                                   |
+| 5     | 200 GiB          | 270 GiB                                              | at most 50 GiB                                                                   |
+| 6     | 230 GiB          | 300 GiB                                              | at most 50 GiB                                                                   |
 
-So with a full 16 GiB pool, the last lane is claimable with up to 66 GiB of `accounted_bytes`.
+With lighter kinds (for example a 10 GiB consumer beside a 30 GiB build), both the free-space floor and the
+accounted-budget headroom scale down by the smaller reserve sum (160 GiB free and up to 70 GiB accounted on 2 lanes).
+With a full 16 GiB pool, the worst-case last lane is claimable with up to 66 GiB of `accounted_bytes`.
 
 The retained evidence pool reserves 1 GiB for store log
 rows and 14 GiB for artifacts, with seven-day expiry/oldest-terminal eviction. Producers' `test-products.tar`
@@ -697,7 +706,8 @@ and `ios_archive` run alone: such a job at the head of the queue waits for every
 starts beside it. A `simulator_script` job of a template with `"concurrent": true` (see the script contract above) is
 the exception: it is claimed like a test job, beside other jobs and they beside it, up to two such jobs at once; while
 two run, the next waits without holding up the jobs behind it, which are claimed in the fair order. A lane beyond the
-first is claimed only when the disk reservation above holds for one more job, and
+first is claimed only when the summed per-kind disk reserves of the active jobs and the next one fit the free-space
+floor and accounted budget above, and
 only while the summed `memory_limit_mib` of the active jobs and the next one stays within 192 GiB (a job alone is never
 refused by this cap; six default 32 GiB budgets fit, and the `host_memory_pressure` blocker remains the runtime guard).
 `GET /v1/capabilities` reports `max_concurrent_jobs` and the service-wide `lanes_busy` and `queued` counts; `GET

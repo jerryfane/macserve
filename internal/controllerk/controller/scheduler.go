@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/jerryfane/macserve/internal/controllerk/store"
-	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/protocol"
 )
@@ -356,11 +355,7 @@ func (c *Controller) next(ctx context.Context, epoch string, running []string) (
 	if !gate.Ready || gate.CancelActive || len(c.active) >= lanes {
 		return nil, nil
 	}
-	// A ready gate reserves the disk of one job; each further lane needs its own.
-	if len(c.active) > 0 && !health.AdmitsAnother(gate, len(c.active), lanes) {
-		return nil, nil
-	}
-	job, err := c.options.Store.Claim(ctx, epoch, c.options.Now(), lanes, starting)
+	job, err := c.options.Store.Claim(ctx, epoch, c.options.Now(), lanes, starting, gate)
 	if errors.Is(err, store.ErrNoJob) {
 		return nil, nil
 	}

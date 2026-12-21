@@ -28,7 +28,7 @@ func TestCancelReasonInJobViewAndList(t *testing.T) {
 	}
 
 	f.submit(t, "active")
-	active, err := f.db.Claim(ctx, "api-test", testTime, 1, false)
+	active, err := f.db.Claim(ctx, "api-test", testTime, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestInfraRetryInJobViewAndList(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	f.submit(t, "with-hint")
-	claimed, err := f.db.Claim(ctx, "api-test", testTime, 1, false)
+	claimed, err := f.db.Claim(ctx, "api-test", testTime, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}

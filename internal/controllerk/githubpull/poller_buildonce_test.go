@@ -42,7 +42,7 @@ const xctestrun = "Herdr_iphonesimulator27.1-arm64.xctestrun"
 func (f *ownerFixture) finishJob(t *testing.T, id string, state model.State, result json.RawMessage) {
 	t.Helper()
 	ctx := context.Background()
-	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false)
+	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 4, false, testGate)
 	if err != nil || job.ID != id {
 		t.Fatalf("claimed %s, want %s: %v", job.ID, id, err)
 	}

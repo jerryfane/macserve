@@ -26,6 +26,7 @@ import (
 	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/githubwire"
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"github.com/jerryfane/macserve/internal/receipt"
@@ -33,6 +34,8 @@ import (
 )
 
 const testRepo = "example-org/example-app"
+
+var testGate = health.GateState{Ready: true, FreeBytes: 1 << 40}
 const testProfile = "example-build-v1"
 
 var testSHA = strings.Repeat("a", 40)
@@ -290,7 +293,7 @@ func (f *fixture) add(comments ...githubapi.Comment) {
 func (f *fixture) finish(t *testing.T, state model.State, result json.RawMessage) {
 	t.Helper()
 	ctx := context.Background()
-	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false)
+	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +454,7 @@ func TestHTTPDrainRefusalRequeueKeepsAttemptAndCheck(t *testing.T) {
 	ctx := context.Background()
 	f.poll(t)
 	first := f.run(t)
-	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false)
+	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate)
 	if err != nil || job.ID != first.JobID {
 		t.Fatalf("claim %s: %v", job.ID, err)
 	}
@@ -538,7 +541,7 @@ func TestHTTPForkAndUnlistedAuthorNeverEnqueue(t *testing.T) {
 			if run.JobID != "" || check.Conclusion != "action_required" || packet.JobID != "" || len(packet.Requests) != 0 {
 				t.Fatalf("ineligible head admitted or cleared gate: %+v %+v %+v", run, check, packet)
 			}
-			if _, err := f.s.Claim(context.Background(), "epoch", f.options.Now(), 1, false); !errors.Is(err, store.ErrNoJob) {
+			if _, err := f.s.Claim(context.Background(), "epoch", f.options.Now(), 1, false, testGate); !errors.Is(err, store.ErrNoJob) {
 				t.Fatalf("ineligible code became claimable: %v", err)
 			}
 		})
@@ -586,7 +589,7 @@ func TestHTTPSignedSuccessPreservesCanonicalReceiptAndAttempt(t *testing.T) {
 	f := newFixture(t)
 	f.poll(t)
 	ctx := context.Background()
-	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false)
+	job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +764,7 @@ func TestHTTPDispatchTransientRetryAndOneShotPolling(t *testing.T) {
 		t.Fatalf("transient active revalidation cancelled eligible work: %+v %v", stillQueued, err)
 	}
 	f.finish(t, model.Failed, json.RawMessage(`{}`))
-	if _, err = f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false); !errors.Is(err, store.ErrNoJob) {
+	if _, err = f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate); !errors.Is(err, store.ErrNoJob) {
 		t.Fatalf("transient retry duplicated execution: %v", err)
 	}
 }

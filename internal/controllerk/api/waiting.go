@@ -8,7 +8,6 @@ import (
 
 	"github.com/jerryfane/macserve/internal/controllerk/controller"
 	"github.com/jerryfane/macserve/internal/controllerk/store"
-	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
@@ -23,11 +22,11 @@ const (
 	waitHost             = "host not ready"
 	waitLanes            = "all lanes busy"
 	waitExclusiveRunning = "an exclusive job is running"
-	waitDisk             = "disk budget"
 	waitConcurrentScript = "concurrent script limit reached"
 	waitExclusiveNext    = "an exclusive job is next"
 	waitStagger          = "simulator start stagger"
 	waitMemory           = "memory budget"
+	waitDisk             = "disk budget"
 	waitNext             = "next in line"
 	waitBehind           = "jobs ahead are starting"
 )
@@ -99,11 +98,11 @@ func (q *queueWait) waiting(job model.Job) map[string]any {
 }
 
 // reason mirrors dispatch for the queued job at index of the claim order:
-// Controller.next checks the service, a held completion, the gate, the lanes
-// and the disk reservation for one more lane before it asks Store.Claim,
-// which then checks for an active exclusive job and the fair head. The cases
-// follow that order, so the reported reason is the first check that holds
-// the job.
+// Controller.next checks the service, a held completion, the gate and the
+// lanes before it asks Store.Claim, which then checks for an active exclusive
+// job and the fair head (including memory and per-kind disk admission). The
+// cases follow that order, so the reported reason is the first check that
+// holds the job.
 func (q *queueWait) reason(index int) string {
 	status, active := q.status, q.view.Active
 	switch {
@@ -121,8 +120,6 @@ func (q *queueWait) reason(index int) string {
 		return waitHost
 	case len(active) >= q.lanes():
 		return waitLanes
-	case len(active) > 0 && !health.AdmitsAnother(status.Gate, len(active), q.lanes()):
-		return waitDisk
 	case slices.ContainsFunc(active, model.Job.Exclusive):
 		return waitExclusiveRunning
 	}
@@ -148,6 +145,8 @@ func (q *queueWait) reason(index int) string {
 		return waitStagger
 	case !q.view.MemoryAdmits(head):
 		return waitMemory
+	case !q.view.DiskAdmits(head, status.Gate, q.lanes()):
+		return waitDisk
 	case head.ID == job.ID:
 		return waitNext
 	}

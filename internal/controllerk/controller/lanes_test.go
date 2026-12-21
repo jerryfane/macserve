@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/jerryfane/macserve/internal/controllerk/store"
 	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
+	"github.com/jerryfane/macserve/internal/profiles"
 	"github.com/jerryfane/macserve/internal/protocol"
 	"github.com/jerryfane/macserve/internal/worker"
 )
@@ -176,7 +178,8 @@ func TestWorkerLanesCapControllerLanes(t *testing.T) {
 	}
 }
 
-// A lane's disk is reserved only while the gate admits another job.
+// A lane beyond the first is claimed only while the gate's disk facts cover
+// the summed per-kind reserves (30 GiB each for two build jobs).
 func TestSecondLaneNeedsDiskForAnotherJob(t *testing.T) {
 	f := newLanes(t, 2)
 	f.enqueue(t, "one", model.Build)
@@ -192,6 +195,69 @@ func TestSecondLaneNeedsDiskForAnotherJob(t *testing.T) {
 	}
 	f.setGate(health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + 2*health.JobReservationBytes}, nil)
 	f.claim(t, "epoch-a", first.Job.ID)
+}
+
+// A test consumer reserves 10 GiB while a build reserves 30 GiB, so beside a
+// running build (30 GiB) at 160 GiB free (120 + 30 + 10), the consumer is
+// admitted where a second build (needing 180 GiB) is refused.
+func TestSecondLaneAdmitsConsumerWhereBuildIsRefused(t *testing.T) {
+	free := health.AdmissionFloorBytes + 40<<30 // 160 GiB: fits build (30) + consumer (10), not build (30) + build (30)
+
+	// Build beside build is refused at 160 GiB free.
+	fb := newLanes(t, 2)
+	fb.enqueue(t, "one", model.Build)
+	secondBuild := fb.enqueue(t, "two", model.Build)
+	fb.register(t, "epoch-a", 2)
+	fb.setGate(health.GateState{Ready: true, FreeBytes: free}, nil)
+	firstBuild := fb.start(t, "epoch-a")
+	if lease, err := fb.controller.next(context.Background(), "epoch-a", []string{firstBuild.Job.ID}); lease != nil || err != nil {
+		t.Fatalf("build beside build: %v %v", lease, err)
+	}
+	if job := fb.job(t, secondBuild.ID); job.State != model.Queued {
+		t.Fatalf("second build claimed at 160 GiB free: %s", job.State)
+	}
+
+	// Consumer beside build is refused at 160 GiB - 1 and admitted at 160 GiB free.
+	fc := newLanes(t, 2)
+	ctx := context.Background()
+	if _, _, err := fc.db.Enqueue(ctx, "owner", "producer", buildForTestingAdmission(t), fc.now); err != nil {
+		t.Fatal(err)
+	}
+	fc.register(t, "epoch-a", 2)
+	producerLease := fc.start(t, "epoch-a")
+	consumed := fc.artifact(t, producerLease.Job, profiles.TestProductsArtifact, []byte("consumed products"))
+	result := fc.result(t, producerLease)
+	result.Artifacts = append(result.Artifacts, consumed)
+	result.Observation.Xctestrun = "App_iphonesimulator27.0-arm64.xctestrun"
+	config := model.RepoConfig{Version: 1, WorkDir: ".", Project: "App.xcodeproj", Scheme: "App"}
+	derived, err := profiles.Derive(producerLease.Job.Profile, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Observation.Recipe = &model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run}
+	if err := fc.controller.complete(ctx, producerLease.Job, result, buildseal.Envelope{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	ref := model.ProductsRef{ProducerJobID: producerLease.Job.ID, SHA256: consumed.SHA256, Xctestrun: result.Observation.Xctestrun}
+
+	fc.enqueue(t, "one", model.Build)
+	consumer, _, err := fc.db.Enqueue(ctx, "owner", "two", consumerAdmission(t, ref), fc.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc.setGate(health.GateState{Ready: true, FreeBytes: free - 1}, nil)
+	first := fc.start(t, "epoch-a")
+	if lease, err := fc.controller.next(ctx, "epoch-a", []string{first.Job.ID}); lease != nil || err != nil {
+		t.Fatalf("consumer below reserve: %v %v", lease, err)
+	}
+	if job := fc.job(t, consumer.ID); job.State != model.Queued {
+		t.Fatalf("consumer claimed below 160 GiB free: %s", job.State)
+	}
+	fc.setGate(health.GateState{Ready: true, FreeBytes: free}, nil)
+	fc.claim(t, "epoch-a", first.Job.ID)
+	if job := fc.job(t, consumer.ID); job.State != model.Preparing || job.Lane != 2 {
+		t.Fatalf("consumer at 160 GiB free: %s lane %d", job.State, job.Lane)
+	}
 }
 
 func TestCapacityOnlyGateCancelsNewestJobAtInterval(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jerryfane/macserve/internal/controllerconfig"
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 )
@@ -249,11 +250,13 @@ const fairOrder = `SELECT ` + jobColumns + ` FROM jobs AS queued WHERE state='qu
 // jobs behind it, which are claimed in the claim order. holdSimulators is set while
 // another simulator job is still starting (the controller's start stagger): a
 // head that uses a simulator then waits like an exclusive head, and nothing
-// behind it is claimed meanwhile; any other head is claimed as usual. The
-// database additionally
+// behind it is claimed meanwhile; any other head is claimed as usual. Beside
+// active jobs, Claim also enforces the concurrent memory cap and the per-kind
+// disk reserves against gate and lanes; when nothing is running the readiness
+// gate's own single-job check governs. The database additionally
 // prohibits two active rows on one lane, even if a future caller bypasses the
 // normal dispatch path.
-func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, lanes int, holdSimulators bool) (model.Job, error) {
+func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, lanes int, holdSimulators bool, gate health.GateState) (model.Job, error) {
 	if !validOpaque(workerEpoch, 256) || !validTime(now) || lanes < 1 || lanes > model.MaxConcurrentJobs {
 		return model.Job{}, ErrInvalid
 	}
@@ -314,7 +317,7 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 		}
 		return model.Job{}, ErrNoJob
 	}
-	if job.Exclusive() && len(running) > 0 || holdSimulators && job.Request.Kind.UsesSimulator() || !memoryAdmits(running, job) {
+	if job.Exclusive() && len(running) > 0 || holdSimulators && job.Request.Kind.UsesSimulator() || !memoryAdmits(running, job) || !diskAdmits(running, job, gate, lanes) {
 		if err := tx.Commit(); err != nil {
 			return model.Job{}, err
 		}
@@ -698,4 +701,56 @@ func memoryAdmits(running []model.Job, next model.Job) bool {
 		total += int64(job.Profile.MemoryLimitMiB)
 	}
 	return total <= ConcurrentMemoryCapMiB
+}
+
+// Per-kind disk reserves for concurrent lane admission.
+const (
+	buildDiskReserveBytes    int64 = 30 << 30
+	archiveDiskReserveBytes  int64 = 30 << 30
+	scriptDiskReserveBytes   int64 = 20 << 30
+	testDiskReserveBytes     int64 = 15 << 30
+	consumerDiskReserveBytes int64 = 10 << 30
+)
+
+// DiskReserve returns the disk bytes reserved for job when admitting another
+// lane beside active work: build (including build-for-testing producers) and
+// ios_archive reserve 30 GiB, simulator_script 20 GiB, unit_test and
+// simulator_ui_test 15 GiB, and test-kind consumers (Request.Products != nil)
+// 10 GiB. Unknown kinds fail closed at health.JobReservationBytes.
+func DiskReserve(job model.Job) int64 {
+	if job.Request.Kind.Tests() && job.Request.Products != nil {
+		return consumerDiskReserveBytes
+	}
+	switch job.Request.Kind {
+	case model.Build:
+		return buildDiskReserveBytes
+	case model.IOSArchive:
+		return archiveDiskReserveBytes
+	case model.SimulatorScript:
+		return scriptDiskReserveBytes
+	case model.UnitTest, model.SimulatorUITest:
+		return testDiskReserveBytes
+	default:
+		return health.JobReservationBytes
+	}
+}
+
+// diskAdmits reports whether gate's disk facts leave room for next beside
+// running jobs under a lanes budget: free space must cover
+// health.AdmissionFloorBytes plus the summed per-kind reserves, and accounted
+// usage must stay within health.ServiceBudget(lanes) minus that same sum.
+// When nothing is running it returns true so the readiness gate's own
+// single-job check governs the first lane.
+func diskAdmits(running []model.Job, next model.Job, gate health.GateState, lanes int) bool {
+	if len(running) == 0 {
+		return true
+	}
+	if !gate.Ready || gate.CancelActive {
+		return false
+	}
+	need := DiskReserve(next)
+	for _, job := range running {
+		need += DiskReserve(job)
+	}
+	return gate.FreeBytes >= health.AdmissionFloorBytes+need && gate.UsedBytes >= 0 && gate.UsedBytes <= health.ServiceBudget(lanes)-need
 }
