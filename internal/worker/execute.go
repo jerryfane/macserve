@@ -918,6 +918,7 @@ func (x *execution) recipeCommand(recipe model.Command, literal []string, stall 
 		}
 		if runsTests {
 			args = append(args, retryOptions(x.job.Profile.RetryIterations())...)
+			args = append(args, diagnosticsOptions...)
 		}
 	}
 	work := path.Join("checkout", x.job.Profile.WorkDir)
@@ -937,7 +938,16 @@ func (x *execution) recipeCommand(recipe model.Command, literal []string, stall 
 
 // forcedXcodeOptions are the xcodebuild options (each with one value) the
 // worker sets itself; a recipe's own are dropped.
-var forcedXcodeOptions = []string{"-jobs", "-parallel-testing-enabled", "-parallel-testing-worker-count", "-maximum-parallel-testing-workers", "-maximum-concurrent-test-simulator-destinations"}
+var forcedXcodeOptions = []string{"-jobs", "-parallel-testing-enabled", "-parallel-testing-worker-count", "-maximum-parallel-testing-workers", "-maximum-concurrent-test-simulator-destinations", "-collect-test-diagnostics"}
+
+// diagnosticsOptions turn off xcodebuild's on-failure test diagnostics on
+// every command that runs tests (runsTestAction). Their default, on-failure,
+// collects a sysdiagnose-like verbose log archive from the simulator for
+// each failing test; with several simulator jobs and their parallel-testing
+// clones running at once, that load lands on every failing clone's
+// diagnosticd at once. The result bundle keeps each failure's messages,
+// attachments and the app's console log.
+var diagnosticsOptions = []string{"-collect-test-diagnostics", "never"}
 
 // testingOptions are the options of a test job's xcodebuild commands: one
 // simulator destination at a time and no parallel testing, or, for a UI-test

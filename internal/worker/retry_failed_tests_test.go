@@ -56,7 +56,7 @@ func TestRetryFailedTestsArguments(t *testing.T) {
 				t.Fatalf("recipe commands: %+v", commands)
 			}
 			build, test := commands[0].Args, commands[1].Args
-			if slices.Contains(build, "-retry-tests-on-failure") || slices.Contains(build, "-test-iterations") {
+			if slices.Contains(build, "-retry-tests-on-failure") || slices.Contains(build, "-test-iterations") || slices.Contains(build, "-collect-test-diagnostics") {
 				t.Fatalf("build-for-testing retries: %q", build)
 			}
 			if got := slices.Contains(test, "-retry-tests-on-failure"); got != tc.retry {
@@ -66,10 +66,10 @@ func TestRetryFailedTestsArguments(t *testing.T) {
 			if tc.retry {
 				want = "2"
 			}
-			if argValue(test, "-test-iterations") != want || argValue(test, "-parallel-testing-enabled") != tc.parallel {
+			if argValue(test, "-test-iterations") != want || argValue(test, "-parallel-testing-enabled") != tc.parallel || argValue(test, "-collect-test-diagnostics") != "never" {
 				t.Fatalf("test run options: %q", test)
 			}
-			for _, flag := range []string{"-retry-tests-on-failure", "-test-iterations", "-parallel-testing-enabled", "-only-testing:HerdrUITests/TerminalControlTests", "-only-testing:HerdrUITests/TerminalSearchTests"} {
+			for _, flag := range []string{"-retry-tests-on-failure", "-test-iterations", "-parallel-testing-enabled", "-collect-test-diagnostics", "-only-testing:HerdrUITests/TerminalControlTests", "-only-testing:HerdrUITests/TerminalSearchTests"} {
 				want := 1
 				if !tc.retry && (flag == "-retry-tests-on-failure" || flag == "-test-iterations") {
 					want = 0
