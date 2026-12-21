@@ -87,7 +87,7 @@ func testClientWithHandler(t *testing.T, handler http.Handler, exec Executor) *C
 		root:    root,
 		epoch:   "epoch-1",
 		sealKey: priv,
-		checks:  Checks{}.withDefaults(),
+		checks:  testChecks,
 	}
 }
 
