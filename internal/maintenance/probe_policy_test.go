@@ -138,6 +138,27 @@ func TestCoexistingServiceWaitDelayBlocksAdmissionWithoutCancelling(t *testing.T
 	}
 }
 
+// Studio v0.1.85, 2026-12-20 09:04:42Z and 16:44:40Z (#215): one invalid record
+// (isolation_unavailable, persistence_attestation_unavailable, accounted -1) at
+// load 41-65 cancelled the running jobs; the next record 5-15 s later was
+// valid. A persistence-status read that saw a writer republish between its
+// bracketing reads judged neither snapshot: it must republish the last valid
+// health and only block admission.
+func TestAttestationReadRaceBlocksAdmissionWithoutCancelling(t *testing.T) {
+	raced := fmt.Errorf("persistence status: %w", worker.ErrAttestationReadUnstable)
+	gates := replayPublications(t, []probeStep{
+		{0, 3 * time.Second, nil, 0},
+		{10 * time.Second, 2 * time.Second, raced, 0},
+		{20 * time.Second, 3 * time.Second, nil, 0},
+	})
+	if g := gates[1]; g.cancel || g.failures != 1 || strings.Join(g.blockers, ",") != "maintenance_probe_failed" {
+		t.Fatalf("raced status read: %+v", g)
+	}
+	if g := gates[2]; g.cancel || g.failures != 0 || len(g.blockers) != 0 {
+		t.Fatalf("valid probe after the raced read: %+v", g)
+	}
+}
+
 // Studio v0.1.69, 2026-11-18 09:49-09:50Z (#194): three heavy jobs (load 53
 // on 36 cores) made the protected-input ACL inspection and the GUI-baseline
 // check time out five probes in a row. The last valid health expired at
@@ -219,7 +240,7 @@ func TestFindingsAndMeasuredBreachesStillCancel(t *testing.T) {
 // Only the closed list of failures without evidence is counted; anything else,
 // including the daemon's own shutdown and look-alike text, is a finding.
 func TestWithoutEvidenceIsAClosedList(t *testing.T) {
-	for _, err := range []error{probeDeadline, aclKilled, fmt.Errorf("census: %w", errAcceptedMountChanged), fmt.Errorf("coexisting: %w", errCoexistingServiceRestarting), fmt.Errorf("coexisting: %w", exec.ErrWaitDelay)} {
+	for _, err := range []error{probeDeadline, aclKilled, fmt.Errorf("census: %w", errAcceptedMountChanged), fmt.Errorf("coexisting: %w", errCoexistingServiceRestarting), fmt.Errorf("coexisting: %w", exec.ErrWaitDelay), worker.ErrAttestationReadUnstable} {
 		if !withoutEvidence(err) {
 			t.Errorf("%v: counted as a finding", err)
 		}

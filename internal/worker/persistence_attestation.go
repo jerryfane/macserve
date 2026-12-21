@@ -255,6 +255,12 @@ func writeAttestation(root *os.Root, record persistenceAttestation) error {
 	return durableFile(root, persistenceAttestationFile, data)
 }
 
+// ErrAttestationReadUnstable is a status read that saw the attestation or the
+// accepted persistence authority change between its bracketing reads: a writer
+// published while it read. It is not a judgement of either snapshot; the next
+// read sees the published state (#215).
+var ErrAttestationReadUnstable = errors.New("persistence authority or attestation changed during status read")
+
 // PersistenceAttestationStatus reads protected atomic snapshots without waiting
 // for either writer lock. Bracketing the authority binding detects concurrent
 // publication; an unstable snapshot refuses readiness rather than retrying.
@@ -291,7 +297,7 @@ func PersistenceAttestationStatus(ctx context.Context, options Options) (Persist
 			return err
 		}
 		if latest.Revision != record.Revision || !bytes.Equal(accepted, after) {
-			return errors.New("persistence authority or attestation changed during status read")
+			return ErrAttestationReadUnstable
 		}
 		if record.Valid && record.Binding != binding {
 			status.Valid, status.NeedsReview, status.Reason = false, true, "authority_changed"

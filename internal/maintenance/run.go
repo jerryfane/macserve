@@ -201,12 +201,18 @@ func carried(last health.Health, now time.Time, outage time.Duration) health.Hea
 //   - an inspection subprocess that exited but whose output pipes did not
 //     close within its WaitDelay (exec.ErrWaitDelay: a timing failure of the
 //     read, not its result; Studio 2026-11-13, `launchctl print` of a
-//     coexisting service, the next probe clean).
+//     coexisting service, the next probe clean);
+//   - a persistence-status read that saw the attestation or the accepted
+//     authority republished between its bracketing reads
+//     (worker.ErrAttestationReadUnstable: a writer raced the read; the next
+//     probe reads the published state, revoked or not). Studio 2026-12-20/21:
+//     single invalid records with persistence_attestation_unavailable at load
+//     40-65 cancelled running jobs and were valid again 5-15 s later (#215).
 //
 // Only the daemon's own shutdown cancels a probe otherwise (context.Canceled),
 // which is a finding.
 func withoutEvidence(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errAcceptedMountChanged) || errors.Is(err, errCoexistingServiceRestarting) || errors.Is(err, exec.ErrWaitDelay)
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errAcceptedMountChanged) || errors.Is(err, errCoexistingServiceRestarting) || errors.Is(err, exec.ErrWaitDelay) || errors.Is(err, worker.ErrAttestationReadUnstable)
 }
 
 // keepLastValid reports whether a probe that failed with err at now may carry
