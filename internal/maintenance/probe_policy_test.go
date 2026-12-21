@@ -262,3 +262,36 @@ func TestWithoutEvidenceIsAClosedList(t *testing.T) {
 		}
 	}
 }
+
+// #215 (review of #282, F1): the probe's second, mid-inspection status read
+// swallowed every non-deadline error and recorded invalid persistence, so the
+// same writer race there evaluated as a mismatch finding and cancelled the
+// running jobs. A raced mid read must reach publication as a failure without
+// evidence; missing or unreadable evidence still records invalid persistence.
+func TestMidStatusReadRaceBlocksAdmissionWithoutCancelling(t *testing.T) {
+	read := func(err error) func(context.Context, worker.Options) (worker.PersistenceAttestationMetadata, error) {
+		return func(context.Context, worker.Options) (worker.PersistenceAttestationMetadata, error) {
+			return worker.PersistenceAttestationMetadata{Valid: true}, err
+		}
+	}
+	status, err := midPersistenceStatus(context.Background(), worker.Options{}, read(worker.ErrAttestationReadUnstable))
+	if status.Valid || !withoutEvidence(err) {
+		t.Fatalf("raced mid read: valid=%t err=%v", status.Valid, err)
+	}
+	gates := replayPublications(t, []probeStep{
+		{0, 3 * time.Second, nil, 0},
+		{10 * time.Second, 2 * time.Second, err, 0},
+		{20 * time.Second, 3 * time.Second, nil, 0},
+	})
+	if g := gates[1]; g.cancel || strings.Join(g.blockers, ",") != "maintenance_probe_failed" {
+		t.Fatalf("raced mid read published: %+v", g)
+	}
+	status, err = midPersistenceStatus(context.Background(), worker.Options{}, read(errors.New("attestation unreadable")))
+	if status.Valid || err != nil {
+		t.Fatalf("unreadable mid evidence: valid=%t err=%v", status.Valid, err)
+	}
+	status, err = midPersistenceStatus(context.Background(), worker.Options{}, read(nil))
+	if !status.Valid || err != nil {
+		t.Fatalf("clean mid read: valid=%t err=%v", status.Valid, err)
+	}
+}

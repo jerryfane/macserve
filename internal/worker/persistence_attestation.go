@@ -261,6 +261,10 @@ func writeAttestation(root *os.Root, record persistenceAttestation) error {
 // read sees the published state (#215).
 var ErrAttestationReadUnstable = errors.New("persistence authority or attestation changed during status read")
 
+// attestationStatusBetweenReads runs between a status read's bracketing
+// reads; tests publish there to drive the raced branch.
+var attestationStatusBetweenReads = func() {}
+
 // PersistenceAttestationStatus reads protected atomic snapshots without waiting
 // for either writer lock. Bracketing the authority binding detects concurrent
 // publication; an unstable snapshot refuses readiness rather than retrying.
@@ -288,6 +292,7 @@ func PersistenceAttestationStatus(ctx context.Context, options Options) (Persist
 		if err != nil {
 			return err
 		}
+		attestationStatusBetweenReads()
 		latest, _, err := readAttestationContext(ctx, options)
 		if err != nil {
 			return err
