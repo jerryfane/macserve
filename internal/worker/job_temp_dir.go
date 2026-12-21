@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -85,13 +86,87 @@ func validateJobTempDir(base, raw string, jobUID uint32) (string, error) {
 	return canonical, nil
 }
 
-// JobTempDir resolves the job account's DARWIN_USER_TEMP_DIR as the job
-// credential and verifies that it is a real directory under
-// /private/var/folders owned by jobUID with no symlinks.
-func JobTempDir(ctx context.Context, jobUID, jobGID uint32) (string, error) {
-	raw, err := resolveRawJobTempDir(ctx, jobUID, jobGID)
+type jobTempDirKey struct {
+	uid uint32
+	gid uint32
+}
+
+// jobTempDirCache caches the canonical DARWIN_USER_TEMP_DIR per (uid, gid) so
+// callers do not fork getconf on every probe or job sweep. Every lookup still
+// opens and validates the cached path (no symlink, real dir, owned by jobUID)
+// and re-resolves via getconf only if validation fails.
+type jobTempDirCache struct {
+	mu      sync.Mutex
+	base    string
+	resolve func(ctx context.Context, jobUID, jobGID uint32) (string, error)
+	entries map[jobTempDirKey]string
+}
+
+var defaultJobTempDirCache jobTempDirCache
+
+func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.File, unix.Stat_t, string, error) {
+	base := c.base
+	if base == "" {
+		base = "/"
+	}
+	key := jobTempDirKey{uid: jobUID, gid: jobGID}
+
+	c.mu.Lock()
+	cached := c.entries[key]
+	c.mu.Unlock()
+
+	if cached != "" {
+		if f, st, err := openJobTempDir(base, cached, jobUID); err == nil {
+			return f, st, cached, nil
+		}
+		c.mu.Lock()
+		if c.entries[key] == cached {
+			delete(c.entries, key)
+		}
+		c.mu.Unlock()
+	}
+
+	resolve := c.resolve
+	if resolve == nil {
+		resolve = resolveRawJobTempDir
+	}
+	raw, err := resolve(ctx, jobUID, jobGID)
+	if err != nil {
+		return nil, unix.Stat_t{}, "", err
+	}
+	canonical, err := canonicalJobTempDir(raw)
+	if err != nil {
+		return nil, unix.Stat_t{}, "", err
+	}
+	f, st, err := openJobTempDir(base, canonical, jobUID)
+	if err != nil {
+		return nil, unix.Stat_t{}, "", err
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[jobTempDirKey]string)
+	}
+	c.entries[key] = canonical
+	c.mu.Unlock()
+	return f, st, canonical, nil
+}
+
+func (c *jobTempDirCache) resolvePath(ctx context.Context, jobUID, jobGID uint32) (string, error) {
+	f, _, canonical, err := c.open(ctx, jobUID, jobGID)
 	if err != nil {
 		return "", err
 	}
-	return validateJobTempDir("/", raw, jobUID)
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return canonical, nil
+}
+
+// JobTempDir resolves the job account's DARWIN_USER_TEMP_DIR as the job
+// credential and verifies that it is a real directory under
+// /private/var/folders owned by jobUID with no symlinks. The resolved path is
+// cached per process and re-validated on each call without forking getconf,
+// re-resolving only if validation of the cached path fails.
+func JobTempDir(ctx context.Context, jobUID, jobGID uint32) (string, error) {
+	return defaultJobTempDirCache.resolvePath(ctx, jobUID, jobGID)
 }

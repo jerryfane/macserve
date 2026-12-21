@@ -293,3 +293,233 @@ func TestSweepDeletingDirsRefusesForeignOwnerAndDevice(t *testing.T) {
 		t.Fatalf("other-device Deleting-* dir removed: %v", err)
 	}
 }
+
+func TestJobTempDirCachesAndReResolvesOnValidationFailure(t *testing.T) {
+	base, raw, realDir := tempDirFixture(t)
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+
+	raw2 := "/var/folders/cd/fedcba98765432/T/"
+	realDir2 := filepath.Join(base, "private", "var", "folders", "cd", "fedcba98765432", "T")
+	if err := os.MkdirAll(realDir2, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	currentRaw := raw
+	reset := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
+		defaultJobTempDirCache.mu.Lock()
+		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
+		defaultJobTempDirCache.mu.Unlock()
+	}
+	t.Cleanup(func() { reset("", nil) })
+	reset(base, func(context.Context, uint32, uint32) (string, error) {
+		calls++
+		return currentRaw, nil
+	})
+
+	got1, err := JobTempDir(context.Background(), uid, gid)
+	if err != nil || got1 != "/private/var/folders/ab/cdef0123456789/T" {
+		t.Fatalf("first JobTempDir = (%q, %v)", got1, err)
+	}
+	got2, err := JobTempDir(context.Background(), uid, gid)
+	if err != nil || got2 != got1 {
+		t.Fatalf("second JobTempDir = (%q, %v), want %q", got2, err, got1)
+	}
+	if calls != 1 {
+		t.Fatalf("getconf runner invoked %d times across 2 probes, want 1", calls)
+	}
+
+	// Replace cached directory with a symlink: validation must fail and trigger re-resolution.
+	symTarget := filepath.Join(base, "probe-symlink-target")
+	if err := os.MkdirAll(symTarget, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symTarget, realDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// While getconf still returns the compromised path, JobTempDir must fail closed.
+	if _, err := JobTempDir(context.Background(), uid, gid); err == nil {
+		t.Fatal("JobTempDir accepted symlinked cached path")
+	}
+	if calls != 2 {
+		t.Fatalf("getconf runner invoked %d times after symlink validation failure, want 2", calls)
+	}
+
+	// Once getconf returns a valid path, JobTempDir succeeds and caches it.
+	currentRaw = raw2
+	got3, err := JobTempDir(context.Background(), uid, gid)
+	if err != nil || got3 != "/private/var/folders/cd/fedcba98765432/T" {
+		t.Fatalf("re-resolved JobTempDir = (%q, %v)", got3, err)
+	}
+	got4, err := JobTempDir(context.Background(), uid, gid)
+	if err != nil || got4 != got3 {
+		t.Fatalf("cached re-resolved JobTempDir = (%q, %v), want %q", got4, err, got3)
+	}
+	if calls != 3 {
+		t.Fatalf("getconf runner invoked %d times after re-caching, want 3", calls)
+	}
+}
+
+func TestSweepDeletingDirsCachesTempDirAndReResolvesOnValidationFailure(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base, raw, realDir := tempDirFixture(t)
+
+	// Second valid temp dir to return after the first fails validation.
+	raw2 := "/var/folders/xy/9876543210fedc/T/"
+	realDir2 := filepath.Join(base, "private", "var", "folders", "xy", "9876543210fedc", "T")
+	if err := os.MkdirAll(realDir2, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	currentRaw := raw
+	engine := engineFixture(t, &fakeRunner{})
+	engine.options.Now = func() time.Time { return now }
+	engine.sweepBase = base
+	engine.jobTempDir = func(context.Context) (string, error) {
+		calls++
+		return currentRaw, nil
+	}
+
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-cache-1"}); err != nil {
+		t.Fatalf("first cleanup failed: %v", err)
+	}
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-cache-2"}); err != nil {
+		t.Fatalf("second cleanup failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("jobTempDir invoked %d times across 2 sweeps, want 1", calls)
+	}
+
+	// Replace cached temp dir with a symlink so validation fails and forces re-resolution.
+	symTarget := filepath.Join(base, "symlink-target")
+	if err := os.MkdirAll(symTarget, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symTarget, realDir); err != nil {
+		t.Fatal(err)
+	}
+	currentRaw = raw2
+
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-cache-3"}); err != nil {
+		t.Fatalf("third cleanup failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("jobTempDir invoked %d times after validation failure, want 2", calls)
+	}
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-cache-4"}); err != nil {
+		t.Fatalf("fourth cleanup failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("jobTempDir invoked %d times after re-caching, want 2", calls)
+	}
+}
+
+func TestSweepDeletingDirsStopsAtDeadlineMidTree(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base, raw, tempDir := tempDirFixture(t)
+
+	staleDir := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+	if err := os.MkdirAll(staleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		p := filepath.Join(staleDir, fmt.Sprintf("file-%02d", i))
+		if err := os.WriteFile(p, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleTime := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(staleDir, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	nestedStats := 0
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if err := saved(fd, name, st, flags); err != nil {
+			return err
+		}
+		if strings.HasPrefix(name, "file-") {
+			nestedStats++
+			if nestedStats == 2 {
+				cancel()
+			}
+		}
+		return nil
+	}
+
+	err := sweepDeletingDirs(ctx, base, raw, uint32(os.Geteuid()), now)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("sweepDeletingDirs err = %v, want context.Canceled", err)
+	}
+	remaining, err := os.ReadDir(staleDir)
+	if err != nil {
+		t.Fatalf("staleDir should still exist with remaining entries: %v", err)
+	}
+	if len(remaining) == 0 {
+		t.Fatal("expected remaining entries after deadline cancellation, got 0")
+	}
+}
+
+func TestSweepDeletingDirsRefusesNestedDifferentDevice(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base, raw, tempDir := tempDirFixture(t)
+
+	staleDir := filepath.Join(tempDir, "Deleting-22222222-3333-4444-5555-666666666666")
+	mountedDir := filepath.Join(staleDir, "nested", "mountpoint")
+	if err := os.MkdirAll(mountedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mountedPayload := filepath.Join(mountedDir, "do-not-delete")
+	if err := os.WriteFile(mountedPayload, []byte("precious"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(staleDir, "removable")
+	if err := os.WriteFile(siblingFile, []byte("trash"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	staleTime := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(staleDir, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	var mountedStat unix.Stat_t
+	if err := unix.Lstat(mountedDir, &mountedStat); err != nil {
+		t.Fatal(err)
+	}
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if err := saved(fd, name, st, flags); err != nil {
+			return err
+		}
+		if st.Dev == mountedStat.Dev && st.Ino == mountedStat.Ino {
+			st.Dev++
+		}
+		return nil
+	}
+
+	err := sweepDeletingDirs(context.Background(), base, raw, uint32(os.Geteuid()), now)
+	if err == nil {
+		t.Fatal("expected error for nested different-device mount point")
+	}
+	if data, err := os.ReadFile(mountedPayload); err != nil || string(data) != "precious" {
+		t.Fatalf("nested different-device payload altered or removed: data=%q err=%v", data, err)
+	}
+	if _, err := os.Lstat(siblingFile); !os.IsNotExist(err) {
+		t.Fatalf("same-device sibling file should still be removed: err=%v", err)
+	}
+}
