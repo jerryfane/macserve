@@ -571,6 +571,12 @@ Anything else the script leaves follows the residue, hold and idle-verdict rules
 script acting on a sibling's simulator or on CoreSimulator; the contract in [configuration.md](configuration.md) forbids
 it.
 
+**Test diagnostics off.** Every xcodebuild command whose action is `test` or `test-without-building`
+(`runsTestAction`) gets `-collect-test-diagnostics never`, and the worker strips a recipe's own value. The default,
+`on-failure`, collects a sysdiagnose-like log archive from the simulator for each failing test, a load that lands on
+every failing clone's diagnosticd at once when several simulator jobs and their parallel-testing clones run. The
+result bundle still holds each failure's messages, attachments and the app's console log.
+
 **Retried UI tests.** A `simulator_ui_test` job of a template with `retry_failed_tests`
 (`model.Profile.RetryIterations`) adds `-retry-tests-on-failure -test-iterations 2` to its commands whose xcodebuild
 action is `test` or `test-without-building` (`runsTestAction`: a bare word that is not an option's value, so a
