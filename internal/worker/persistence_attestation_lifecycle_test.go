@@ -346,3 +346,31 @@ func TestRevocationWaitsOutOverlappingAdmissionReaders(t *testing.T) {
 		t.Fatalf("status after revocation: %+v %v", status, err)
 	}
 }
+
+// #291: the revocation hot admission itself triggers on contamination ran
+// under a 1 s cleanup context, which capped the writer's lock wait, so it
+// still failed behind another lane's shared bracket.
+func TestHotContaminationRevokeWaitsOutAdmissionReaders(t *testing.T) {
+	options, expected := attestationFixture(t)
+	attestFixture(t, options, expected, false)
+	lockPath := filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock")
+	reader, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	err = verifyHotPersistence(context.Background(), options, func(context.Context, Options, PersistenceManifest) error {
+		if err := syscall.Flock(int(reader.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(2*time.Second, func() { syscall.Flock(int(reader.Fd()), syscall.LOCK_UN) })
+		return ErrContamination
+	})
+	if !errors.Is(err, ErrContamination) {
+		t.Fatalf("hot contamination: %v", err)
+	}
+	status, err := PersistenceAttestationStatus(context.Background(), options)
+	if err != nil || status.Valid || !status.NeedsReview {
+		t.Fatalf("contamination revoke failed behind an admission reader: %+v %v", status, err)
+	}
+}

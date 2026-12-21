@@ -183,8 +183,9 @@ func verifyHotPersistence(ctx context.Context, options Options, inspect func(con
 	defer func() {
 		if checked && errors.Is(result, ErrContamination) {
 			// Positive observations survive caller cancellation, but cleanup has
-			// its own short bound and cannot revoke a newer successful scan.
-			revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			// its own bound, long enough to wait out other lanes' shared
+			// brackets (#291), and cannot revoke a newer successful scan.
+			revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceAttestationWriteLockTimeout)
 			defer cancel()
 			result = errors.Join(result, revokePersistenceAttestationRevision(revokeCtx, options, revision, result))
 		}
