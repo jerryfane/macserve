@@ -905,3 +905,266 @@ func TestReview241RunnerDiagnosticBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// #279: real xcodebuild runner-launch pseudo-nodes name the non-container case
+// "<Target>-Runner encountered an error" with the diagnostic in Failures, or
+// carry the specific marker deeper in the nested message. An SBMainWorkspace
+// denial alone (no prevent-launch or SpringBoard marker) is not specific
+// enough and still fails.
+func TestClassifyRunnerEncounteredErrorPseudoNode(t *testing.T) {
+	const (
+		preventLaunchLog = `HerdrUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The request was denied by service delegate (SBMainWorkspace).
+Failure Reason: Launch prevented due to "prevent launch" assertion
+BSErrorCodeDescription = RequestDenied;
+** TEST EXECUTE FAILED **
+`
+		springBoardLog = `HerdrUITests-Runner encountered an error (Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler)))
+Error Domain=FBSOpenApplicationServiceErrorDomain Code=5
+BSErrorCodeDescription = InvalidResponse;
+** TEST EXECUTE FAILED **
+`
+		runnerNodeName     = "HerdrUITests-Runner encountered an error"
+		preventLaunchMsg   = `Launch prevented due to "prevent launch" assertion`
+		springBoardMsg     = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The system shell (SpringBoard:42198) probably crashed. (Underlying Error: XPC error received on message reply handler))`
+		sbWorkspaceSimMsg  = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The request was denied by service delegate (SBMainWorkspace).)`
+		sbWorkspaceOpenMsg = `Failed to install or launch the test runner. (Underlying Error: The request to open "com.jerryfane.herdr.uitests.xctrunner" failed. The request was denied by service delegate (SBMainWorkspace).)`
+		sbWorkspacePrevMsg = `The request to open "com.jerryfane.herdr.uitests.xctrunner" failed. The request was denied by service delegate (SBMainWorkspace). Failure Reason: Launch prevented due to "prevent launch" assertion`
+	)
+
+	for _, tc := range []struct {
+		name    string
+		output  string
+		summary *evidence.Summary
+		want    bool
+	}{
+		{
+			name:   "positive_j_12429891_runner_encountered_error_prevent_launch",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       229,
+				Passed:      228,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchMsg}},
+				},
+			},
+			want: true,
+		},
+		{
+			name:   "positive_j_5e9143bf_runner_encountered_error_springboard_crash",
+			output: springBoardLog,
+			summary: &evidence.Summary{
+				ParseStatus: "incomplete",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{springBoardMsg}},
+				},
+			},
+			want: true,
+		},
+		{
+			name:   "negative_runner_encountered_error_sbmainworkspace_denial_alone",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       229,
+				Passed:      228,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{sbWorkspaceSimMsg}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_failed_to_install_heading_sbmainworkspace_denial_alone",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       229,
+				Passed:      228,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+					{ID: "Suite/runner", Suite: "Suite", Name: "Failed to install or launch the test runner.", Outcome: "failed", Attempt: 1, Failures: []string{sbWorkspaceOpenMsg}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "positive_j_8da90e7f_runner_encountered_error_sbmainworkspace_and_prevent_launch",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       230,
+				Passed:      229,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{sbWorkspacePrevMsg}},
+				},
+			},
+			want: true,
+		},
+		{
+			name:   "negative_runner_encountered_error_with_signing_failure",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{"Failed to install or launch the test runner. (Underlying Error: Code signature verification failed)"}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_with_non_launch_message",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{"Assertion failed: expected true"}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_generic_heading_only",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{"Failed to install or launch the test runner."}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_empty_failures",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_with_extra_non_launch_failure",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchMsg, "Uncaught exception in suite teardown"}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_with_compound_message",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchMsg + "; Uncaught exception in suite teardown"}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_runner_encountered_error_alongside_genuine_failure",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       3,
+				Passed:      1,
+				Failed:      2,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+					{ID: "Suite/testRealFail()", Suite: "Suite", Name: "testRealFail()", Outcome: "failed", Attempt: 1, Failures: []string{"assertion failed"}},
+					{ID: "Suite/runner", Suite: "Suite", Name: runnerNodeName, Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchMsg}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_bare_runner_suffix_without_target",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/runner", Suite: "Suite", Name: "-Runner encountered an error", Outcome: "failed", Attempt: 1, Failures: []string{preventLaunchMsg}},
+				},
+			},
+			want: false,
+		},
+		{
+			name:   "negative_real_test_with_sbmainworkspace_message",
+			output: preventLaunchLog,
+			summary: &evidence.Summary{
+				ParseStatus: "parsed",
+				Tests:       1,
+				Failed:      1,
+				Cases: []evidence.TestCase{
+					{ID: "Suite/testRealFail()", Suite: "Suite", Name: "testRealFail()", Outcome: "failed", Attempt: 1, Failures: []string{sbWorkspaceSimMsg}},
+				},
+			},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scanner runnerLaunchScanner
+			if _, err := io.WriteString(scanner.wrap(io.Discard), tc.output); err != nil {
+				t.Fatal(err)
+			}
+			if got := classifyRunnerLaunchRefused(model.SimulatorUITest, 65, scanner.matched(), tc.summary, false); got != tc.want {
+				t.Fatalf("classifyRunnerLaunchRefused = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// #279: the exact xcresult failure messages of the Studio jobs (macserve
+// results API, 2026-12-21; j_12429891 and j_8da90e7f carried the same message
+// as j_2b962484), with the log heading xcodebuild prints for them.
+// Each was the only failure of its job and was not re-run automatically.
+func TestClassifyRunnerEncounteredErrorStudioMessages(t *testing.T) {
+	const name = "HerdrUITests-Runner encountered an error"
+	for _, tc := range []struct{ job, msg string }{
+		{"j_2b962484", "Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The request was denied by service delegate (SBMainWorkspace). (Underlying Error: The request to open \"com.jerryfane.herdr.uitests.xctrunner\" failed. The request was denied by service delegate (SBMainWorkspace). (Underlying Error: The operation couldn’t be completed. The process failed to launch. (Underlying Error: The operation couldn’t be completed. Launch prevented due to \"prevent launch\" assertion))))"},
+		{"j_5e9143bf", "Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr.uitests.xctrunner. The system shell (SpringBoard:15110) probably crashed. (Underlying Error: The request to open \"com.jerryfane.herdr.uitests.xctrunner\" failed. The system shell (SpringBoard:15110) probably crashed. (Underlying Error: The operation couldn’t be completed. XPC error received on message reply handler)))"},
+	} {
+		t.Run(tc.job, func(t *testing.T) {
+			var scanner runnerLaunchScanner
+			if _, err := io.WriteString(scanner.wrap(io.Discard), name+" ("+tc.msg+")\n** TEST EXECUTE FAILED **\n"); err != nil {
+				t.Fatal(err)
+			}
+			summary := &evidence.Summary{ParseStatus: "parsed", Tests: 229, Passed: 228, Failed: 1, Cases: []evidence.TestCase{
+				{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+				{ID: "Suite/runner", Suite: "Suite", Name: name, Outcome: "failed", Attempt: 1, Failures: []string{tc.msg}},
+			}}
+			if !classifyRunnerLaunchRefused(model.SimulatorUITest, 65, scanner.matched(), summary, false) {
+				t.Fatalf("not classified as a runner-launch refusal: %q", tc.msg)
+			}
+		})
+	}
+}

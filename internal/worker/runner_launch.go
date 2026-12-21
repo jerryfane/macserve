@@ -11,13 +11,14 @@ import (
 )
 
 const (
-	runnerLaunchFailedMarker    = "Failed to install or launch the test runner"
-	runnerLaunchPreventedMarker = `Launch prevented due to "prevent launch" assertion`
-	springBoardCrashPrefix      = "The system shell (SpringBoard:"
-	springBoardCrashSuffix      = ") probably crashed"
-	maxSpringBoardPIDDigits     = 10
-	maxSpringBoardCrashLen      = len(springBoardCrashPrefix) + maxSpringBoardPIDDigits + len(springBoardCrashSuffix)
-	runnerLaunchOverlap         = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker), maxSpringBoardCrashLen)
+	runnerLaunchFailedMarker     = "Failed to install or launch the test runner"
+	runnerLaunchPreventedMarker  = `Launch prevented due to "prevent launch" assertion`
+	runnerEncounteredErrorSuffix = "-Runner encountered an error"
+	springBoardCrashPrefix       = "The system shell (SpringBoard:"
+	springBoardCrashSuffix       = ") probably crashed"
+	maxSpringBoardPIDDigits      = 10
+	maxSpringBoardCrashLen       = len(springBoardCrashPrefix) + maxSpringBoardPIDDigits + len(springBoardCrashSuffix)
+	runnerLaunchOverlap          = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker), maxSpringBoardCrashLen)
 )
 
 var (
@@ -208,6 +209,12 @@ var (
 		"The request was denied by service delegate (SBMainWorkspace)",
 		"The request was denied by service delegate",
 		"XPC error received on message reply handler",
+		// NSError framing around the specific marker in the Studio's xcresult
+		// messages (j_2b962484, j_5e9143bf; #279). Supporting only: a message
+		// still needs a specific marker and nothing unknown.
+		"The operation couldn’t be completed",
+		"The operation couldn't be completed",
+		"The process failed to launch",
 		"BSErrorCodeDescription = RequestDenied",
 		"BSErrorCodeDescription = InvalidResponse",
 		"BSErrorCodeDescription = OperationFailed",
@@ -290,13 +297,26 @@ func inspectRunnerLaunchDiagnostic(msg string) (ok bool, hasSpecific bool) {
 	}
 }
 
+func isRunnerEncounteredErrorName(name string) bool {
+	prefix, ok := strings.CutSuffix(name, runnerEncounteredErrorSuffix)
+	return ok && strings.TrimSpace(prefix) != ""
+}
+
 func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
 	if !c.Container {
-		if !strings.Contains(c.Name, runnerLaunchFailedMarker) {
-			return false
-		}
-		nameOK, sawSpecific := inspectRunnerLaunchDiagnostic(c.Name)
-		if !nameOK {
+		sawSpecific := false
+		switch {
+		case strings.Contains(c.Name, runnerLaunchFailedMarker):
+			nameOK, nameSpecific := inspectRunnerLaunchDiagnostic(c.Name)
+			if !nameOK {
+				return false
+			}
+			sawSpecific = nameSpecific
+		case isRunnerEncounteredErrorName(c.Name):
+			// xcodebuild reports runner-launch pseudo-nodes as
+			// "<Target>-Runner encountered an error" with the diagnostic in
+			// Failures (herdrup j_12429891, j_5e9143bf, j_2b962484, j_8da90e7f; #279).
+		default:
 			return false
 		}
 		for _, msg := range c.Failures {
