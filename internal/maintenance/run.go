@@ -190,7 +190,8 @@ func carried(last health.Health, now time.Time, outage time.Duration) health.Hea
 //   - the probe's own deadline, or a deadline inside it (context.DeadlineExceeded:
 //     a census or GUI-baseline check with no usable earlier result, the
 //     persistence-status read, a protected-input ACL inspection killed at its
-//     deadline, a coexisting service read). Under launchd ProcessType=Background
+//     deadline, a job GUI session check cut short at its deadline, a
+//     coexisting service read). Under launchd ProcessType=Background
 //     a census of a job home that a build is writing into measured up to 8 s,
 //     1-2 s typical, and probes ran out of time for over 40 s while simulators
 //     booted (#108);
