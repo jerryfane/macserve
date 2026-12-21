@@ -56,6 +56,28 @@ func Check(ctx context.Context, c Config) (health.Health, error) {
 	return observe(ctx, c, nil)
 }
 
+// midPersistenceStatus is the probe's mid-inspection persistence status read.
+// Missing or unreadable evidence is recorded as invalid persistence, never
+// readiness, and the probe continues, preserving the last successful
+// timestamp without claiming a fresh scan. A read without evidence, the
+// probe's deadline or a raced read (worker.ErrAttestationReadUnstable), is
+// returned so withoutEvidence carries the last valid health instead of
+// cancelling, as for observe's first status read (#215).
+func midPersistenceStatus(ctx context.Context, opts worker.Options, read func(context.Context, worker.Options) (worker.PersistenceAttestationMetadata, error)) (worker.PersistenceAttestationMetadata, error) {
+	status, err := read(ctx, opts)
+	if err == nil {
+		return status, nil
+	}
+	status.Valid = false
+	if ctx.Err() != nil {
+		return status, ctx.Err()
+	}
+	if errors.Is(err, worker.ErrAttestationReadUnstable) {
+		return status, err
+	}
+	return status, nil
+}
+
 // observe runs one probe. A nil bg runs the GUI-baseline check and the byte
 // census synchronously within ctx; the daemon passes its trackers (see
 // tracker).
@@ -174,14 +196,9 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		mid: func(midCtx context.Context, obs *Observation) error {
 			var err error
 			obs.BaselineValid = true
-			obs.Persistence, err = worker.PersistenceAttestationStatus(midCtx, opts)
+			obs.Persistence, err = midPersistenceStatus(midCtx, opts, worker.PersistenceAttestationStatus)
 			if err != nil {
-				// Missing/unreadable evidence is never readiness. Preserve the last
-				// successful timestamp, when available, without claiming a fresh scan.
-				obs.Persistence.Valid = false
-				if midCtx.Err() != nil {
-					return midCtx.Err()
-				}
+				return err
 			}
 			// Recorded, not refused: health stays valid and the controller's gate
 			// reports a worker that keeps refusing admission inconclusively.

@@ -544,3 +544,25 @@ func TestPersistenceAttestationStatusRespectsCallerContext(t *testing.T) {
 		t.Fatalf("expired status read returned Valid=true: %+v", status)
 	}
 }
+
+// #215: an attestation republished between a status read's bracketing reads
+// must be reported as ErrAttestationReadUnstable, the no-evidence sentinel
+// maintenance carries health on, never as a judgement of either snapshot.
+func TestPersistenceAttestationStatusRacedPublicationIsUnstable(t *testing.T) {
+	options, expected := attestationFixture(t)
+	attestFixture(t, options, expected, true)
+	defer func(old func()) { attestationStatusBetweenReads = old }(attestationStatusBetweenReads)
+	attestationStatusBetweenReads = func() {
+		attestationStatusBetweenReads = func() {}
+		time.Sleep(time.Millisecond)
+		attestFixture(t, options, expected, true)
+	}
+	status, err := PersistenceAttestationStatus(context.Background(), options)
+	if !errors.Is(err, ErrAttestationReadUnstable) || status.Valid {
+		t.Fatalf("raced status read: valid=%t err=%v", status.Valid, err)
+	}
+	status, err = PersistenceAttestationStatus(context.Background(), options)
+	if err != nil || !status.Valid {
+		t.Fatalf("status read after the publication: valid=%t err=%v", status.Valid, err)
+	}
+}
