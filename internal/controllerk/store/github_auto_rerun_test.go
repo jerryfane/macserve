@@ -233,7 +233,7 @@ func TestGitHubRunnerLaunchRefusedAttemptRerunsOnce(t *testing.T) {
 	finishWithHint := func(epoch string, at time.Time) {
 		claimed := claimJob(t, s, epoch, at)
 		requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", at), nil)
-		requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, at), nil)
+		requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, at), nil)
 	}
 	finishWithHint("epoch-1", testNow)
 	if dec, err := githubInfraRetryDecision(ctx, s, first.JobID); err != nil || dec != infraRetryDecisionPending {
@@ -272,7 +272,7 @@ func TestGitHubInfraRetryConcurrentEnsureSingleReplacement(t *testing.T) {
 	}
 	claimed := claimJob(t, s, "epoch-concurrent", testNow)
 	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
-	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, 0, testNow), nil)
 
 	const workers = 6
 	start := make(chan struct{})
@@ -331,7 +331,7 @@ func TestV9StoreMigrationKeepsOrdinaryEnsureBehavior(t *testing.T) {
 	}
 	claimed := claimJob(t, s, "epoch-v9", testNow)
 	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
-	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "test failure", "", testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "test failure", "", 0, testNow), nil)
 
 	serviceCancelIn := githubFixture()
 	serviceCancelIn.Run.Key = "run-service-cancelled"
@@ -398,7 +398,7 @@ func TestInfraRetryMigrationFromVersion9(t *testing.T) {
 	}
 	claimed := claimJob(t, s, "epoch-1", testNow)
 	requireError(t, s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testNow), nil)
-	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, testNow), nil)
+	requireError(t, s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "exit 65", model.InfraRetryRunnerLaunchRefused, 0, testNow), nil)
 	if got := getJob(t, s, claimed.ID); got.State != model.Failed || got.InfraRetry != model.InfraRetryRunnerLaunchRefused {
 		t.Fatalf("post-migration finish: state=%s infra_retry=%q", got.State, got.InfraRetry)
 	}

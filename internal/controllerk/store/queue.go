@@ -533,14 +533,14 @@ func (s *Store) Cancel(ctx context.Context, id, reason string, cause model.Cance
 // a failed completion whose cleanup was confirmed. Cleanup uncertainty
 // quarantines dispatch in the same transaction that releases the job's lane;
 // sibling lanes keep their leases until they finish.
-func (s *Store) Finish(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, infraRetry model.InfraRetry, now time.Time) error {
+func (s *Store) Finish(ctx context.Context, id, lease string, state model.State, result json.RawMessage, cleanupOK bool, reason string, infraRetry model.InfraRetry, peakWorkspaceBytes int64, now time.Time) error {
 	if !model.Finalizing.CanTransition(state) || state == model.Succeeded && !cleanupOK {
 		return ErrTransition
 	}
 	if int64(len(result)) > s.options.MaxResultBytes {
 		return ErrResultLimit
 	}
-	if result != nil && !json.Valid(result) || !validReason(reason) || !validTime(now) || !infraRetry.Valid() || (infraRetry != "" && (state != model.Failed || !cleanupOK)) {
+	if result != nil && !json.Valid(result) || !validReason(reason) || !validTime(now) || !infraRetry.Valid() || (infraRetry != "" && (state != model.Failed || !cleanupOK)) || peakWorkspaceBytes < 0 {
 		return ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -563,11 +563,11 @@ func (s *Store) Finish(ctx context.Context, id, lease string, state model.State,
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,result=?,cleanup_ok=?,reason=?,infra_retry=?,updated_at=?,finished_at=? WHERE id=?", state, []byte(result), cleanupOK, reason, infraRetry, now.UnixNano(), now.UnixNano(), id)
+	_, err = tx.ExecContext(ctx, "UPDATE jobs SET state=?,result=?,cleanup_ok=?,reason=?,infra_retry=?,peak_workspace_bytes=?,updated_at=?,finished_at=? WHERE id=?", state, []byte(result), cleanupOK, reason, infraRetry, peakWorkspaceBytes, now.UnixNano(), now.UnixNano(), id)
 	if err != nil {
 		return err
 	}
-	job.State, job.CleanupOK, job.InfraRetry = state, cleanupOK, infraRetry
+	job.State, job.CleanupOK, job.InfraRetry, job.PeakWorkspaceBytes = state, cleanupOK, infraRetry, peakWorkspaceBytes
 	if err = initInfraRetryDecisionTx(ctx, tx, job, now); err != nil {
 		return err
 	}

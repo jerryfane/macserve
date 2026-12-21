@@ -152,7 +152,7 @@ func (c *Controller) recordStalled(ctx context.Context, job model.Job, completio
 
 func validateCompletion(job model.Job, completion protocol.Completion) error {
 	result, infraRetry := completion.Result, completion.InfraRetry
-	if !completion.AdmissionRefused.Valid() || result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() {
+	if !completion.AdmissionRefused.Valid() || result.State != model.Succeeded && result.State != model.Failed && result.State != model.Cancelled && result.State != model.TimedOut || len(result.Reason) > 4096 || !infraRetry.Valid() || completion.PeakWorkspaceBytes < 0 {
 		return store.ErrInvalid
 	}
 	if infraRetry == model.InfraRetryRunnerLaunchRefused {
@@ -166,7 +166,7 @@ func validateCompletion(job model.Job, completion protocol.Completion) error {
 	return nil
 }
 
-func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry) error {
+func (c *Controller) complete(ctx context.Context, job model.Job, result worker.Result, seal buildseal.Envelope, infraRetry model.InfraRetry, peakWorkspaceBytes int64) error {
 	ctx, cancel := context.WithTimeout(ctx, c.options.DeliveryTimeout)
 	defer cancel()
 	digest, err := completionDigest(result)
@@ -273,7 +273,7 @@ func (c *Controller) complete(ctx context.Context, job model.Job, result worker.
 			persistedHint = infraRetry
 		}
 		c.mu.Lock()
-		err = c.options.Store.Finish(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, persistedHint, c.options.Now())
+		err = c.options.Store.Finish(ctx, job.ID, job.LeaseToken, normalized.State, encoded.Bytes(), normalized.CleanupOK, normalized.Reason, persistedHint, peakWorkspaceBytes, c.options.Now())
 		if err == nil {
 			delete(c.productsRefused, job.ID)
 		}

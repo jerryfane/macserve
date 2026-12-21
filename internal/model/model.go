@@ -524,6 +524,10 @@ type Job struct {
 	// alters the job's state, exit code, reason, logs or signed receipt; pull
 	// mode uses it to start at most one automatic rerun when eligible.
 	InfraRetry InfraRetry `json:"infra_retry,omitempty"`
+	// PeakWorkspaceBytes is the peak charged bytes observed across the job's
+	// workspace during execution; 0 when not recorded or before schema version
+	// 11. It is job-record metadata only: receipts never carry it.
+	PeakWorkspaceBytes int64 `json:"peak_workspace_bytes,omitempty"`
 	// PausedIntervals records administrative pause intervals of a build job
 	// whose deadline was extended on resume; omitted when never paused.
 	PausedIntervals []PauseInterval `json:"paused_intervals,omitempty"`

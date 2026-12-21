@@ -33,9 +33,10 @@ type holdWorld struct {
 	epochs     []string
 	complete   map[string]worker.Result
 	refused    map[string]protocol.AdmissionRefusal
-	stalled    map[string]bool
-	infraRetry map[string]model.InfraRetry
-	gates      map[string]chan struct{}
+	stalled            map[string]bool
+	infraRetry         map[string]model.InfraRetry
+	peakWorkspaceBytes map[string]int64
+	gates              map[string]chan struct{}
 	started    chan string
 	live       int
 	// recoverErr is the verdict of the first Recover after a hold.
@@ -111,7 +112,7 @@ func (w *holdWorld) fenced(rw http.ResponseWriter, r *http.Request, path, id str
 }
 
 func newHoldWorld(t *testing.T, queue ...string) *holdWorld {
-	w := &holdWorld{t: t, queue: queue, deadlines: map[string]time.Time{}, complete: map[string]worker.Result{}, refused: map[string]protocol.AdmissionRefusal{}, stalled: map[string]bool{}, infraRetry: map[string]model.InfraRetry{}, gates: map[string]chan struct{}{}, started: make(chan string, 8), finalizing: map[string]time.Time{}, heldAcked: map[string]bool{}, retire: map[string]bool{}}
+	w := &holdWorld{t: t, queue: queue, deadlines: map[string]time.Time{}, complete: map[string]worker.Result{}, refused: map[string]protocol.AdmissionRefusal{}, stalled: map[string]bool{}, infraRetry: map[string]model.InfraRetry{}, peakWorkspaceBytes: map[string]int64{}, gates: map[string]chan struct{}{}, started: make(chan string, 8), finalizing: map[string]time.Time{}, heldAcked: map[string]bool{}, retire: map[string]bool{}}
 	for _, id := range queue {
 		w.gates[id] = make(chan struct{})
 	}
@@ -203,6 +204,7 @@ func (w *holdWorld) serve(rw http.ResponseWriter, r *http.Request, path, id stri
 		w.refused[id] = completion.AdmissionRefused
 		w.stalled[id] = completion.Stalled
 		w.infraRetry[id] = completion.InfraRetry
+		w.peakWorkspaceBytes[id] = completion.PeakWorkspaceBytes
 		w.events = append(w.events, "complete "+id)
 		if w.retire[id] {
 			w.gateArmed = w.recoverGate != nil
@@ -265,6 +267,9 @@ func (w *holdWorld) executor() *fakeExecutor {
 				code := 65
 				err := errors.New("command failed: exit 65 signal ")
 				return worker.Result{State: model.Failed, Reason: err.Error(), ExitCode: &code, CleanupOK: true, InfraRetry: model.InfraRetryRunnerLaunchRefused, StartedAt: time.Now(), FinishedAt: time.Now(), Concurrency: &worker.Concurrency{Lane: 2, MaxLanes: 2, Attribution: worker.AttributionLineage, IdleVerdict: worker.IdleNotRequired}}, err
+			}
+			if job.ID == "j_peak_ws" {
+				return worker.Result{State: model.Succeeded, CleanupOK: true, PeakWorkspaceBytes: 77 << 20, StartedAt: time.Now(), FinishedAt: time.Now(), Concurrency: &worker.Concurrency{Lane: 2, MaxLanes: 2, Attribution: worker.AttributionLineage, IdleVerdict: worker.IdleNotRequired}}, nil
 			}
 			w.mu.Lock()
 			w.live++
@@ -619,5 +624,28 @@ func TestRunnerLaunchRefusedJobReported(t *testing.T) {
 	}
 	if w.infraRetry["j_sib"] != "" {
 		t.Fatalf("sibling reported infra_retry %q", w.infraRetry["j_sib"])
+	}
+}
+
+func TestPeakWorkspaceBytesReported(t *testing.T) {
+	w := newHoldWorld(t, "j_sib", "j_peak_ws")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done, _ := w.run(ctx)
+	<-w.started
+	w.wait(ctx, "complete j_peak_ws")
+	close(w.gates["j_sib"])
+	w.wait(ctx, "complete j_sib")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if got := w.peakWorkspaceBytes["j_peak_ws"]; got != 77<<20 {
+		t.Fatalf("peak_workspace_bytes = %d, want %d", got, 77<<20)
+	}
+	if got := w.peakWorkspaceBytes["j_sib"]; got != 0 {
+		t.Fatalf("sibling reported peak_workspace_bytes = %d, want 0", got)
 	}
 }

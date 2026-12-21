@@ -237,7 +237,7 @@ func TestAdminJobPauseFreezeExtendOnceAndReceipt(t *testing.T) {
 		FinishedAt: f.controller.options.Now(),
 		Source:     lease.Source,
 	}
-	if err := f.controller.complete(ctx, job, res, buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(ctx, job, res, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	if len(sealedJob.PausedIntervals) != 1 || sealedJob.PausedIntervals[0].ResumedAt.Sub(sealedJob.PausedIntervals[0].PausedAt) != 19*time.Minute {

@@ -601,17 +601,19 @@ func (c *Client) Run(ctx context.Context) (returned error) {
 // and SourceTree are the worker's own lease resolution and computed source
 // tree; Seal is the signed build seal over them and the result. A pending
 // file written before seals existed has none and is sealed on delivery.
-// AdmissionRefused, Stalled and InfraRetry are protocol.Completion's.
+// AdmissionRefused, Stalled, InfraRetry and PeakWorkspaceBytes are
+// protocol.Completion's.
 type pending struct {
-	Epoch            string                    `json:"epoch"`
-	Lease            protocol.Lease            `json:"lease"`
-	Result           worker.Result             `json:"result"`
-	Resolution       *buildseal.Resolution     `json:"resolution,omitempty"`
-	SourceTree       string                    `json:"source_tree,omitempty"`
-	Seal             *buildseal.Envelope       `json:"seal,omitempty"`
-	AdmissionRefused protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
-	Stalled          bool                      `json:"stalled,omitempty"`
-	InfraRetry       model.InfraRetry          `json:"infra_retry,omitempty"`
+	Epoch              string                    `json:"epoch"`
+	Lease              protocol.Lease            `json:"lease"`
+	Result             worker.Result             `json:"result"`
+	Resolution         *buildseal.Resolution     `json:"resolution,omitempty"`
+	SourceTree         string                    `json:"source_tree,omitempty"`
+	Seal               *buildseal.Envelope       `json:"seal,omitempty"`
+	AdmissionRefused   protocol.AdmissionRefusal `json:"admission_refused,omitempty"`
+	Stalled            bool                      `json:"stalled,omitempty"`
+	InfraRetry         model.InfraRetry          `json:"infra_retry,omitempty"`
+	PeakWorkspaceBytes int64                     `json:"peak_workspace_bytes,omitempty"`
 	// file is the name it was loaded from; empty for a new completion.
 	file string
 }
@@ -826,6 +828,9 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	// (e.g. simulator runner-launch refusal) without changing its failed state.
 	if executed && cause == nil && result.State == model.Failed && result.CleanupOK && result.InfraRetry != "" {
 		saved.InfraRetry = result.InfraRetry
+	}
+	if executed && result.PeakWorkspaceBytes > 0 {
+		saved.PeakWorkspaceBytes = result.PeakWorkspaceBytes
 	}
 	seal, err := c.seal(saved)
 	if err != nil {
@@ -1111,7 +1116,7 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 	if reply != nil {
 		into = reply
 	}
-	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, InfraRetry: saved.InfraRetry}, into)
+	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, InfraRetry: saved.InfraRetry, PeakWorkspaceBytes: saved.PeakWorkspaceBytes}, into)
 	if err != nil && status != http.StatusGone {
 		return err
 	}

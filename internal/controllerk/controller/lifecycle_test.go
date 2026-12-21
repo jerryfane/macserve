@@ -89,7 +89,7 @@ func TestCleanupAndDeliveryRetainTerminalEvidence(t *testing.T) {
 			result.FinishedAt = c.options.Now()
 			proof := f.artifact(t, lease.Job, "cleanup.log", []byte("bounded cleanup proof"))
 			result.Artifacts = append(result.Artifacts, proof)
-			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
+			if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 				t.Fatal(err)
 			}
 			job, err = f.db.Get(context.Background(), lease.Job.ID)
@@ -676,7 +676,7 @@ func TestSourceCleanupDebtSurvivesRegistrationAndRestart(t *testing.T) {
 		t.Fatalf("active source intent blocked its own lease: %+v %v", service, err)
 	}
 	result := f.result(t, lease)
-	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := c.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	completed, err := f.db.Get(context.Background(), lease.Job.ID)
@@ -768,7 +768,7 @@ func TestSourceRecoveryCannotClearWorkerUncertainty(t *testing.T) {
 	lease := f.lease(t, model.Build)
 	result := f.result(t, lease)
 	result.CleanupOK = false
-	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
+	if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	provider.fail.Store(false)
@@ -794,7 +794,7 @@ func TestRetentionReclaimsUnderDiskPressureButHonorsOwnerPause(t *testing.T) {
 			f := newRuntime(t)
 			lease := f.lease(t, model.Build)
 			result := f.result(t, lease)
-			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, ""); err != nil {
+			if err := f.controller.complete(context.Background(), lease.Job, result, buildseal.Envelope{}, "", 0); err != nil {
 				t.Fatal(err)
 			}
 			f.offset.Store(int64(8 * 24 * time.Hour))
@@ -820,5 +820,40 @@ func TestRetentionReclaimsUnderDiskPressureButHonorsOwnerPause(t *testing.T) {
 				t.Fatalf("retention under %s: %v", pause, err)
 			}
 		})
+	}
+}
+
+func TestPeakWorkspaceBytesCompletionRoundTripAndValidation(t *testing.T) {
+	f := newRuntime(t)
+	lease := f.lease(t, model.Build)
+	result := f.result(t, lease)
+	for _, state := range []model.State{model.Running, model.Finalizing} {
+		if status := lifecycleRequest(t, f.controller, lease, "/stage", protocol.Stage{State: state}); status != http.StatusNoContent {
+			t.Fatalf("stage %s: %d", state, status)
+		}
+	}
+	// Negative peak_workspace_bytes must be rejected with HTTP 400.
+	bad := map[string]any{"result": result, "seal": buildseal.Envelope{}, "peak_workspace_bytes": -1}
+	if status := lifecycleRequest(t, f.controller, lease, "/complete", bad); status != http.StatusBadRequest {
+		t.Fatalf("negative peak_workspace_bytes status = %d, want 400", status)
+	}
+	job, err := f.db.Get(context.Background(), lease.Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != model.Finalizing || job.PeakWorkspaceBytes != 0 {
+		t.Fatalf("rejected completion mutated job: state=%s peak=%d", job.State, job.PeakWorkspaceBytes)
+	}
+	const wantPeak int64 = 42 << 20
+	good := protocol.Completion{Result: result, Seal: buildseal.Envelope{}, PeakWorkspaceBytes: wantPeak}
+	if status := lifecycleRequest(t, f.controller, lease, "/complete", good); status != http.StatusNoContent {
+		t.Fatalf("valid completion status = %d, want 204", status)
+	}
+	job, err = f.db.Get(context.Background(), lease.Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != model.Succeeded || job.PeakWorkspaceBytes != wantPeak {
+		t.Fatalf("completed job state=%s peak_workspace_bytes=%d, want succeeded %d", job.State, job.PeakWorkspaceBytes, wantPeak)
 	}
 }

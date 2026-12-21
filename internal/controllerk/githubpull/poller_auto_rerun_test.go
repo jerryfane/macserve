@@ -133,7 +133,7 @@ func TestInfraRetryPublication(t *testing.T) {
 		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -186,7 +186,7 @@ func TestInfraRetryPublication(t *testing.T) {
 		if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Running, model.Finalizing, "", f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+		if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 			t.Fatal(err)
 		}
 		f.poll(t)
@@ -292,12 +292,12 @@ func TestReview241PublicationBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			if claimed.ID == jobID {
-				if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, now); err != nil {
+				if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, now); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
-			if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, nil, true, "", "", now); err != nil {
+			if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, nil, true, "", "", 0, now); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -450,12 +450,12 @@ func TestReview241ExactHeadProbes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if claimed.ID == jobID {
-				if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, now); err != nil {
+				if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, now); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
-			if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, nil, true, "", "", now); err != nil {
+			if err := s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, nil, true, "", "", 0, now); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -590,7 +590,7 @@ func TestIndependent241RetiredPolicyDoesNotGrantSuccess(t *testing.T) {
 	}
 	completion := append([]byte(`{"receipt":`), raw...)
 	completion = append(completion, '}')
-	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, completion, true, "finished", "", finished); err != nil {
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Succeeded, completion, true, "finished", "", 0, finished); err != nil {
 		t.Fatal(err)
 	}
 
@@ -634,7 +634,7 @@ func TestIndependent241RetiredPolicyAfterRetryAdmission(t *testing.T) {
 	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 	// Publish the original failure before admission.
@@ -698,7 +698,7 @@ func TestIndependent241DelayedCloseAfterPrune(t *testing.T) {
 	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.p.publish(ctx); err != nil {
@@ -769,7 +769,7 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 	if err := f.s.Transition(ctx, firstLease.ID, firstLease.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, firstLease.ID, firstLease.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+	if err := f.s.Finish(ctx, firstLease.ID, firstLease.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f.poll(t)
@@ -808,7 +808,7 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 	if err := f.s.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, f.options.Now()); err != nil {
+	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f.poll(t)

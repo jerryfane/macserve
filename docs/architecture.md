@@ -163,7 +163,11 @@ interrupted prune resumes on the next sweep. A sweep or prune slower than 2 s is
 sweep's errors are logged (#167).
 
 Worker defaults are a 30 GiB workspace and 5 GiB artifact budget. Workspace usage is checked
-at stages and every five seconds; it can overshoot between samples. Since v0.1.16 the workspace
+at stages and every five seconds; it can overshoot between samples. The worker tracks the running
+maximum of charged workspace bytes across prepare checks, five-second monitor samples and the final
+deferred check, and sends it beside `Result` in `protocol.Completion` as `peak_workspace_bytes`
+(omitted from `Result` JSON so build seals and signed receipts stay byte-identical); the controller
+persists it on the job record in the same lease-bound completion write. Since v0.1.16 the workspace
 budget, like the maintenance census, charges a regular file its allocated blocks, once per inode:
 sparse files (Xcode 27 preallocates `CompilationCache.noindex` at 37 GiB logical, about 3 MiB on
 disk) no longer inflate it, and APFS clones are charged per inode, which over-counts shared blocks.

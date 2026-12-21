@@ -113,6 +113,12 @@ type Engine struct {
 	// tempDirCache caches the resolved DARWIN_USER_TEMP_DIR path across sweeps
 	// (guarded by sweepMu) and re-validates it on every sweep without forking.
 	tempDirCache jobTempDirCache
+	// workspaceMonitorInterval overrides the 5 s workspace budget monitor
+	// ticker in tests when positive.
+	workspaceMonitorInterval time.Duration
+	// onWorkspaceSample, when set (tests only), is called after each budget
+	// sample with the charged total.
+	onWorkspaceSample func(int64)
 }
 
 // VerifiedTree returns the Git tree the engine computed from jobID's
