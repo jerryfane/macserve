@@ -194,12 +194,14 @@ func verifyHotPersistence(ctx context.Context, options Options, inspect func(con
 	}
 	var expected PersistenceManifest
 	var accepted []byte
-	// Each authority bracket includes protected-path ACL inspection (one ls
-	// per ancestor of three paths) as well as locking and reading: each gets
-	// hotInspectionShare of the hot budget, of which only the wait for the
-	// lock itself is bounded by persistenceAttestationLockTimeout.
+	// Each authority bracket is read-only and includes protected-path ACL
+	// inspection (one ls per ancestor of three paths) as well as locking and
+	// reading: each gets hotInspectionShare of the hot budget and takes a
+	// shared lock so simultaneous lane admissions do not serialize on each
+	// other under load (#280: 8 lane admission deadline timeouts on Studio at
+	// load 40-100, e.g. j_b8de6107 after a drain pause lifted).
 	beforeCtx, cancelBefore := context.WithTimeout(ctx, hotInspectionShare)
-	err := withAttestationLockContext(beforeCtx, options, func(_ *os.Root) error {
+	err := withAttestationReadLockContext(beforeCtx, options, hotInspectionShare, func(_ *os.Root) error {
 		record, _, err := readAttestationContext(beforeCtx, options)
 		if err != nil {
 			return err
@@ -230,7 +232,7 @@ func verifyHotPersistence(ctx context.Context, options Options, inspect func(con
 	}
 	afterCtx, cancelAfter := context.WithTimeout(ctx, hotInspectionShare)
 	defer cancelAfter()
-	return withAttestationLockContext(afterCtx, options, func(_ *os.Root) error {
+	return withAttestationReadLockContext(afterCtx, options, hotInspectionShare, func(_ *os.Root) error {
 		record, _, err := readAttestationContext(afterCtx, options)
 		if err != nil {
 			return err

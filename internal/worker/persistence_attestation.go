@@ -130,12 +130,28 @@ func withAttestationLockContext(ctx context.Context, options Options, operation 
 	return withAttestationFileLock(ctx, options, persistenceAttestationFile+".lock", persistenceAttestationLockTimeout, operation)
 }
 
-// withAttestationFileLock runs operation holding the named lock. wait
-// bounds only the wait for the lock: the protected-input ACL inspection of
+// withAttestationReadLockContext runs a read-only operation holding a shared
+// lock on the persistence attestation lock file. Concurrent hot admissions
+// share the lock instead of serializing behind each other's protected-path ACL
+// checks, while still blocking against any writer holding LOCK_EX (#280).
+func withAttestationReadLockContext(ctx context.Context, options Options, wait time.Duration, operation func(*os.Root) error) error {
+	return withAttestationFileLockMode(ctx, options, persistenceAttestationFile+".lock", wait, true, operation)
+}
+
+// withAttestationFileLock runs operation holding the named lock exclusively.
+// wait bounds only the wait for the lock: the protected-input ACL inspection of
 // the authority's directory runs under ctx. At six lanes and load 20-35
 // that inspection alone, one ls per ancestor, outlasted the 1s lock wait
 // that bounded it until v0.1.56 (#150).
 func withAttestationFileLock(ctx context.Context, options Options, name string, wait time.Duration, operation func(*os.Root) error) error {
+	return withAttestationFileLockMode(ctx, options, name, wait, false, operation)
+}
+
+func withAttestationFileLockMode(ctx context.Context, options Options, name string, wait time.Duration, shared bool, operation func(*os.Root) error) error {
+	lockMode := syscall.LOCK_EX | syscall.LOCK_NB
+	if shared {
+		lockMode = syscall.LOCK_SH | syscall.LOCK_NB
+	}
 	return withAttestationRoot(ctx, options, func(root *os.Root) error {
 		lock, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 		if err != nil {
@@ -158,7 +174,7 @@ func withAttestationFileLock(ctx context.Context, options Options, name string, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			err := syscall.Flock(int(lock.Fd()), lockMode)
 			if err == nil {
 				break
 			}

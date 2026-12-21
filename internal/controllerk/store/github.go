@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -911,6 +912,38 @@ func (s *Store) ObserveGitHubHead(ctx context.Context, repoID int64, pr int, sha
 	return err
 }
 
+// isAdmissionDeadlineCancel reports a job cancelled solely because worker
+// admission ran out of its own deadline without observing a positive finding
+// (#280: 8 occurrences on Studio 2026-12-14..21, e.g. j_95064355 -> j_916ae93f).
+// Positive admission findings (contamination, unverified relaunch, ACL census
+// unavailable, ...) keep current publication behaviour.
+func isAdmissionDeadlineCancel(state model.State, raw []byte) bool {
+	if state != model.Cancelled || len(raw) == 0 {
+		return false
+	}
+	var cause model.CancelReason
+	if json.Unmarshal(raw, &cause) != nil || cause.Source != model.CancelWorkerAdmission {
+		return false
+	}
+	return cause.Detail == "lane admission: context deadline exceeded" || cause.Detail == "admission: context deadline exceeded"
+}
+
+// admissionDeadlineRerunPendingTx reports whether key is an eligible current
+// run with automatic rerun quota left, so the next ensure poll will replace
+// its deadline-cancelled attempt and publishing the cancelled attempt would
+// flash a failing check first (#280).
+func admissionDeadlineRerunPendingTx(ctx context.Context, tx *sql.Tx, key string, now time.Time) (bool, error) {
+	var eligible bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_current_runs WHERE run_key=? AND eligible=1)", key).Scan(&eligible); err != nil || !eligible {
+		return false, err
+	}
+	used, err := rerunQuotaUsedTx(ctx, tx, key, attemptAutomatic, now)
+	if err != nil {
+		return false, err
+	}
+	return used < maxRerunsPerHour, nil
+}
+
 // NextGitHubPublication reserves one current logical check. Network calls must
 // finish within one minute; the longer lease tolerates a lost response/restart.
 //
@@ -922,24 +955,66 @@ func (s *Store) ObserveGitHubHead(ctx context.Context, repoID int64, pr int, sha
 // then runs that never got a check first; then the oldest job transition. A
 // run_key order alone let the same repairs win every cycle and starve the
 // rest: waiting runs, new attempts and finished ones never got a check (#159).
+// A timeout-only admission cancellation whose automatic rerun is still due
+// is skipped, so its check is not flashed cancelled before the rerun
+// replaces the attempt (#280).
 func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHubPublication, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return GitHubPublication{}, err
 	}
 	defer tx.Rollback()
-	var p GitHubPublication
-	var key string
-	err = tx.QueryRowContext(ctx, `SELECT o.run_key,o.generation,o.failures
+	type candidate struct {
+		key         string
+		generation  int64
+		failures    int
+		deadlineCut bool
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT o.run_key,o.generation,o.failures,r.blocked,r.skipped,COALESCE(j.state,''),j.cancel_reason
  FROM github_outbox o JOIN github_runs r ON r.run_key=o.run_key LEFT JOIN jobs j ON j.id=r.current_job
  WHERE o.next_at<=? AND o.lease_until<=?
- ORDER BY r.current_job='' AND r.blocked<>'',CASE WHEN j.updated_at>o.next_at THEN 0 ELSE o.next_at END,r.check_id<>0,COALESCE(j.updated_at,0),o.run_key LIMIT 1`, now.UnixNano(), now.UnixNano()).Scan(&key, &p.Generation, &p.Failures)
-	if errors.Is(err, sql.ErrNoRows) {
-		return p, ErrNotFound
-	}
+ ORDER BY r.current_job='' AND r.blocked<>'',CASE WHEN j.updated_at>o.next_at THEN 0 ELSE o.next_at END,r.check_id<>0,COALESCE(j.updated_at,0),o.run_key`, now.UnixNano(), now.UnixNano())
 	if err != nil {
-		return p, err
+		return GitHubPublication{}, err
 	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		var blocked, skipped, state string
+		var cancelReason []byte
+		if err = rows.Scan(&c.key, &c.generation, &c.failures, &blocked, &skipped, &state, &cancelReason); err != nil {
+			rows.Close()
+			return GitHubPublication{}, err
+		}
+		c.deadlineCut = blocked == "" && skipped == "" && isAdmissionDeadlineCancel(model.State(state), cancelReason)
+		candidates = append(candidates, c)
+		if !c.deadlineCut {
+			break
+		}
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return GitHubPublication{}, err
+	}
+	var chosen *candidate
+	for i := range candidates {
+		c := &candidates[i]
+		if c.deadlineCut {
+			pending, err := admissionDeadlineRerunPendingTx(ctx, tx, c.key, now)
+			if err != nil {
+				return GitHubPublication{}, err
+			}
+			if pending {
+				continue
+			}
+		}
+		chosen = c
+		break
+	}
+	if chosen == nil {
+		return GitHubPublication{}, ErrNotFound
+	}
+	p := GitHubPublication{Generation: chosen.generation, Failures: chosen.failures}
+	key := chosen.key
 	p.Run, err = scanGitHubRun(tx.QueryRowContext(ctx, "SELECT "+githubRunColumns+" FROM github_runs WHERE run_key=?", key))
 	if err != nil {
 		return p, err

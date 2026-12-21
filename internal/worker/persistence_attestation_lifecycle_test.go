@@ -268,3 +268,54 @@ func TestPersistenceEightStatusReadsDoNotWaitForPublisher(t *testing.T) {
 		t.Fatal("eight read-only status ticks waited for a writer lock")
 	}
 }
+
+// #280: verifyHotPersistence's before/after authority brackets are read-only
+// and take a shared lock so concurrent lane admissions do not serialize behind
+// each other's protected-path ACL checks, while still blocking against a writer
+// holding LOCK_EX.
+func TestVerifyHotPersistenceSharesReadLockAndBlocksOnWriter(t *testing.T) {
+	options, expected := attestationFixture(t)
+	attestFixture(t, options, expected, false)
+
+	// Another lane holding LOCK_SH must not block verifyHotPersistence.
+	lockPath := filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock")
+	sharedLock, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(sharedLock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		sharedLock.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		syscall.Flock(int(sharedLock.Fd()), syscall.LOCK_UN)
+		sharedLock.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	inspected := false
+	err = verifyHotPersistence(ctx, options, func(context.Context, Options, PersistenceManifest) error {
+		inspected = true
+		return nil
+	})
+	if err != nil || !inspected {
+		t.Fatalf("verifyHotPersistence blocked on sibling shared lock: inspected=%t err=%v", inspected, err)
+	}
+	syscall.Flock(int(sharedLock.Fd()), syscall.LOCK_UN)
+	sharedLock.Close()
+
+	// A writer holding LOCK_EX must still block verifyHotPersistence (fail-closed).
+	release := holdAttestationPublication(t, options)
+	defer release()
+	writerCtx, writerCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer writerCancel()
+	inspected = false
+	err = verifyHotPersistence(writerCtx, options, func(context.Context, Options, PersistenceManifest) error {
+		inspected = true
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || inspected {
+		t.Fatalf("verifyHotPersistence bypassed writer LOCK_EX: inspected=%t err=%v", inspected, err)
+	}
+}
