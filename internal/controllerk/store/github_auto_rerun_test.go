@@ -459,3 +459,158 @@ func TestGitHubRunsByHead(t *testing.T) {
 		t.Fatalf("unnamed repository: %v", err)
 	}
 }
+
+// #280: a timeout-only admission cancellation (context deadline exceeded, no
+// positive finding) on an eligible run with automatic rerun quota left defers
+// publishing the cancelled attempt so GitHub does not flash a failing check
+// before the automatic rerun replaces it. Positive admission findings, quota
+// exhaustion, and ineligible runs still publish immediately, and deferred runs
+// never starve other due publications.
+func TestGitHubAdmissionDeadlineCancelDefersPublicationUntilRerun(t *testing.T) {
+	ctx := context.Background()
+	s, _ := githubStore(t)
+	first, err := s.AdmitGitHub(ctx, githubFixture(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaintainGitHub(ctx, first.RepositoryID, map[string]bool{first.Key: true}, testNow); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := s.NextGitHubPublication(ctx, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadlineCause := model.CancelReason{Source: model.CancelWorkerAdmission, Detail: "lane admission: context deadline exceeded"}
+	cancelQueued(t, s, first, deadlineCause, testNow)
+
+	// Eligible with rerun quota left: publication of the cancelled attempt is deferred.
+	if pub, err := s.NextGitHubPublication(ctx, testNow); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deadline-cancelled attempt published before automatic rerun: %+v %v", pub, err)
+	}
+
+	// Deferred attempt must not starve another due run in the outbox.
+	otherIn := githubFixture()
+	otherIn.Run.Key = "run-other"
+	otherIn.Run.SHA = "2222222222222222222222222222222222222222"
+	otherIn.Admission.Request.SHA = otherIn.Run.SHA
+	other, err := s.AdmitGitHub(ctx, otherIn, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow)
+	if err != nil || pub.Run.Key != other.Key {
+		t.Fatalf("deferred deadline cancel starved other run: %+v %v", pub, err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 72, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure admits the automatic rerun; publication immediately resumes for it on the same check.
+	second, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(time.Minute))
+	if err != nil || second.JobID == first.JobID || second.CheckID != 71 {
+		t.Fatalf("automatic rerun = %+v %v", second, err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow.Add(time.Minute))
+	if err != nil || pub.Run.JobID != second.JobID || pub.Run.CheckID != 71 {
+		t.Fatalf("rerun publication = %+v %v", pub, err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second automatic rerun uses the last hourly slot; a third deadline cancel
+	// has no automatic rerun left and must publish its terminal cancellation.
+	cancelQueued(t, s, second, deadlineCause, testNow.Add(2*time.Minute))
+	third, err := s.AdmitGitHub(ctx, githubFixture(), testNow.Add(3*time.Minute))
+	if err != nil || third.JobID == second.JobID {
+		t.Fatalf("second automatic rerun = %+v %v", third, err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	cancelQueued(t, s, third, deadlineCause, testNow.Add(4*time.Minute))
+	pub, err = s.NextGitHubPublication(ctx, testNow.Add(4*time.Minute))
+	if err != nil || pub.Run.JobID != third.JobID {
+		t.Fatalf("quota-exhausted deadline cancel not published: %+v %v", pub, err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// An ineligible run (closed/superseded) must publish its terminal cancellation.
+	closedIn := githubFixture()
+	closedIn.Run.Key = "run-closed"
+	closedIn.Run.SHA = "3333333333333333333333333333333333333333"
+	closedIn.Admission.Request.SHA = closedIn.Run.SHA
+	closedRun, err := s.AdmitGitHub(ctx, closedIn, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaintainGitHub(ctx, closedRun.RepositoryID, map[string]bool{closedRun.Key: true}, testNow); err != nil {
+		t.Fatal(err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 73, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	cancelQueued(t, s, closedRun, deadlineCause, testNow)
+	if _, err := s.NextGitHubPublication(ctx, testNow); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("eligible closedRun published prematurely: %v", err)
+	}
+	if err := s.MaintainGitHub(ctx, closedRun.RepositoryID, map[string]bool{}, testNow.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	pub, err = s.NextGitHubPublication(ctx, testNow.Add(time.Minute))
+	if err != nil || pub.Run.JobID != closedRun.JobID {
+		t.Fatalf("ineligible deadline cancel not published: %+v %v", pub, err)
+	}
+	if err := s.FinishGitHubPublication(ctx, pub, 73, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Positive admission findings keep publishing immediately.
+	for name, detail := range map[string]string{
+		"acl census unavailable": "lane admission: registered tree ACL census unavailable",
+		"relaunch unverified":    "lane admission: worker draining: audited GUI process exited: relaunch unverified",
+	} {
+		t.Run(name, func(t *testing.T) {
+			posIn := githubFixture()
+			posIn.Run.Key = "run-" + name
+			posIn.Run.SHA = "4444444444444444444444444444444444444444"
+			posIn.Admission.Request.SHA = posIn.Run.SHA
+			posRun, err := s.AdmitGitHub(ctx, posIn, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.MaintainGitHub(ctx, posRun.RepositoryID, map[string]bool{posRun.Key: true}, testNow); err != nil {
+				t.Fatal(err)
+			}
+			pub, err := s.NextGitHubPublication(ctx, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FinishGitHubPublication(ctx, pub, 74, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			cancelQueued(t, s, posRun, model.CancelReason{Source: model.CancelWorkerAdmission, Detail: detail}, testNow)
+			pub, err = s.NextGitHubPublication(ctx, testNow)
+			if err != nil || pub.Run.JobID != posRun.JobID {
+				t.Fatalf("positive finding %q was deferred: %+v %v", name, pub, err)
+			}
+			if err := s.FinishGitHubPublication(ctx, pub, 74, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

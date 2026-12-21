@@ -822,3 +822,56 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 		t.Fatalf("final check after failed rerun = %+v, want completed/failure", finalCheck)
 	}
 }
+
+// #280: when a job is cancelled mid-poll with a timeout-only admission failure
+// ('lane admission: context deadline exceeded'), publish must not post a
+// completed/cancelled check before the next poll creates the automatic rerun.
+func TestAdmissionDeadlineCancelNeverPostsFailingCheckBeforeRerun(t *testing.T) {
+	ctx := context.Background()
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('9'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.poll(t)
+	runs := f.active(t, 501)
+	if len(runs) != 1 || runs[0].CheckID == 0 {
+		t.Fatalf("runs = %+v", runs)
+	}
+	first := runs[0]
+
+	// Simulate the mid-poll window: cancellation lands after pollRepository
+	// checked the PR and before publish runs.
+	if _, err := f.s.Cancel(ctx, first.JobID, "worker refused admission: acl_census_unavailable", model.CancelReason{
+		Source: model.CancelWorkerAdmission,
+		Detail: "lane admission: context deadline exceeded",
+	}, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	midCheck := f.remote.checks[first.CheckID]
+	midCount := len(f.remote.checks)
+	f.remote.mu.Unlock()
+	if midCount != 1 || midCheck.Status == "completed" || midCheck.Conclusion != "" {
+		t.Fatalf("deadline-cancelled attempt posted terminal check before rerun: %+v (%d checks)", midCheck, midCount)
+	}
+
+	// Next poll admits the automatic rerun and updates the same check in place.
+	f.poll(t)
+	runs = f.active(t, 501)
+	if len(runs) != 1 || runs[0].JobID == first.JobID || runs[0].CheckID != first.CheckID {
+		t.Fatalf("automatic rerun = %+v (first %+v)", runs, first)
+	}
+	f.remote.mu.Lock()
+	afterCheck := f.remote.checks[first.CheckID]
+	afterCount := len(f.remote.checks)
+	f.remote.mu.Unlock()
+	if afterCount != 1 || afterCheck.ExternalID != runs[0].JobID || afterCheck.Status != "queued" || afterCheck.Conclusion != "" {
+		t.Fatalf("check after rerun = %+v (%d checks)", afterCheck, afterCount)
+	}
+}
