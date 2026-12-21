@@ -247,10 +247,11 @@ Confined permission and Darwin user-immutable/append flag repair permits cleanup
 following symlinks or modifying external hardlink targets. System flags and ambiguous hardlinks are not repaired.
 Once post-job simulator cleanup proves no recorded device remains and workspace cleanup finishes, the worker
 also sweeps stale `Deleting-<UUID>` directories (mtime older than one hour) directly under the job account's
-`DARWIN_USER_TEMP_DIR` (verified as a real job-owned directory under `/private/var/folders` with no symlinks,
-removed descriptor-relatively on the same filesystem without following symlinks) so deferred deletions left
-behind when `CoreSimulatorService` is torn down cannot accumulate; sweep failures are logged to worker stderr
-and do not fail the job.
+`DARWIN_USER_TEMP_DIR` (resolved once and cached per worker, re-verified on each sweep as a real job-owned
+directory under `/private/var/folders` with no symlinks, removed descriptor-relatively on the same filesystem
+at every depth without following symlinks, and bounded per entry by a 15 s budget so a large tree leaves any
+remaining entries for a later sweep) so deferred deletions left behind when `CoreSimulatorService` is torn
+down cannot accumulate; sweep failures are logged to worker stderr and do not fail the job.
 
 Reset holds the exclusive broker lock, updates the audited baseline, retries owned-resource cleanup
 and clears the marker only after full clean verification. It removes recorded simulator UDIDs; for an

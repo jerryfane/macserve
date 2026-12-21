@@ -110,6 +110,9 @@ type Engine struct {
 	sweepBase string
 	// sweepLog logs non-fatal sweep failures (log.Printf when nil).
 	sweepLog func(format string, args ...any)
+	// tempDirCache caches the resolved DARWIN_USER_TEMP_DIR path across sweeps
+	// (guarded by sweepMu) and re-validates it on every sweep without forking.
+	tempDirCache jobTempDirCache
 }
 
 // VerifiedTree returns the Git tree the engine computed from jobID's
