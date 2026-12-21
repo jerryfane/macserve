@@ -30,6 +30,8 @@ const testToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc
 
 var testTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
+var testGate = health.GateState{Ready: true, FreeBytes: 1 << 40}
+
 func principal(token, id, repo string, scopes ...string) controllerconfig.Principal {
 	sum := sha256.Sum256([]byte(token))
 	return controllerconfig.Principal{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Repositories: []string{repo}, Scopes: scopes}
@@ -230,7 +232,7 @@ func TestLogsPagingTerminalAndStreamResume(t *testing.T) {
 	f := setup(t)
 	job := f.submit(t, "logs")
 	ctx := context.Background()
-	job, err := f.db.Claim(ctx, "api-test", testTime, 1, false)
+	job, err := f.db.Claim(ctx, "api-test", testTime, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +324,7 @@ func TestResultsRangesReceiptAndControl(t *testing.T) {
 			t.Fatalf("early %s: %d", suffix, w.Code)
 		}
 	}
-	claimed, err := f.db.Claim(ctx, "epoch", testTime, 1, false)
+	claimed, err := f.db.Claim(ctx, "epoch", testTime, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +406,7 @@ func TestExpiredLogPagesAndStreamsReturnGoneWithoutLosingJob(t *testing.T) {
 	f := setup(t)
 	f.submit(t, "expired-logs")
 	ctx := context.Background()
-	job, err := f.db.Claim(ctx, "api-test", testTime, 1, false)
+	job, err := f.db.Claim(ctx, "api-test", testTime, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}

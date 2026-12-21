@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
@@ -15,7 +17,7 @@ const undoLaneSchema = undoWorkerLogSeqSchema + "DROP TRIGGER jobs_active_lane_i
 
 func claimLanes(t *testing.T, s *Store, epoch string, now time.Time, lanes int) model.Job {
 	t.Helper()
-	job, err := s.Claim(context.Background(), epoch, now, lanes, false)
+	job, err := s.Claim(context.Background(), epoch, now, lanes, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +47,7 @@ func TestClaimFillsLowestFreeLaneUpToLanes(t *testing.T) {
 	if got := getJob(t, s, second.ID); got.Lane != 2 {
 		t.Fatalf("stored lane = %d", got.Lane)
 	}
-	_, err := s.Claim(ctx, "epoch", testNow.Add(2*time.Second), 2, false)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(2*time.Second), 2, false, testGate)
 	requireError(t, err, ErrNoJob)
 	active, err := s.ActiveJobs(ctx)
 	if err != nil || len(active) != 2 || active[0].ID != first.ID || active[1].ID != second.ID {
@@ -73,7 +75,7 @@ func TestClaimFillsSixLanes(t *testing.T) {
 			t.Fatalf("claim %d got lane %d", lane, job.Lane)
 		}
 	}
-	_, err := s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 6, false)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 6, false, testGate)
 	requireError(t, err, ErrNoJob)
 	active, err := s.ActiveJobs(ctx)
 	if err != nil || len(active) != 6 {
@@ -93,10 +95,10 @@ func TestClaimSingleLaneRefusesSecondJob(t *testing.T) {
 	if job := claimLanes(t, s, "epoch", testNow, 1); job.Lane != 1 {
 		t.Fatalf("lane = %d", job.Lane)
 	}
-	_, err := s.Claim(context.Background(), "epoch", testNow, 1, false)
+	_, err := s.Claim(context.Background(), "epoch", testNow, 1, false, testGate)
 	requireError(t, err, ErrNoJob)
 	for _, lanes := range []int{0, model.MaxConcurrentJobs + 1} {
-		_, err := s.Claim(context.Background(), "epoch", testNow, lanes, false)
+		_, err := s.Claim(context.Background(), "epoch", testNow, lanes, false, testGate)
 		requireError(t, err, ErrInvalid)
 	}
 }
@@ -113,7 +115,7 @@ func TestExclusiveHeadDrainsLanesAndBlocksWhileActive(t *testing.T) {
 	if running.ID != build.ID {
 		t.Fatalf("claimed %s, want the head %s", running.ID, build.ID)
 	}
-	_, err := s.Claim(ctx, "epoch", testNow.Add(4*time.Second), 3, false)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(4*time.Second), 3, false, testGate)
 	requireError(t, err, ErrNoJob)
 	if got := getJob(t, s, later.ID); got.State != model.Queued {
 		t.Fatalf("later job jumped the exclusive head: %s", got.State)
@@ -123,7 +125,7 @@ func TestExclusiveHeadDrainsLanesAndBlocksWhileActive(t *testing.T) {
 	if exclusive.ID != archive.ID || exclusive.Lane != 1 {
 		t.Fatalf("claimed %s lane %d, want the archive in lane 1", exclusive.ID, exclusive.Lane)
 	}
-	_, err = s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 3, false)
+	_, err = s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 3, false, testGate)
 	requireError(t, err, ErrNoJob)
 	finishJob(t, s, exclusive, model.Failed, true, testNow.Add(8*time.Second))
 	if job := claimLanes(t, s, "epoch", testNow.Add(9*time.Second), 3); job.ID != later.ID {
@@ -166,7 +168,7 @@ func TestHeldSimulatorHeadWaitsWithTheJobsBehindIt(t *testing.T) {
 	other := enqueue("build-library", "example-org/example-library", false, testNow.Add(3*time.Second))
 	claim := func(at time.Duration, hold bool, want model.Job) {
 		t.Helper()
-		if job, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, hold); err != nil || job.ID != want.ID {
+		if job, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, hold, testGate); err != nil || job.ID != want.ID {
 			t.Fatalf("hold=%t claimed %s %v, want %s", hold, job.ID, err, want.ID)
 		}
 	}
@@ -174,7 +176,7 @@ func TestHeldSimulatorHeadWaitsWithTheJobsBehindIt(t *testing.T) {
 	// The library has waited longer since its last claim: its build, the fair
 	// head, starts beside the starting simulator job.
 	claim(5*time.Second, true, other)
-	_, err := s.Claim(ctx, "epoch", testNow.Add(6*time.Second), 6, true)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(6*time.Second), 6, true, testGate)
 	requireError(t, err, ErrNoJob)
 	for _, job := range []model.Job{second, behind} {
 		if got := getJob(t, s, job.ID); got.State != model.Queued {
@@ -211,7 +213,7 @@ func TestLaneMigrationKeepsVersion6ActiveJob(t *testing.T) {
 	if job := claimLanes(t, s, "epoch", testNow.Add(time.Second), 2); job.Lane != 2 {
 		t.Fatalf("lane beside migrated job = %d", job.Lane)
 	}
-	_, err := s.Claim(ctx, "epoch", testNow.Add(2*time.Second), 2, false)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(2*time.Second), 2, false, testGate)
 	requireError(t, err, ErrNoJob)
 	finishJob(t, s, migrated, model.Succeeded, true, testNow.Add(3*time.Second))
 	if job := claimLanes(t, s, "epoch", testNow.Add(4*time.Second), 2); job.Lane != 1 {
@@ -308,5 +310,108 @@ func TestConcurrentMemoryCapAdmitsSixParallelTestingJobs(t *testing.T) {
 	}
 	if !memoryAdmits(running, model.Job{Profile: model.Profile{MemoryLimitMiB: 32768}}) {
 		t.Fatal("cap refused a default job beside six parallel-testing jobs")
+	}
+}
+
+func TestDiskReserveByKind(t *testing.T) {
+	products := &model.ProductsRef{ProducerJobID: "job_p", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Xctestrun: "App.xctestrun"}
+	cases := []struct {
+		name string
+		req  model.Request
+		want int64
+	}{
+		{"build", model.Request{Kind: model.Build}, 30 << 30},
+		{"producer", model.Request{Kind: model.Build, BuildForTesting: true}, 30 << 30},
+		{"ios_archive", model.Request{Kind: model.IOSArchive}, 30 << 30},
+		{"simulator_script", model.Request{Kind: model.SimulatorScript}, 20 << 30},
+		{"unit_test", model.Request{Kind: model.UnitTest}, 15 << 30},
+		{"simulator_ui_test", model.Request{Kind: model.SimulatorUITest}, 15 << 30},
+		{"unit_test consumer", model.Request{Kind: model.UnitTest, Products: products}, 10 << 30},
+		{"simulator_ui_test consumer", model.Request{Kind: model.SimulatorUITest, Products: products}, 10 << 30},
+		{"unknown fails closed", model.Request{Kind: model.Kind("unknown")}, health.JobReservationBytes},
+	}
+	for _, tc := range cases {
+		if got := DiskReserve(model.Job{Request: tc.req}); got != tc.want {
+			t.Errorf("%s: DiskReserve = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDiskAdmitsPerKindReserves(t *testing.T) {
+	products := &model.ProductsRef{ProducerJobID: "job_p", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Xctestrun: "App.xctestrun"}
+	build := model.Job{Request: model.Request{Kind: model.Build}}
+	script := model.Job{Request: model.Request{Kind: model.SimulatorScript}}
+	unit := model.Job{Request: model.Request{Kind: model.UnitTest}}
+	ui := model.Job{Request: model.Request{Kind: model.SimulatorUITest}}
+	consumer := model.Job{Request: model.Request{Kind: model.SimulatorUITest, Products: products}}
+
+	// First lane is unaffected: the readiness gate's own single-job check applies.
+	if !diskAdmits(nil, build, health.GateState{Ready: false, FreeBytes: 0, UsedBytes: 1 << 40}, 2) {
+		t.Fatal("first lane refused by concurrent disk check")
+	}
+
+	// Gate not ready or cancelling refuses additional lanes.
+	if diskAdmits([]model.Job{build}, consumer, health.GateState{Ready: false, FreeBytes: 1 << 40}, 2) {
+		t.Fatal("admitted second lane when gate not ready")
+	}
+	if diskAdmits([]model.Job{build}, consumer, health.GateState{Ready: true, CancelActive: true, FreeBytes: 1 << 40}, 2) {
+		t.Fatal("admitted second lane when gate CancelActive")
+	}
+
+	// Consumer (10 GiB) is admitted where build (30 GiB) is refused at 160 GiB free.
+	gate160 := health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + 40<<30}
+	if !diskAdmits([]model.Job{build}, consumer, gate160, 2) {
+		t.Fatal("consumer refused beside build at 160 GiB free")
+	}
+	if diskAdmits([]model.Job{build}, build, gate160, 2) {
+		t.Fatal("build admitted beside build at 160 GiB free")
+	}
+
+	// Reserves summed over mixed running kinds:
+	// build (30) + simulator_script (20) + unit_test (15) + consumer (10) + ui candidate (15) = 90 GiB.
+	mixed := []model.Job{build, script, unit, consumer}
+	need := int64(90 << 30)
+	if !diskAdmits(mixed, ui, health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + need}, 6) {
+		t.Fatal("mixed running kinds refused at exact free-space boundary")
+	}
+	if diskAdmits(mixed, ui, health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + need - 1}, 6) {
+		t.Fatal("mixed running kinds admitted 1 byte below free-space boundary")
+	}
+
+	// Accounted-budget limb: 4 lanes -> ServiceBudget(4) = 170 GiB.
+	// Running build (30) + consumer (10) + candidate unit_test (15) = 55 GiB need -> max UsedBytes = 115 GiB.
+	budgetHeadroom := health.ServiceBudget(4) - 55<<30
+	if !diskAdmits([]model.Job{build, consumer}, unit, health.GateState{Ready: true, FreeBytes: 1 << 40, UsedBytes: budgetHeadroom}, 4) {
+		t.Fatal("accounted-budget limb refused at exact headroom")
+	}
+	if diskAdmits([]model.Job{build, consumer}, unit, health.GateState{Ready: true, FreeBytes: 1 << 40, UsedBytes: budgetHeadroom + 1}, 4) {
+		t.Fatal("accounted-budget limb admitted 1 byte over headroom")
+	}
+	if diskAdmits([]model.Job{build, consumer}, unit, health.GateState{Ready: true, FreeBytes: 1 << 40, UsedBytes: -1}, 4) {
+		t.Fatal("accounted-budget limb admitted negative UsedBytes")
+	}
+}
+
+func TestClaimEnforcesPerKindDiskReserves(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{})
+	first := enqueueJob(t, s, "principal", "a", testNow)
+	second := enqueueJob(t, s, "principal", "b", testNow)
+
+	// First lane is unaffected by concurrent disk reserves.
+	claimed, err := s.Claim(ctx, "epoch", testNow, 2, false, health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + 30<<30})
+	if err != nil || claimed.ID != first.ID {
+		t.Fatalf("first claim: %+v %v", claimed, err)
+	}
+	// Two builds need 120 + 60 = 180 GiB free and UsedBytes <= 110 - 60 = 50 GiB.
+	if _, err := s.Claim(ctx, "epoch", testNow.Add(time.Second), 2, false, health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + 60<<30 - 1}); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("below free floor: %v, want ErrNoJob", err)
+	}
+	if _, err := s.Claim(ctx, "epoch", testNow.Add(time.Second), 2, false, health.GateState{Ready: true, FreeBytes: 1 << 40, UsedBytes: 50<<30 + 1}); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("above accounted budget: %v, want ErrNoJob", err)
+	}
+	claimed2, err := s.Claim(ctx, "epoch", testNow.Add(time.Second), 2, false, health.GateState{Ready: true, FreeBytes: health.AdmissionFloorBytes + 60<<30, UsedBytes: 50 << 30})
+	if err != nil || claimed2.ID != second.ID || claimed2.Lane != 2 {
+		t.Fatalf("second claim at boundary: %+v %v", claimed2, err)
 	}
 }

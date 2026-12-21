@@ -28,6 +28,8 @@ import (
 	"github.com/jerryfane/macserve/internal/worker"
 )
 
+var testGate = health.GateState{Ready: true, FreeBytes: 1 << 40}
+
 type fakeSource struct {
 	directory string
 	release   <-chan struct{}
@@ -635,7 +637,7 @@ func TestStartupRecoveryInterruptsPersistedLeaseBeforeRegistration(t *testing.T)
 		t.Fatal(err)
 	}
 	job := f.enqueue(t, "interrupted", model.Build)
-	claimed, err := f.db.Claim(context.Background(), "crashed-epoch", f.now, 1, false)
+	claimed, err := f.db.Claim(context.Background(), "crashed-epoch", f.now, 1, false, testGate)
 	if err != nil || claimed.ID != job.ID {
 		t.Fatalf("persisted claim: %v %v", claimed, err)
 	}

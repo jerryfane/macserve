@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
@@ -47,4 +48,10 @@ func (s *Store) QueueCounts(ctx context.Context) (active, queued int, err error)
 // (ConcurrentMemoryCapMiB) admits job beside v's active jobs.
 func (v QueueView) MemoryAdmits(job model.Job) bool {
 	return memoryAdmits(v.Active, job)
+}
+
+// DiskAdmits reports whether Claim's per-kind disk reserve check admits job
+// beside v's active jobs under gate and lanes.
+func (v QueueView) DiskAdmits(job model.Job, gate health.GateState, lanes int) bool {
+	return diskAdmits(v.Active, job, gate, lanes)
 }

@@ -217,7 +217,7 @@ func (f *ownerFixture) claimAll(t *testing.T, api string) []string {
 	var order []string
 	for {
 		f.advance(time.Second)
-		job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false)
+		job, err := f.s.Claim(ctx, "worker-epoch", f.options.Now(), 1, false, testGate)
 		if errors.Is(err, store.ErrNoJob) {
 			return order
 		}

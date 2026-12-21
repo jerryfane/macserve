@@ -16,10 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
 var testNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+var testGate = health.GateState{Ready: true, FreeBytes: 1 << 40}
 
 func admissionFixture() model.Admission {
 	profile := model.Profile{
@@ -72,7 +75,7 @@ func enqueueJob(t *testing.T, s *Store, principal, key string, now time.Time) mo
 
 func claimJob(t *testing.T, s *Store, epoch string, now time.Time) model.Job {
 	t.Helper()
-	job, err := s.Claim(context.Background(), epoch, now, 1, false)
+	job, err := s.Claim(context.Background(), epoch, now, 1, false, testGate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +154,7 @@ func TestRestartPreservesSnapshotsLeasesAndPause(t *testing.T) {
 	if err != nil || next != 1 || truncated || len(logs) != 1 || logs[0].Text != "partial output\n" {
 		t.Fatalf("logs after reopen: %+v %d %v %v", logs, next, truncated, err)
 	}
-	_, err = s.Claim(ctx, "epoch-two", testNow, 1, false)
+	_, err = s.Claim(ctx, "epoch-two", testNow, 1, false, testGate)
 	requireError(t, err, ErrNoJob)
 }
 
@@ -285,7 +288,7 @@ func TestIndependentHandlesClaimExactlyOne(t *testing.T) {
 		go func(handle *Store) {
 			defer group.Done()
 			<-start
-			job, err := handle.Claim(ctx, "worker", testNow, 1, false)
+			job, err := handle.Claim(ctx, "worker", testNow, 1, false, testGate)
 			results <- result{job, err}
 		}(handle)
 	}
@@ -517,7 +520,7 @@ func TestBoundaryRejectsMalformedAdmission(t *testing.T) {
 			mutate(&admission)
 			_, _, err := s.Enqueue(context.Background(), "principal", "key", admission, testNow)
 			requireError(t, err, ErrInvalid)
-			_, err = s.Claim(context.Background(), "epoch", testNow, 1, false)
+			_, err = s.Claim(context.Background(), "epoch", testNow, 1, false, testGate)
 			requireError(t, err, ErrNoJob)
 		})
 	}
