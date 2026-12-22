@@ -1143,6 +1143,34 @@ BSErrorCodeDescription = InvalidResponse;
 	}
 }
 
+// App-hosted tests (herdrup HerdrFontTests) launch the app itself, so the
+// refused launch is named after the app, without "-Runner" (j_9a0f2554).
+func TestClassifyAppHostEncounteredError(t *testing.T) {
+	const name = "Herdr encountered an error"
+	const crash = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr. The system shell (SpringBoard:20974) probably crashed. (Underlying Error: The request to open "com.jerryfane.herdr" failed. The system shell (SpringBoard:20974) probably crashed. (Underlying Error: The operation couldn’t be completed. XPC error received on message reply handler)))`
+	for _, tc := range []struct {
+		label, name, msg string
+		want             bool
+	}{
+		{"SpringBoard crash", name, crash, true},
+		{"app crash", name, "Herdr crashed in HerdrFontTests.testGlyphs()", false},
+		{"launch failure of unknown cause", name, "Failed to install or launch the test runner. (Underlying Error: The code signature is invalid)", false},
+		{"crash beside another error", name, crash + " Herdr crashed in HerdrFontTests.testGlyphs()", false},
+		{"no target name", " encountered an error", crash, false},
+		{"test that quotes the crash", "testGlyphs()", crash, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			summary := &evidence.Summary{ParseStatus: "incomplete", Tests: 32, Passed: 31, Failed: 1, Cases: []evidence.TestCase{
+				{ID: "Suite/testA()", Suite: "Suite", Name: "testA()", Outcome: "passed", Attempt: 1},
+				{ID: tc.name, Suite: "Herdr/HerdrFontTests/System Failures", Name: tc.name, Outcome: "failed", Attempt: 1, Failures: []string{tc.msg}},
+			}}
+			if got := classifyRunnerLaunchRefused(model.SimulatorUITest, 65, true, summary, false); got != tc.want {
+				t.Fatalf("classified %v, want %v: %q", got, tc.want, tc.msg)
+			}
+		})
+	}
+}
+
 // #279: the exact xcresult failure messages of the Studio jobs (macserve
 // results API, 2026-12-21; j_12429891 and j_8da90e7f carried the same message
 // as j_2b962484), with the log heading xcodebuild prints for them.
