@@ -379,9 +379,10 @@ from its products ([Build once](receipts-and-github.md#build-once-shards-run-fro
 "HerdrUITests/PairingLinkTests/testX"]`, run in place of its shard's selectors (any other recipe refuses it; without
 it the request, its digest and its idempotency are as before). `shard` stays required and must exist in
 `.macserve.json`. Submission refuses as `400 invalid_request` a list that a shard could not hold: empty, more than 32
-selectors, a malformed or repeated selector, or one inside another. Before the build the job fails when a selector
-names a test target that no shard of the section uses. The listed selectors are the job's required tests, so a run in
-which any of them executed no test fails. The list is in the job's `requested`, and in the signed receipt's `request`;
+selectors, a malformed or repeated selector, or one inside another; also one of more than 8192 bytes in all. Before
+the build the job fails when a selector names a test target that no shard of the section uses. The listed selectors
+are the job's required tests, so a run in which any of them executed no test fails. The list is in the job's
+`requested`, and in the signed receipt's `request`;
 receipt validation refuses a list's receipt where the shard's is expected, and the reverse. The `profile_digest` is
 the template's, so it does **not** tell the two apart. GitHub policy matrix jobs never carry a list. It combines with
 `products` below.

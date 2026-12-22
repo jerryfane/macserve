@@ -121,6 +121,14 @@ func TestSubmitJobWithOnly(t *testing.T) {
 		t.Fatalf("submit: %d %s", w.Code, w.Body.String())
 	}
 	id, _ := decodeView(t, w.Body.Bytes())["id"].(string)
+	// A key already used without a list does not replay for an empty one.
+	shard := strings.Replace(body("null"), `,"only":null`, "", 1)
+	if w := perform(h, "POST", "/v1/jobs", token, "shard", shard); w.Code >= 300 {
+		t.Fatalf("shard: %d %s", w.Code, w.Body.String())
+	}
+	if w := perform(h, "POST", "/v1/jobs", token, "shard", body(`[]`)); w.Code != 400 {
+		t.Fatalf("empty only on a used key: %d %s", w.Code, w.Body.String())
+	}
 	w = perform(h, "GET", "/v1/jobs/"+id, token, "", "")
 	requested, _ := decodeView(t, w.Body.Bytes())["requested"].(map[string]any)
 	if only, _ := requested["only"].([]any); w.Code != 200 || len(only) != 2 || only[0] != "HerdrUITests/ChatTests" || only[1] != "HerdrUITests/PairingLinkTests/testX" {

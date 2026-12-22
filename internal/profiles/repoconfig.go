@@ -53,8 +53,11 @@ var (
 
 // Shard limits, per ui_test, unit_test or script section.
 const (
-	maxShards           = 16
-	maxShardSelectors   = 32
+	maxShards         = 16
+	maxShardSelectors = 32
+	// maxOnlyBytes bounds a request's Only in all: a success receipt names
+	// each selector three times and is at most 32 KiB.
+	maxOnlyBytes        = 8192
 	maxSectionSelectors = 256
 	maxTestSectionDepth = 3
 )

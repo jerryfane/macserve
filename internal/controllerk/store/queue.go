@@ -31,6 +31,11 @@ func requestBytes(request model.Request) ([]byte, string, error) {
 	if request.Shard != "" && !validOpaque(request.Shard, 32) {
 		return nil, "", ErrInvalid
 	}
+	// An empty list marshals like none, so a replay would take it for the
+	// shard's job.
+	if request.Only != nil && len(request.Only) == 0 {
+		return nil, "", ErrInvalid
+	}
 	if f := request.Flutter; f != nil && !validOpaque(f.Version, 128) {
 		return nil, "", ErrInvalid
 	}

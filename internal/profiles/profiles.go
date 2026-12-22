@@ -257,6 +257,9 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 		if err := ValidateSelectors(request.Only); err != nil {
 			return model.Admission{}, fmt.Errorf("%w: only %v", ErrInvalid, err)
 		}
+		if len(strings.Join(request.Only, "")) > maxOnlyBytes {
+			return model.Admission{}, fmt.Errorf("%w: only exceeds %d bytes", ErrInvalid, maxOnlyBytes)
+		}
 	}
 	request.Only = slices.Clone(request.Only)
 	if !t.Kind.UsesSimulator() {

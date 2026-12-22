@@ -53,13 +53,13 @@ func signedProducer(t *testing.T) (*fixture, model.ProductsRef, buildseal.Seal, 
 
 // asConsumer turns f into a succeeded consumer job of ref at sha, admitted
 // from the registry, whose worker verified and imported the products.
-func asConsumer(t *testing.T, f *fixture, ref model.ProductsRef, sha string) {
+func asConsumer(t *testing.T, f *fixture, ref model.ProductsRef, sha string, only ...string) {
 	t.Helper()
 	registry, err := profiles.New(nil, []model.Template{consumerTemplate})
 	if err != nil {
 		t.Fatal(err)
 	}
-	admission, err := registry.Resolve(model.Request{Repo: repo, SHA: sha, Kind: model.SimulatorUITest, Profile: consumerTemplate.ID, Xcode: consumerTemplate.Xcode, Shard: "smoke", Products: &ref})
+	admission, err := registry.Resolve(model.Request{Repo: repo, SHA: sha, Kind: model.SimulatorUITest, Profile: consumerTemplate.ID, Xcode: consumerTemplate.Xcode, Shard: "smoke", Products: &ref, Only: only})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +94,15 @@ func TestConsumerReceiptBindsProducerFromKeyholderRecord(t *testing.T) {
 	want := receipt.Products{ProducerJobID: "j_producer", ProducerSealSHA256: producerSeal, ProducerRecipeDigest: producer.RecipeDigest, SourceTree: tree, ProductsSHA256: digestOf("products"), Xctestrun: productsXctestrun, SelectorsSource: "repo_config"}
 	if len(f.signer.products) != 1 || f.signer.products[0] == nil || *f.signer.products[0] != want {
 		t.Fatalf("receipt products %+v, want %+v", f.signer.products, want)
+	}
+	// With a test list the binding says the selectors were the request's.
+	only, onlyRef, _, _ := signedProducer(t)
+	asConsumer(t, only, onlyRef, commit, recipeOf(t, f.job.Profile).RequiredTests[0])
+	if _, err := only.engine.Seal(context.Background(), only.request(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := only.signer.products; len(got) != 1 || got[0] == nil || got[0].SelectorsSource != "request" {
+		t.Fatalf("test list receipt products %+v", got)
 	}
 	// A replay of the producer's seal keeps its record.
 	if err := f.engine.recordProducer(producer, producerSeal); err != nil {

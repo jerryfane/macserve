@@ -97,9 +97,19 @@ func TestOnlyRefusals(t *testing.T) {
 		}
 		return out
 	}
+	long := func(n int) []string { // 32 selectors of n bytes
+		out := many(32)
+		for i, s := range out {
+			s += strings.Repeat("a", 100) + "/test"
+			out[i] = s + strings.Repeat("b", min(n-len(s), 124))
+			out[i] = strings.Repeat("H", n-len(out[i])) + out[i]
+		}
+		return out
+	}
 	for name, only := range map[string][]string{
 		"empty":            {},
 		"too many":         many(33),
+		"too long":         long(257),
 		"repeated":         {"HerdrUITests/A", "HerdrUITests/A"},
 		"repeated with ()": {"HerdrUITests/A/testX", "HerdrUITests/A/testX()"},
 		"contained":        {"HerdrUITests/A", "HerdrUITests/A/testX"},
@@ -113,6 +123,9 @@ func TestOnlyRefusals(t *testing.T) {
 	}
 	if _, err := r.Resolve(withOnly(t, ui, many(32)...)); err != nil {
 		t.Errorf("32 selectors: %v", err)
+	}
+	if _, err := r.Resolve(withOnly(t, ui, long(256)...)); err != nil {
+		t.Errorf("8192 bytes: %v", err)
 	}
 	if _, err := r.Resolve(withOnly(t, templateRequest("themartianapp/herdrup"), "HerdrUITests/A")); !errors.Is(err, profiles.ErrUnsupported) {
 		t.Errorf("build: %v", err)

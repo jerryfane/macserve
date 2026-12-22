@@ -87,6 +87,25 @@ func TestBuildForTestingSuccessRequiresTestProducts(t *testing.T) {
 	}
 }
 
+// A success whose request lists tests its snapshot does not is never sealed.
+func TestOnlyMustMatchTheSnapshot(t *testing.T) {
+	options, job, result, _ := fixture(t, model.SimulatorUITest)
+	job.Request.Only = []string{"HerdrUITests/ChatTests"}
+	request, err := json.Marshal(job.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.RequestDigest = hashBytes(request)
+	signer, err := NewSigner(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer signer.Close()
+	if _, err := signer.Seal(context.Background(), job, result); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a list outside the snapshot sealed: %v", err)
+	}
+}
+
 // A consumer's receipt binds its producer exactly as its request names it,
 // with the source tree it ran; no other receipt binds one, and the
 // expectation's products reference must match.
