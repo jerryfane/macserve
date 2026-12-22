@@ -249,8 +249,8 @@ const fairOrder = `SELECT ` + jobColumns + ` FROM jobs AS queued WHERE state='qu
 // once that limit is reached, the next such job waits without blocking the
 // jobs behind it, which are claimed in the claim order. holdSimulators is set while
 // another simulator job is still starting (the controller's start stagger): a
-// head that uses a simulator then waits like an exclusive head, and nothing
-// behind it is claimed meanwhile; any other head is claimed as usual. Beside
+// head that uses a simulator then waits, and at most one build behind it is
+// claimed meanwhile (passHeld); any other head is claimed as usual. Beside
 // active jobs, Claim also enforces the concurrent memory cap and the per-kind
 // disk reserves against gate and lanes; when nothing is running the readiness
 // gate's own single-job check governs. The database additionally
@@ -310,14 +310,20 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 	if err != nil {
 		return model.Job{}, err
 	}
-	job, ok := claimable(s.claimOrder(fair, classes), concurrentScripts >= model.MaxConcurrentScripts)
+	order := s.claimOrder(fair, classes)
+	job, ok := claimable(order, concurrentScripts >= model.MaxConcurrentScripts)
+	held := ""
+	if ok && holdSimulators && job.Request.Kind.UsesSimulator() && !(job.Exclusive() && len(running) > 0) {
+		held = job.ID
+		job, ok = passHeld(order, job, s.heldPassed(), running, gate, lanes)
+	}
 	if !ok {
 		if err := tx.Commit(); err != nil {
 			return model.Job{}, err
 		}
 		return model.Job{}, ErrNoJob
 	}
-	if job.Exclusive() && len(running) > 0 || holdSimulators && job.Request.Kind.UsesSimulator() || !memoryAdmits(running, job) || !diskAdmits(running, job, gate, lanes) {
+	if job.Exclusive() && len(running) > 0 || !memoryAdmits(running, job) || !diskAdmits(running, job, gate, lanes) {
 		if err := tx.Commit(); err != nil {
 			return model.Job{}, err
 		}
@@ -349,6 +355,7 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 		return model.Job{}, err
 	}
 	s.countPass(job, fair, classes)
+	s.notePassed(held, fair)
 	return job, nil
 }
 

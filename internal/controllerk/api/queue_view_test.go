@@ -259,6 +259,46 @@ func TestWaitingFollowsFairOrderWithoutLeakingOtherRepositories(t *testing.T) {
 	}
 }
 
+// A simulator head held by the start stagger is reported as staggered, and so
+// is every job behind it but the build Claim takes past it. Under a widened
+// gap a running job still holds the head.
+func TestWaitingReportsTheStartStaggerAndTheBuildThatPasses(t *testing.T) {
+	job := func(id string, kind model.Kind, state model.State) model.Job {
+		return model.Job{ID: id, State: state, Request: model.Request{Repo: "example-org/example-app", Kind: kind}, Profile: model.Profile{Kind: kind, MemoryLimitMiB: 1024}}
+	}
+	starting := job("starting", model.SimulatorUITest, model.Preparing)
+	q := &queueWait{
+		status: controller.Status{WorkerReady: true, MaxConcurrentJobs: 3, SimulatorStartGapSeconds: 60, StartingSimulators: []string{starting.ID},
+			Gate: health.GateState{Ready: true, FreeBytes: 1 << 40}},
+		view: store.QueueView{Active: []model.Job{starting}, Queued: []model.Job{
+			job("ui", model.SimulatorUITest, model.Queued), job("ui-2", model.SimulatorUITest, model.Queued),
+			job("build", model.Build, model.Queued), job("build-2", model.Build, model.Queued)}},
+	}
+	reasons := func() (got []string) {
+		for i := range q.view.Queued {
+			got = append(got, q.reason(i))
+		}
+		return got
+	}
+	held := []string{waitStagger, waitStagger, waitNext, waitStagger}
+	if got := reasons(); !slices.Equal(got, held) {
+		t.Fatalf("starting: %v, want %v", got, held)
+	}
+	q.view.Active[0].State = model.Running
+	free := []string{waitNext, waitBehind, waitBehind, waitBehind}
+	if got := reasons(); !slices.Equal(got, free) {
+		t.Fatalf("running under the default gap: %v, want %v", got, free)
+	}
+	q.status.SimulatorStartGapSeconds = 120
+	if got := reasons(); !slices.Equal(got, held) {
+		t.Fatalf("running under a widened gap: %v, want %v", got, held)
+	}
+	q.status.MaxConcurrentJobs = 2
+	if got, want := reasons(), []string{waitStagger, waitStagger, waitStagger, waitStagger}; !slices.Equal(got, want) {
+		t.Fatalf("one free lane: %v, want %v", got, want)
+	}
+}
+
 func mapsEqual(a, b map[string]any) bool {
 	if len(a) != len(b) {
 		return false

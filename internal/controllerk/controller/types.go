@@ -53,10 +53,14 @@ type Status struct {
 	// MaxConcurrentJobs is the controller's configured lanes.
 	MaxConcurrentJobs int              `json:"max_concurrent_jobs"`
 	Gate              health.GateState `json:"gate"`
+	// SimulatorStartGapSeconds is the current gap between simulator starts
+	// (DefaultSimulatorStartGap unless an administrator changed it).
+	SimulatorStartGapSeconds int `json:"simulator_start_gap_seconds"`
 	// Lanes is how many lanes claims fill now: MaxConcurrentJobs capped by
 	// the registered worker's. StartingSimulators lists the simulator jobs
 	// still inside their start window (startingSimulator) by their claim
-	// record: one still preparing holds the next simulator start.
+	// record: one still preparing, or under a wider gap any of them, holds
+	// the next simulator start.
 	// CompletionHeld is set while a completion waits for the worker's idle
 	// check, which holds every start. The API derives a queued job's wait
 	// from them; none is serialized.

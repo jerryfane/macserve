@@ -159,6 +159,9 @@ type Controller struct {
 	epoch       string
 	workerLanes int // lanes of the registered worker, at least 1
 	workerIdle  bool
+	// simulatorStartGap is DefaultSimulatorStartGap until
+	// SetSimulatorStartGap changes it.
+	simulatorStartGap time.Duration
 	// capacityCancel is when a capacity-only gate last cancelled a job.
 	capacityCancel time.Time
 	lastSeen       time.Time
@@ -288,7 +291,7 @@ func New(options Options) (*Controller, error) {
 		return fail(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Controller{options: options, root: root, lock: lock, ctx: ctx, cancel: cancel, requestTimeout: 2 * time.Minute, productsBudget: health.ProductsPoolBytes, productsRefused: map[string]bool{}}
+	c := &Controller{options: options, root: root, lock: lock, ctx: ctx, cancel: cancel, requestTimeout: 2 * time.Minute, simulatorStartGap: DefaultSimulatorStartGap, productsBudget: health.ProductsPoolBytes, productsRefused: map[string]bool{}}
 	options.Store.OnCancel(c.cancelRequested)
 	service, serviceErr := options.Store.ServiceState(ctx)
 	gate, gateErr := options.Gate(ctx)
@@ -500,12 +503,12 @@ func (c *Controller) Status(ctx context.Context) (Status, error) {
 	c.beatMu.Lock()
 	lastSeen := c.lastSeen
 	c.beatMu.Unlock()
-	status := Status{Service: service, Gate: gate, MaxConcurrentJobs: c.options.Lanes, Lanes: c.lanes(), WorkerReady: c.epoch != "" && !c.closed && !service.Quarantined && now.Sub(lastSeen) <= c.options.HeartbeatTimeout, Quiescent: c.epoch != "" && c.workerIdle && !c.maintaining && len(c.active) == 0 && !service.Quarantined}
+	status := Status{Service: service, Gate: gate, MaxConcurrentJobs: c.options.Lanes, SimulatorStartGapSeconds: int(c.simulatorStartGap / time.Second), Lanes: c.lanes(), WorkerReady: c.epoch != "" && !c.closed && !service.Quarantined && now.Sub(lastSeen) <= c.options.HeartbeatTimeout, Quiescent: c.epoch != "" && c.workerIdle && !c.maintaining && len(c.active) == 0 && !service.Quarantined}
 	for _, a := range c.active {
 		status.ActiveJobs = append(status.ActiveJobs, a.job.ID)
 		// a.job is the claim's record, preparing; the caller checks the
 		// job's current state.
-		if startingSimulator(a, a.job, now) {
+		if startingSimulator(a, a.job, now, c.simulatorStartGap) {
 			status.StartingSimulators = append(status.StartingSimulators, a.job.ID)
 		}
 		status.CompletionHeld = status.CompletionHeld || !a.heldAt.IsZero()

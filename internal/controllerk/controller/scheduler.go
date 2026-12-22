@@ -249,9 +249,9 @@ func (c *Controller) returnToQueue(ctx context.Context, a *execution, job model.
 	return returnRequeued, nil
 }
 
-// simulatorStartGap staggers the starts of simulator jobs. A simulator job is
-// starting from its claim until the worker reports it running or until
-// simulatorStartGap after its lease was delivered, whichever comes first;
+// DefaultSimulatorStartGap staggers the starts of simulator jobs. A simulator
+// job is starting from its claim until the worker reports it running or until
+// the gap after its lease was delivered, whichever comes first;
 // while one is, no other simulator job is claimed (store.Claim's
 // holdSimulators). The worker reports running only after source extraction,
 // toolchain observation, the simulator's boot and the prepare commands (a
@@ -264,13 +264,39 @@ func (c *Controller) returnToQueue(ctx context.Context, a *execution, job model.
 // check near the probe deadline for over 40 s (#108). A minute after delivery
 // one job's boot is over before the next job's begins, and six lanes fill in
 // about five minutes.
-const simulatorStartGap = time.Minute
+//
+// An administrator may widen the gap up to MaxSimulatorStartGap at run time
+// (SetSimulatorStartGap), to keep a job's build and first tests apart from the
+// next start as well. A wider gap therefore always runs its full length after
+// the delivery: a job that reports running does not end it.
+const (
+	DefaultSimulatorStartGap = time.Minute
+	MaxSimulatorStartGap     = 5 * time.Minute
+)
+
+// SetSimulatorStartGap sets the gap in whole seconds, from
+// DefaultSimulatorStartGap to MaxSimulatorStartGap. It applies to the jobs
+// already starting too, and only until the controller restarts, which
+// returns to the default.
+func (c *Controller) SetSimulatorStartGap(seconds int) error {
+	if seconds < int(DefaultSimulatorStartGap/time.Second) || seconds > int(MaxSimulatorStartGap/time.Second) {
+		return store.ErrInvalid
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.simulatorStartGap = time.Duration(seconds) * time.Second
+	return nil
+}
 
 // startingSimulator reports whether a, whose current record is job, is a
-// simulator job still starting (simulatorStartGap): not yet running, and not
-// delivered or delivered less than simulatorStartGap ago. Callers hold c.mu.
-func startingSimulator(a *execution, job model.Job, now time.Time) bool {
-	return job.Request.Kind.UsesSimulator() && job.State == model.Preparing && (!a.offered || now.Sub(a.offeredAt) < simulatorStartGap)
+// simulator job still starting under gap (DefaultSimulatorStartGap): not
+// delivered, or delivered less than gap ago and, under the default gap, not
+// yet running. Callers hold c.mu.
+func startingSimulator(a *execution, job model.Job, now time.Time, gap time.Duration) bool {
+	if !job.Request.Kind.UsesSimulator() || a.offered && now.Sub(a.offeredAt) >= gap {
+		return false
+	}
+	return job.State == model.Preparing || gap > DefaultSimulatorStartGap
 }
 
 // next hands out at most one lease per call. running lists the jobs the worker
@@ -324,7 +350,7 @@ func (c *Controller) next(ctx context.Context, epoch string, running []string) (
 			}
 			continue
 		}
-		starting = starting || startingSimulator(a, job, c.options.Now())
+		starting = starting || startingSimulator(a, job, c.options.Now(), c.simulatorStartGap)
 		// A preparing lease may be retried when its HTTP response was lost. Running
 		// and finalizing leases are never handed out a second time, nor is a
 		// lease being fenced or claimed by another epoch.

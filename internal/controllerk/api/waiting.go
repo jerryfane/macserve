@@ -5,6 +5,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jerryfane/macserve/internal/controllerk/controller"
 	"github.com/jerryfane/macserve/internal/controllerk/store"
@@ -137,11 +138,15 @@ func (q *queueWait) reason(index int) string {
 		return waitConcurrentScript
 	}
 	head := q.view.Queued[slices.IndexFunc(q.view.Queued, func(queued model.Job) bool { return !skipConcurrent || !queued.Profile.Concurrent() })]
-	// A held head holds every job behind it.
+	// A held head holds every job behind it, but for the build that passes
+	// one held by the start stagger.
 	switch {
 	case head.Exclusive() && len(active) > 0:
 		return waitExclusiveNext
 	case head.Request.Kind.UsesSimulator() && q.startingSimulator():
+		if build, ok := q.view.PassesHeld(head, status.Gate, q.lanes()); ok && build.ID == job.ID {
+			return waitNext
+		}
 		return waitStagger
 	case !q.view.MemoryAdmits(head):
 		return waitMemory
@@ -154,10 +159,11 @@ func (q *queueWait) reason(index int) string {
 }
 
 // startingSimulator is the claim's holdSimulators: a simulator job in its
-// start window that is still preparing.
+// start window that, under the default gap, is still preparing.
 func (q *queueWait) startingSimulator() bool {
+	widened := q.status.SimulatorStartGapSeconds > int(controller.DefaultSimulatorStartGap/time.Second)
 	return slices.ContainsFunc(q.view.Active, func(a model.Job) bool {
-		return a.State == model.Preparing && slices.Contains(q.status.StartingSimulators, a.ID)
+		return (widened || a.State == model.Preparing) && slices.Contains(q.status.StartingSimulators, a.ID)
 	})
 }
 

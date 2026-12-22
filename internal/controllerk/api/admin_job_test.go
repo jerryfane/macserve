@@ -81,6 +81,41 @@ func TestAdminJobControlAuthAndCapabilities(t *testing.T) {
 	}
 }
 
+func TestSimulatorStartGapEndpoint(t *testing.T) {
+	f := setup(t)
+	const path = "/v1/admin/simulator-start-gap"
+	if w := perform(f.handler, "PUT", path, testToken, "", `{"seconds":120}`); w.Code != 422 {
+		t.Fatalf("without the hook: %d %s", w.Code, w.Body.String())
+	}
+	got := 0
+	f.options.SetSimulatorStartGap = func(seconds int) error {
+		if seconds < 60 {
+			return store.ErrInvalid
+		}
+		got = seconds
+		return nil
+	}
+	h, err := New(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{}`, `{"seconds":59}`, `{"seconds":90.5}`, `{"seconds":"120"}`, `{"seconds":120,"for":"x"}`} {
+		if w := perform(h, "PUT", path, testToken, "", body); w.Code != 400 || got != 0 {
+			t.Fatalf("%s: %d %s, set %d", body, w.Code, w.Body.String(), got)
+		}
+	}
+	reader := principal(strings.Repeat("r", 64), "reader", f.request.Repo, "jobs:read")
+	if err := f.db.ReplacePrincipals(context.Background(), []controllerconfig.Principal{f.owner, reader}); err != nil {
+		t.Fatal(err)
+	}
+	if w := perform(h, "PUT", path, strings.Repeat("r", 64), "", `{"seconds":120}`); w.Code != 403 || got != 0 {
+		t.Fatalf("without service:admin: %d, set %d", w.Code, got)
+	}
+	if w := perform(h, "PUT", path, testToken, "", `{"seconds":120}`); w.Code != 200 || got != 120 || !strings.Contains(w.Body.String(), `"simulator_start_gap_seconds":120`) {
+		t.Fatalf("set: %d %s, set %d", w.Code, w.Body.String(), got)
+	}
+}
+
 func TestAdminJobControlStrictDecodeAndAuditLog(t *testing.T) {
 	f := setup(t)
 	var gotQoSMode string

@@ -58,7 +58,10 @@ type Options struct {
 	JobQoS    func(ctx context.Context, id, mode string) (controller.JobQoSStatus, error)
 	JobPause  func(ctx context.Context, id string) (controller.JobPauseStatus, error)
 	JobResume func(ctx context.Context, id string) (controller.JobPauseStatus, error)
-	Now       func() time.Time
+	// SetSimulatorStartGap is the controller's hook for
+	// PUT /v1/admin/simulator-start-gap; nil refuses it with 422.
+	SetSimulatorStartGap func(seconds int) error
+	Now                  func() time.Time
 	// ServiceVersion is the controller's build version, reported as
 	// capabilities' service_version: the release tag for a release build.
 	ServiceVersion string
@@ -246,6 +249,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, state)
+	case path == "/v1/admin/simulator-start-gap" && r.Method == http.MethodPut:
+		h.simulatorStartGap(w, r, p)
 	case path == "/v1/admin/github/rerun" && r.Method == http.MethodPost:
 		h.githubRerun(w, r)
 	case strings.HasPrefix(path, "/v1/admin/jobs/") && r.Method == http.MethodPost:

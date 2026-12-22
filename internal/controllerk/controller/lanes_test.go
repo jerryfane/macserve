@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -794,7 +795,7 @@ func TestLostNextResponseReofferedOnlyWhenNotRunning(t *testing.T) {
 // recovery takes. Before, it burned its deadline from the first claim
 // (Studio v0.1.46, 2026-11-11), and a later job could be claimed first.
 // Simulator jobs return and are claimed again alike: the start stagger
-// (simulatorStartGap) allows the second lane's claim beside a running
+// (DefaultSimulatorStartGap) allows the second lane's claim beside a running
 // simulator job and the returned job's claim once the worker asks again.
 func TestUndeliveredLeaseReturnsToQueueWhileWorkerDrains(t *testing.T) {
 	for _, kind := range []model.Kind{model.Build, model.SimulatorUITest} {
@@ -862,11 +863,59 @@ func undeliveredLeaseReturnsToQueue(t *testing.T, kind model.Kind) {
 	}
 }
 
+// A widened gap runs its full length after the delivery, although the job
+// reports running earlier, and the change applies to a job already starting.
+// Values outside the bounds are refused and leave the gap as it is.
+func TestWidenedSimulatorStartGapOutlastsRunning(t *testing.T) {
+	f := newLanes(t, 6)
+	first := f.enqueue(t, "ui-1", model.SimulatorUITest)
+	second := f.enqueue(t, "ui-2", model.SimulatorUITest)
+	f.register(t, "epoch-a", 6)
+	ask := func(at time.Duration, running ...string) *protocol.Lease {
+		t.Helper()
+		f.offset.Store(int64(at))
+		lease, err := f.controller.next(context.Background(), "epoch-a", running)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.controller.prep.Wait()
+		return lease
+	}
+	ask(0)
+	lease := ask(0)
+	if lease == nil || lease.Job.ID != first.ID {
+		t.Fatalf("delivered %v, want %s", lease, first.ID)
+	}
+	if err := f.controller.SetSimulatorStartGap(120); err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int{-1, 0, 59, 301} {
+		if err := f.controller.SetSimulatorStartGap(seconds); !errors.Is(err, store.ErrInvalid) {
+			t.Fatalf("gap of %d s: %v", seconds, err)
+		}
+	}
+	if code := lifecycleRequest(t, f.controller, *lease, "/stage", protocol.Stage{State: model.Running}); code != http.StatusNoContent {
+		t.Fatalf("running stage: %d", code)
+	}
+	ask(2*time.Minute-time.Second, first.ID)
+	status, err := f.controller.Status(context.Background())
+	if err != nil || status.SimulatorStartGapSeconds != 120 || !slices.Equal(status.StartingSimulators, []string{first.ID}) {
+		t.Fatalf("status %+v %v", status, err)
+	}
+	if ids := f.activeIDs(); !slices.Equal(ids, []string{first.ID}) {
+		t.Fatalf("active %v within the gap", ids)
+	}
+	ask(2*time.Minute, first.ID)
+	if ids := f.activeIDs(); !slices.Equal(ids, []string{first.ID, second.ID}) {
+		t.Fatalf("active %v after the gap", ids)
+	}
+}
+
 // Six lanes, six queued simulator UI test jobs and a build: a simulator job is
 // claimed only while no other is starting, so the six are claimed over
 // minutes instead of one per work request (four within 8 s overloaded the
 // Studio, 2026-11-13). A simulator job is starting until it reports running
-// or until simulatorStartGap after its delivery; one not yet delivered holds
+// or until DefaultSimulatorStartGap after its delivery; one not yet delivered holds
 // however long its source takes. The build, at the fair head, is claimed
 // beside a starting simulator job, and all six simulator jobs run.
 func TestSimulatorStartsAreStaggered(t *testing.T) {

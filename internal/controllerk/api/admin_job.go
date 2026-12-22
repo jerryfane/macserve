@@ -69,6 +69,27 @@ func (h *handler) adminJobQoS(w http.ResponseWriter, r *http.Request, p controll
 	writeJSON(w, http.StatusOK, status)
 }
 
+// simulatorStartGap sets the gap between simulator starts until the
+// controller restarts (controller.SetSimulatorStartGap).
+func (h *handler) simulatorStartGap(w http.ResponseWriter, r *http.Request, p controllerconfig.Principal) {
+	var body struct {
+		Seconds int `json:"seconds"`
+	}
+	err := decode(w, r, &body)
+	if err == nil && h.SetSimulatorStartGap == nil {
+		err = ErrNoAdminJobControl
+	}
+	if err == nil {
+		err = h.SetSimulatorStartGap(body.Seconds)
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	log.Printf("controller simulator start gap set to %d s by %s (request %s)", body.Seconds, p.ID, w.Header().Get("X-Request-ID"))
+	writeJSON(w, http.StatusOK, map[string]int{"simulator_start_gap_seconds": body.Seconds})
+}
+
 func (h *handler) adminJobPause(w http.ResponseWriter, r *http.Request, p controllerconfig.Principal, id string) {
 	via := clientCancelProvenance(r)
 	if err := decodeEmptyOrObject(w, r); err != nil {

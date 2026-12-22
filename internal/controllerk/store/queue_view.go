@@ -16,6 +16,7 @@ import (
 type QueueView struct {
 	Queued []model.Job
 	Active []model.Job
+	passed map[string]bool
 }
 
 // QueueView reads the queue without a write reservation.
@@ -33,7 +34,13 @@ func (s *Store) QueueView(ctx context.Context) (QueueView, error) {
 	if err != nil {
 		return QueueView{}, err
 	}
-	return QueueView{Queued: s.claimOrder(fair, classes), Active: active}, nil
+	return QueueView{Queued: s.claimOrder(fair, classes), Active: active, passed: s.heldPassed()}, nil
+}
+
+// PassesHeld is the queued build Claim takes instead of held, the simulator
+// job at the head that the start stagger holds, if any (passHeld).
+func (v QueueView) PassesHeld(held model.Job, gate health.GateState, lanes int) (model.Job, bool) {
+	return passHeld(v.Queued, held, v.passed, v.Active, gate, lanes)
 }
 
 // QueueCounts counts the active and the queued jobs of every repository in
