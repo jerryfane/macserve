@@ -13,7 +13,7 @@ import (
 const (
 	runnerLaunchFailedMarker     = "Failed to install or launch the test runner"
 	runnerLaunchPreventedMarker  = `Launch prevented due to "prevent launch" assertion`
-	runnerEncounteredErrorSuffix = "-Runner encountered an error"
+	runnerEncounteredErrorSuffix = " encountered an error"
 	springBoardCrashPrefix       = "The system shell (SpringBoard:"
 	springBoardCrashSuffix       = ") probably crashed"
 	maxSpringBoardPIDDigits      = 10
@@ -299,7 +299,7 @@ func inspectRunnerLaunchDiagnostic(msg string) (ok bool, hasSpecific bool) {
 
 func isRunnerEncounteredErrorName(name string) bool {
 	prefix, ok := strings.CutSuffix(name, runnerEncounteredErrorSuffix)
-	return ok && strings.TrimSpace(prefix) != ""
+	return ok && strings.TrimSpace(strings.TrimSuffix(prefix, "-Runner")) != ""
 }
 
 func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
@@ -314,7 +314,8 @@ func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
 			sawSpecific = nameSpecific
 		case isRunnerEncounteredErrorName(c.Name):
 			// xcodebuild reports runner-launch pseudo-nodes as
-			// "<Target>-Runner encountered an error" with the diagnostic in
+			// "<Target>-Runner encountered an error", or "<App> encountered an
+			// error" for app-hosted tests (herdrup j_9a0f2554), with the diagnostic in
 			// Failures (herdrup j_12429891, j_5e9143bf, j_2b962484, j_8da90e7f; #279).
 		default:
 			return false
