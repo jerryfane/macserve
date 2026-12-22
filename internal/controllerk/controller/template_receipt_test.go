@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -92,7 +93,9 @@ func TestTemplateJobCompletesWithSignedReceipt(t *testing.T) {
 // with no executed case turns the success claim into a failure. With the
 // template's retry_failed_tests, the controller's reparse accepts a case
 // that failed and then passed on retry and the receipt records it; without
-// the field, or for a case that failed on every attempt, it does not.
+// the field, or for a case that failed on every attempt, it does not. A
+// request's test list takes the shard's place throughout, and its receipt
+// never satisfies the shard's expectation.
 func TestTemplateTestJobsCompleteWithSignedReceipt(t *testing.T) {
 	selectors := []string{"HerdrUITests/TerminalControlTests", "HerdrUITests/TerminalSearchTests"}
 	reports := map[string][]byte{}
@@ -104,21 +107,29 @@ func TestTemplateTestJobsCompleteWithSignedReceipt(t *testing.T) {
 		reports[name] = report
 	}
 	retry := &model.RetryFailedTests{Iterations: 2}
+	missing := append(slices.Clone(selectors), "HerdrUITests/MissingTests")
 	for _, tc := range []struct {
 		name      string
 		kind      model.Kind
 		selectors []string
+		only      []string
 		retry     *model.RetryFailedTests
 		report    string
 		want      model.State
 		retried   int
 	}{
-		{"simulator_ui_test", model.SimulatorUITest, selectors, nil, "herdrup-uitests.json", model.Succeeded, 0},
-		{"unit_test", model.UnitTest, selectors, nil, "herdrup-uitests.json", model.Succeeded, 0},
-		{"selector not executed", model.SimulatorUITest, append(slices.Clone(selectors), "HerdrUITests/MissingTests"), nil, "herdrup-uitests.json", model.Failed, 0},
-		{"passed on retry", model.SimulatorUITest, selectors, retry, "herdrup-uitests-retry-passed.json", model.Succeeded, 1},
-		{"retry pass without the template field", model.SimulatorUITest, selectors, nil, "herdrup-uitests-retry-passed.json", model.Failed, 0},
-		{"failed on every attempt", model.SimulatorUITest, selectors, retry, "herdrup-uitests-retry-mixed.json", model.Failed, 1},
+		{"simulator_ui_test", model.SimulatorUITest, selectors, nil, nil, "herdrup-uitests.json", model.Succeeded, 0},
+		{"unit_test", model.UnitTest, selectors, nil, nil, "herdrup-uitests.json", model.Succeeded, 0},
+		{"selector not executed", model.SimulatorUITest, missing, nil, nil, "herdrup-uitests.json", model.Failed, 0},
+		{"passed on retry", model.SimulatorUITest, selectors, nil, retry, "herdrup-uitests-retry-passed.json", model.Succeeded, 1},
+		{"retry pass without the template field", model.SimulatorUITest, selectors, nil, nil, "herdrup-uitests-retry-passed.json", model.Failed, 0},
+		{"failed on every attempt", model.SimulatorUITest, selectors, nil, retry, "herdrup-uitests-retry-mixed.json", model.Failed, 1},
+		{"only", model.SimulatorUITest, missing, selectors[:1], nil, "herdrup-uitests.json", model.Succeeded, 0},
+		{"only in a unit_test", model.UnitTest, missing, selectors[:1], nil, "herdrup-uitests.json", model.Succeeded, 0},
+		{"only equal to the shard", model.SimulatorUITest, selectors, selectors, nil, "herdrup-uitests.json", model.Succeeded, 0},
+		{"only passed on retry", model.SimulatorUITest, missing, selectors, retry, "herdrup-uitests-retry-passed.json", model.Succeeded, 1},
+		{"one of only not executed", model.SimulatorUITest, selectors, missing, nil, "herdrup-uitests.json", model.Failed, 0},
+		{"none of only executed", model.SimulatorUITest, selectors, missing[2:], nil, "herdrup-uitests.json", model.Failed, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := reports[tc.report]
@@ -129,7 +140,7 @@ func TestTemplateTestJobsCompleteWithSignedReceipt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			admission, err := registry.Resolve(model.Request{Repo: "example-org/example-app", SHA: strings.Repeat("a", 40), Kind: tc.kind, Profile: template.ID, Xcode: template.Xcode, Shard: "terminal", TimeoutSeconds: 600})
+			admission, err := registry.Resolve(model.Request{Repo: "example-org/example-app", SHA: strings.Repeat("a", 40), Kind: tc.kind, Profile: template.ID, Xcode: template.Xcode, Shard: "terminal", Only: tc.only, TimeoutSeconds: 600})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,16 +182,34 @@ func TestTemplateTestJobsCompleteWithSignedReceipt(t *testing.T) {
 			if err := json.Unmarshal(job.Result, &saved); err != nil {
 				t.Fatal(err)
 			}
-			if saved.Result.Summary == nil || !slices.Equal(saved.Result.Summary.RequiredTests, tc.selectors) {
-				t.Fatalf("tests not reparsed against the shard: %+v", saved.Result.Summary)
+			required := tc.selectors
+			if tc.only != nil {
+				required = tc.only
+			}
+			if saved.Result.Summary == nil || !slices.Equal(saved.Result.Summary.RequiredTests, required) {
+				t.Fatalf("tests not reparsed against %q: %+v", required, saved.Result.Summary)
 			}
 			p, err := receipt.Verify(saved.Receipt, map[string]ed25519.PublicKey{"key-1": key.Public().(ed25519.PublicKey)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = receipt.ValidateSuccess(p, receipt.Expected{RepositoryID: 123, Repo: admission.Request.Repo, SHA: admission.Request.SHA, Profile: template.ID, ProfileDigest: admission.ProfileDigest, Kind: tc.kind, Xcode: template.Xcode, Simulator: admission.Request.Simulator, RequiredTests: tc.selectors, RetryIterations: admission.Profile.RetryIterations()})
+			expected := receipt.Expected{RepositoryID: 123, Repo: admission.Request.Repo, SHA: admission.Request.SHA, Profile: template.ID, ProfileDigest: admission.ProfileDigest, Kind: tc.kind, Xcode: template.Xcode, Simulator: admission.Request.Simulator, RequiredTests: required, Only: tc.only, RetryIterations: admission.Profile.RetryIterations()}
+			err = receipt.ValidateSuccess(p, expected)
 			if tc.want == model.Succeeded && err != nil {
 				t.Fatal(err)
+			}
+			if tc.want == model.Succeeded {
+				// A list's receipt is not the shard's, nor the reverse, even
+				// when both name the same tests.
+				other := expected
+				if other.Only == nil {
+					other.Only = required
+				} else {
+					other.Only = nil
+				}
+				if err := receipt.ValidateSuccess(p, other); !errors.Is(err, receipt.ErrInvalid) {
+					t.Fatalf("receipt satisfied the other expectation: %v", err)
+				}
 			}
 			if saved.Result.Summary.Retried != tc.retried {
 				t.Fatalf("retried %d, want %d", saved.Result.Summary.Retried, tc.retried)

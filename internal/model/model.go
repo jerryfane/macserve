@@ -155,7 +155,13 @@ type Request struct {
 	// producer's sealed test products: it runs test-without-building from
 	// them, with no build of its own. It is refused for every other recipe
 	// and omitted when nil, so other requests keep their digest.
-	Products       *ProductsRef   `json:"products,omitempty"`
+	Products *ProductsRef `json:"products,omitempty"`
+	// Only runs a test template job on these selectors in place of its
+	// shard's: Target/Class or Target/Class/method, within a shard's bounds,
+	// each naming a test target the section's shards use. It is refused for
+	// every other recipe and when empty, and omitted when nil, so other
+	// requests keep their digest.
+	Only           []string       `json:"only,omitempty"`
 	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
 	Context        RequestContext `json:"context,omitempty"`
 }
@@ -275,6 +281,10 @@ type Profile struct {
 	// snapshot, from which its test-without-building recipe derives;
 	// configured profiles never carry it.
 	Products *ProductsRef `json:"products,omitempty"`
+	// Only is the admitted request's Only on a test template job snapshot,
+	// from which its recipe and required tests derive; configured profiles
+	// never carry it.
+	Only []string `json:"only,omitempty"`
 }
 
 // Concurrent reports whether p is the snapshot of a simulator_script

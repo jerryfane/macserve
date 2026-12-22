@@ -101,6 +101,10 @@ func profileBytes(admission model.Admission) ([]byte, error) {
 	if (profile.Products == nil) != (request.Products == nil) || request.Products != nil && (*profile.Products != *request.Products || profile.Template == nil || !profile.Kind.Tests() || profile.Template.Flutter != nil || request.BuildForTesting || !profiles.ValidProductsRef(*request.Products)) {
 		return nil, ErrInvalid
 	}
+	// A test list belongs to a test template job whose snapshot carries it.
+	if !slices.Equal(profile.Only, request.Only) || request.Only != nil && (profile.Template == nil || !profile.Kind.Tests() || profiles.ValidateSelectors(request.Only) != nil) {
+		return nil, ErrInvalid
+	}
 	data, err := json.Marshal(profile)
 	if err != nil {
 		return nil, err

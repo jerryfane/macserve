@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -122,7 +123,7 @@ func TestSubmitRequestShape(t *testing.T) {
 		t.Fatalf("submit %q %v", id, err)
 	}
 	want := sentRequest
-	if len(f.bodies) != 1 || f.bodies[0] != want || sent != want {
+	if len(f.bodies) != 1 || !reflect.DeepEqual(f.bodies[0], want) || !reflect.DeepEqual(sent, want) {
 		t.Errorf("bodies %+v", f.bodies)
 	}
 	if keys := f.submits[0].Header.Values("Idempotency-Key"); len(keys) != 1 || keys[0] != "key-1" {

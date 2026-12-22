@@ -109,6 +109,22 @@ func TestConsumerReceiptProductsBinding(t *testing.T) {
 	if has(consumer) {
 		t.Fatalf("valid binding refused: %v", incomplete(consumer))
 	}
+	// A consumer that ran a test list says so, and only that one does.
+	fromRequest := bound
+	fromRequest.SelectorsSource = SelectorsRequest
+	listed := consumer
+	listed.Request.Only = []string{"HerdrUITests/ChatTests"}
+	if !has(listed) {
+		t.Fatal("a test list's binding claimed the shard's selectors")
+	}
+	listed.Products = &fromRequest
+	if has(listed) {
+		t.Fatalf("valid test list binding refused: %v", incomplete(listed))
+	}
+	listed.Request.Only = nil
+	if !has(listed) {
+		t.Fatal("a shard's binding claimed a test list")
+	}
 	for name, edit := range map[string]func(*Products){
 		"missing":          nil,
 		"other tree":       func(b *Products) { b.SourceTree = strings.Repeat("8", 40) },

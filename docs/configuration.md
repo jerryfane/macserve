@@ -49,6 +49,7 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   `queued` (queued jobs) count every repository's jobs, beside `max_concurrent_jobs`; they name none.
   Capabilities' `features` lists optional behaviours a client must see before relying on them:
   `admin_pause_if_generation` (v0.1.79) means `PUT`/`DELETE /v1/admin/pause` honor `if_generation` (below).
+  `job_only` means `POST /v1/jobs` takes a test job's [`only` list](#test-lists).
 - `GET /v1/jobs` lists the jobs of every repository the principal may read: its exact repositories and every
   repository of an owner it holds an `owner/*` grant for (before #164 an `owner/*` grant listed none without
   `repo=`). `repo=` narrows to one. Jobs are **newest first** by default
@@ -373,6 +374,18 @@ request carries `build_for_testing`, and validation requires the expected flag. 
 build profile as a producer when a policy matrix entry names it as its `build`, and admits that entry's shards
 from its products ([Build once](receipts-and-github.md#build-once-shards-run-from-their-builds-test-products)).
 
+<a id="test-lists"></a>
+**Test lists.** A `unit_test` or `simulator_ui_test` template request may carry `"only": ["HerdrUITests/ChatTests",
+"HerdrUITests/PairingLinkTests/testX"]`, run in place of its shard's selectors (any other recipe refuses it; without
+it the request, its digest and its idempotency are as before). `shard` stays required and must exist in
+`.macserve.json`. Submission refuses as `400 invalid_request` a list that a shard could not hold: empty, more than 32
+selectors, a malformed or repeated selector, or one inside another. Before the build the job fails when a selector
+names a test target that no shard of the section uses. The listed selectors are the job's required tests, so a run in
+which any of them executed no test fails. The list is in the job's `requested`, and in the signed receipt's `request`;
+receipt validation refuses a list's receipt where the shard's is expected, and the reverse. The `profile_digest` is
+the template's, so it does **not** tell the two apart. GitHub policy matrix jobs never carry a list. It combines with
+`products` below.
+
 **Test-products consumers.** A `unit_test` or `simulator_ui_test` template request without a Flutter pin may
 name a producer's sealed products: `"products": {"producer_job_id": J, "sha256": D, "xctestrun": N}` (any other
 recipe refuses it, as does `build_for_testing`; it is omitted when absent). Admission requires J to be a succeeded
@@ -402,9 +415,9 @@ worker seal names the imported digest (`imported_products_sha256`). The keyholde
 only against its **own** record of the producer's signed success (written when it signs the producer, keyed by
 job ID and seal digest): same repository, commit, worker-computed source tree and Xcode, same products and
 `.xctestrun`. The receipt then carries `products: {producer_job_id, producer_seal_sha256, producer_recipe_digest,
-source_tree, products_sha256, xctestrun, selectors_source: "repo_config"}`, and validation requires it exactly
-when the request names products, equal to the request's reference and with `source_tree` equal to the receipt's
-`source.tree`.
+source_tree, products_sha256, xctestrun, selectors_source: "repo_config"}` (`"request"` with an `only` list), and
+validation requires it exactly when the request names products, equal to the request's reference and with
+`source_tree` equal to the receipt's `source.tree`.
 
 The controller requires schema-3 root-owned health attestation bound to job UID and qualified profile
 digests, not interface inventory or PF policy/rules. VM bridge/address churn does not invalidate health
