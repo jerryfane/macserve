@@ -53,8 +53,11 @@ var (
 
 // Shard limits, per ui_test, unit_test or script section.
 const (
-	maxShards           = 16
-	maxShardSelectors   = 32
+	maxShards         = 16
+	maxShardSelectors = 32
+	// maxOnlyBytes bounds a request's Only in all: a success receipt names
+	// each selector three times and is at most 32 KiB.
+	maxOnlyBytes        = 8192
 	maxSectionSelectors = 256
 	maxTestSectionDepth = 3
 )
@@ -258,26 +261,55 @@ func validateShards(key string, s *model.TestShards) error {
 		if !shardPattern.MatchString(name) {
 			return repoConfigError("%s shard name %q must match %s", key, name, shardPattern)
 		}
-		if len(selectors) == 0 || len(selectors) > maxShardSelectors {
-			return repoConfigError("%s shard %q must list 1 to %d selectors", key, name, maxShardSelectors)
+		if err := ValidateSelectors(selectors); err != nil {
+			return repoConfigError("%s shard %q %v", key, name, err)
 		}
 		total += len(selectors)
 		if total > maxSectionSelectors {
 			return repoConfigError("%s lists more than %d selectors", key, maxSectionSelectors)
 		}
-		bare := make([]string, len(selectors))
-		for i, selector := range selectors {
-			if !selectorPattern.MatchString(selector) {
-				return repoConfigError("%s shard %q selector %q must be Target/Class or Target/Class/method", key, name, selector)
-			}
-			bare[i] = strings.TrimSuffix(selector, "()")
+	}
+	return nil
+}
+
+// ValidateSelectors checks one list of test selectors, a shard's or a
+// request's Only: 1 to 32 selectors matching selectorPattern, none repeated,
+// also as method and method(), nor a "/"-prefix of another.
+func ValidateSelectors(selectors []string) error {
+	if len(selectors) == 0 || len(selectors) > maxShardSelectors {
+		return fmt.Errorf("must list 1 to %d selectors", maxShardSelectors)
+	}
+	bare := make([]string, len(selectors))
+	for i, selector := range selectors {
+		if !selectorPattern.MatchString(selector) {
+			return fmt.Errorf("selector %q must be Target/Class or Target/Class/method", selector)
 		}
-		for i, a := range bare {
-			for j, b := range bare {
-				if i != j && (a == b || strings.HasPrefix(b, a+"/")) {
-					return repoConfigError("%s shard %q selector %q repeats or contains %q", key, name, selectors[i], selectors[j])
-				}
+		bare[i] = strings.TrimSuffix(selector, "()")
+	}
+	for i, a := range bare {
+		for j, b := range bare {
+			if i != j && (a == b || strings.HasPrefix(b, a+"/")) {
+				return fmt.Errorf("selector %q repeats or contains %q", selectors[i], selectors[j])
 			}
+		}
+	}
+	return nil
+}
+
+// checkOnlyTargets refuses a selector of only whose test target no shard of
+// the section selects from: the shards name the scheme's test targets, and
+// xcodebuild would find out only after the build.
+func checkOnlyTargets(key string, section *model.TestShards, only []string) error {
+	targets := map[string]bool{}
+	for _, selectors := range section.Shards {
+		for _, selector := range selectors {
+			target, _, _ := strings.Cut(selector, "/")
+			targets[target] = true
+		}
+	}
+	for _, selector := range only {
+		if target, _, _ := strings.Cut(selector, "/"); !targets[target] {
+			return repoConfigError("no %s shard uses test target %q of the requested selector %q", key, target, selector)
 		}
 	}
 	return nil
@@ -293,7 +325,8 @@ func validateShards(key string, s *model.TestShards) error {
 //
 // A test template builds for testing on the job's own simulator in prepare and
 // runs test-without-building on it, both restricted to the snapshot shard's
-// selectors, which become the job's required tests.
+// selectors, or to the snapshot's Only in their place, which become the job's
+// required tests.
 // A consumer snapshot (one with Products, never a Flutter template's) has
 // no prepare at all: its run is test-without-building of the imported
 // products' ${PRODUCTS}/macserve.xctestrun on the job's simulator with the
@@ -346,6 +379,8 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		return model.Profile{}, fmt.Errorf("%w: only a build template snapshot may build for testing", ErrInvalid)
 	case snapshot.Products != nil && (!snapshot.Kind.Tests() || flutter != nil || !ValidProductsRef(*snapshot.Products)):
 		return model.Profile{}, fmt.Errorf("%w: only a test template snapshot without a Flutter pin may run sealed test products", ErrInvalid)
+	case snapshot.Only != nil && (!snapshot.Kind.Tests() || ValidateSelectors(snapshot.Only) != nil):
+		return model.Profile{}, fmt.Errorf("%w: only a test template snapshot may list its tests", ErrInvalid)
 	}
 	container := []string{"-project", c.Project}
 	if c.Workspace != "" {
@@ -410,6 +445,12 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		}
 		if len(selectors) == 0 {
 			return model.Profile{}, repoConfigError("%s.shards has no shard %q", key, snapshot.Shard)
+		}
+		if snapshot.Only != nil {
+			if err := checkOnlyTargets(key, section, snapshot.Only); err != nil {
+				return model.Profile{}, err
+			}
+			selectors = snapshot.Only
 		}
 		only := make([]string, len(selectors))
 		for i, selector := range selectors {

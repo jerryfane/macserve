@@ -31,6 +31,11 @@ func requestBytes(request model.Request) ([]byte, string, error) {
 	if request.Shard != "" && !validOpaque(request.Shard, 32) {
 		return nil, "", ErrInvalid
 	}
+	// An empty list marshals like none, so a replay would take it for the
+	// shard's job.
+	if request.Only != nil && len(request.Only) == 0 {
+		return nil, "", ErrInvalid
+	}
 	if f := request.Flutter; f != nil && !validOpaque(f.Version, 128) {
 		return nil, "", ErrInvalid
 	}
@@ -99,6 +104,10 @@ func profileBytes(admission model.Admission) ([]byte, error) {
 	// A consumer of sealed test products is a non-Flutter test template job
 	// whose snapshot carries the request's reference.
 	if (profile.Products == nil) != (request.Products == nil) || request.Products != nil && (*profile.Products != *request.Products || profile.Template == nil || !profile.Kind.Tests() || profile.Template.Flutter != nil || request.BuildForTesting || !profiles.ValidProductsRef(*request.Products)) {
+		return nil, ErrInvalid
+	}
+	// A test list belongs to a test template job whose snapshot carries it.
+	if !slices.Equal(profile.Only, request.Only) || request.Only != nil && (profile.Template == nil || !profile.Kind.Tests() || profiles.ValidateSelectors(request.Only) != nil) {
 		return nil, ErrInvalid
 	}
 	data, err := json.Marshal(profile)

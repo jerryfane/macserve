@@ -123,5 +123,5 @@ func (e *Engine) producerBinding(job model.Job, ref model.ProductsRef, seal buil
 	case producer.ProductsSHA256 != ref.SHA256 || producer.Xctestrun != ref.Xctestrun:
 		return nil, refusal("producer %s sealed other test products", ref.ProducerJobID)
 	}
-	return &receipt.Products{ProducerJobID: producer.JobID, ProducerSealSHA256: producer.SealSHA256, ProducerRecipeDigest: producer.RecipeDigest, SourceTree: producer.SourceTree, ProductsSHA256: producer.ProductsSHA256, Xctestrun: producer.Xctestrun, SelectorsSource: receipt.SelectorsRepoConfig}, nil
+	return &receipt.Products{ProducerJobID: producer.JobID, ProducerSealSHA256: producer.SealSHA256, ProducerRecipeDigest: producer.RecipeDigest, SourceTree: producer.SourceTree, ProductsSHA256: producer.ProductsSHA256, Xctestrun: producer.Xctestrun, SelectorsSource: receipt.SelectorsSource(job.Request)}, nil
 }

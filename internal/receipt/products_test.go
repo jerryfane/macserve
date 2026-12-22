@@ -87,6 +87,25 @@ func TestBuildForTestingSuccessRequiresTestProducts(t *testing.T) {
 	}
 }
 
+// A success whose request lists tests its snapshot does not is never sealed.
+func TestOnlyMustMatchTheSnapshot(t *testing.T) {
+	options, job, result, _ := fixture(t, model.SimulatorUITest)
+	job.Request.Only = []string{"HerdrUITests/ChatTests"}
+	request, err := json.Marshal(job.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.RequestDigest = hashBytes(request)
+	signer, err := NewSigner(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer signer.Close()
+	if _, err := signer.Seal(context.Background(), job, result); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a list outside the snapshot sealed: %v", err)
+	}
+}
+
 // A consumer's receipt binds its producer exactly as its request names it,
 // with the source tree it ran; no other receipt binds one, and the
 // expectation's products reference must match.
@@ -108,6 +127,22 @@ func TestConsumerReceiptProductsBinding(t *testing.T) {
 	consumer.Request.Kind, consumer.Request.Products, consumer.Products = model.SimulatorUITest, &ref, &bound
 	if has(consumer) {
 		t.Fatalf("valid binding refused: %v", incomplete(consumer))
+	}
+	// A consumer that ran a test list says so, and only that one does.
+	fromRequest := bound
+	fromRequest.SelectorsSource = SelectorsRequest
+	listed := consumer
+	listed.Request.Only = []string{"HerdrUITests/ChatTests"}
+	if !has(listed) {
+		t.Fatal("a test list's binding claimed the shard's selectors")
+	}
+	listed.Products = &fromRequest
+	if has(listed) {
+		t.Fatalf("valid test list binding refused: %v", incomplete(listed))
+	}
+	listed.Request.Only = nil
+	if !has(listed) {
+		t.Fatal("a shard's binding claimed a test list")
 	}
 	for name, edit := range map[string]func(*Products){
 		"missing":          nil,

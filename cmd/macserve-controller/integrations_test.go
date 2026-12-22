@@ -51,6 +51,16 @@ func TestReceiptExpectationUsesEffectiveRequiredTests(t *testing.T) {
 	if _, err := receiptExpectation(42, job); err == nil {
 		t.Fatal("template job without a recipe had an expectation")
 	}
+	// A job with a test list is expected to have run that list.
+	only := selectors[:1]
+	job.Request.Only, job.Profile.Only = only, only
+	if derived, err = profiles.Derive(job.Profile, config); err != nil {
+		t.Fatal(err)
+	}
+	complete(&model.RepoRecipe{ConfigSHA256: strings.Repeat("f", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run, Shard: derived.Shard, RequiredTests: derived.RequiredTests})
+	if expected, err = receiptExpectation(42, job); err != nil || !slices.Equal(expected.Only, only) || !slices.Equal(expected.RequiredTests, only) {
+		t.Fatalf("test list expectation %+v %v", expected, err)
+	}
 }
 
 // The keyholder's reasoned refusal is definitive for completion; any other

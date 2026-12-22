@@ -68,14 +68,28 @@ type Expected struct {
 	// Products is the admitted request's test products reference: set
 	// exactly for a consumer job, whose receipt binds that producer.
 	Products *model.ProductsRef
+	// Only is the admitted request's test list: a receipt of a job that ran
+	// a list never satisfies an expectation without it, and the reverse.
+	Only []string
 	// RetryIterations is the admitted template's retry_failed_tests
 	// iterations (model.Profile.RetryIterations); 0 without retries.
 	RetryIterations int
 }
 
-// SelectorsRepoConfig is the only Products.SelectorsSource today: the
-// consumer's selectors are its shard's in the commit's .macserve.json.
-const SelectorsRepoConfig = "repo_config"
+// Products.SelectorsSource names where a consumer's selectors come from: its
+// shard in the commit's .macserve.json, or its request's Only.
+const (
+	SelectorsRepoConfig = "repo_config"
+	SelectorsRequest    = "request"
+)
+
+// SelectorsSource is the Products.SelectorsSource of a consumer job's request.
+func SelectorsSource(request model.Request) string {
+	if request.Only != nil {
+		return SelectorsRequest
+	}
+	return SelectorsRepoConfig
+}
 
 // Products binds a consumer job's receipt to the producer whose sealed test
 // products it ran, from the keyholder's own record of the producer's

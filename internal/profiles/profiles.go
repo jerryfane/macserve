@@ -184,6 +184,9 @@ func (r *Registry) Resolve(request model.Request) (model.Admission, error) {
 	if request.Products != nil {
 		return model.Admission{}, fmt.Errorf("%w: only test templates without a Flutter pin run sealed test products", ErrUnsupported)
 	}
+	if request.Only != nil {
+		return model.Admission{}, fmt.Errorf("%w: only test templates accept a test list", ErrUnsupported)
+	}
 	if request.TimeoutSeconds == 0 {
 		request.TimeoutSeconds = p.DefaultTimeoutSeconds
 	}
@@ -245,6 +248,20 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 		}
 	}
 	request.Products = cloneProductsRef(request.Products)
+	// A test list replaces the shard's selectors; an empty one would select
+	// nothing or everything, so it is refused rather than ignored.
+	if request.Only != nil {
+		if !t.Kind.Tests() {
+			return model.Admission{}, fmt.Errorf("%w: only test templates accept a test list", ErrUnsupported)
+		}
+		if err := ValidateSelectors(request.Only); err != nil {
+			return model.Admission{}, fmt.Errorf("%w: only %v", ErrInvalid, err)
+		}
+		if len(strings.Join(request.Only, "")) > maxOnlyBytes {
+			return model.Admission{}, fmt.Errorf("%w: only exceeds %d bytes", ErrInvalid, maxOnlyBytes)
+		}
+	}
+	request.Only = slices.Clone(request.Only)
 	if !t.Kind.UsesSimulator() {
 		if request.Simulator != nil {
 			return model.Admission{}, fmt.Errorf("%w: repository, kind or toolchain pins", ErrUnsupported)
@@ -278,6 +295,7 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 	}
 	snapshot := TemplateSnapshot(t, request.Repo)
 	snapshot.Simulator, snapshot.Shard, snapshot.Release, snapshot.BuildForTesting, snapshot.Products = cloneSimulator(request.Simulator), request.Shard, cloneRelease(request.Release), request.BuildForTesting, cloneProductsRef(request.Products)
+	snapshot.Only = slices.Clone(request.Only)
 	return model.Admission{Request: request, Profile: snapshot, ProfileDigest: e.digest}, nil
 }
 
@@ -462,8 +480,8 @@ func normalizeRetryFailedTests(t model.Template) error {
 }
 
 func normalizeProfile(p *model.Profile) error {
-	if p.Template != nil || p.Shard != "" || p.Release != nil || p.BuildForTesting || p.Products != nil {
-		return fmt.Errorf("%w: configured profiles cannot embed a template, shard, release, build-for-testing or test products", ErrInvalid)
+	if p.Template != nil || p.Shard != "" || p.Release != nil || p.BuildForTesting || p.Products != nil || p.Only != nil {
+		return fmt.Errorf("%w: configured profiles cannot embed a template, shard, release, build-for-testing, test products or test list", ErrInvalid)
 	}
 	if !idPattern.MatchString(p.ID) || p.Version <= 0 || !validRepo(p.Repo) {
 		return fmt.Errorf("%w: ID, version or repository", ErrInvalid)
@@ -653,6 +671,7 @@ func cloneProfile(p model.Profile) model.Profile {
 	p.RequiredTests = append([]string(nil), p.RequiredTests...)
 	p.Release = cloneRelease(p.Release)
 	p.Products = cloneProductsRef(p.Products)
+	p.Only = slices.Clone(p.Only)
 	if p.Template != nil {
 		t := cloneTemplate(*p.Template)
 		p.Template = &t

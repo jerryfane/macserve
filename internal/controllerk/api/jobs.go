@@ -269,7 +269,8 @@ func (h *handler) job(w http.ResponseWriter, r *http.Request, p controllerconfig
 // relying on them. admin_pause_if_generation: PUT and DELETE /v1/admin/pause
 // honor if_generation. A controller without it rejects the PUT field (strict
 // decoder) but ignores the DELETE query, so the resume would be unconditional.
-var features = []string{"admin_pause_if_generation", "admin_job_qos", "admin_job_pause"}
+// job_only: POST /v1/jobs takes a test job's "only" list.
+var features = []string{"admin_pause_if_generation", "admin_job_qos", "admin_job_pause", "job_only"}
 
 func (h *handler) capabilities(w http.ResponseWriter, r *http.Request, p controllerconfig.Principal) {
 	status, err := h.Status(r.Context())

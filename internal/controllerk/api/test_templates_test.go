@@ -88,6 +88,57 @@ func TestCapabilitiesListTestTemplateSimulators(t *testing.T) {
 	}
 }
 
+// POST /v1/jobs takes a test job's "only" list, echoes it in the job's
+// request and refuses an empty one; capabilities advertise it.
+func TestSubmitJobWithOnly(t *testing.T) {
+	f := setup(t)
+	template := model.Template{ID: "org-ios-sim-uitest-v1", Version: 1, Kind: model.SimulatorUITest, Owners: []string{"themartianapp"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Example.app/Contents/Developer",
+		Simulators: []model.Simulator{{Runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", RuntimeBuild: "24A434", DeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"}}}
+	registry, err := profiles.New(nil, []model.Template{template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("1", 64)
+	org := principal(token, "org", "themartianapp/*", "jobs:submit", "jobs:read")
+	if err := f.db.ReplacePrincipals(context.Background(), []controllerconfig.Principal{f.owner, org}); err != nil {
+		t.Fatal(err)
+	}
+	f.options.Profiles = registry
+	h, err := New(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := func(only string) string {
+		return `{"repo":"themartianapp/herdrup","sha":"` + strings.Repeat("a", 40) + `","kind":"simulator_ui_test","profile":"` + template.ID + `","xcode":{"version":"27.0","build":"27A100"},"shard":"smoke","only":` + only + `}`
+	}
+	for i, only := range []string{`[]`, `[""]`, `["HerdrUITests"]`, `["HerdrUITests/A","HerdrUITests/A"]`, `"HerdrUITests/A"`} {
+		if w := perform(h, "POST", "/v1/jobs", token, "refused-"+string(rune('a'+i)), body(only)); w.Code != 400 {
+			t.Fatalf("only %s: %d %s", only, w.Code, w.Body.String())
+		}
+	}
+	w := perform(h, "POST", "/v1/jobs", token, "only", body(`["HerdrUITests/ChatTests","HerdrUITests/PairingLinkTests/testX"]`))
+	if w.Code != 202 && w.Code != 201 && w.Code != 200 {
+		t.Fatalf("submit: %d %s", w.Code, w.Body.String())
+	}
+	id, _ := decodeView(t, w.Body.Bytes())["id"].(string)
+	// A key already used without a list does not replay for an empty one.
+	shard := strings.Replace(body("null"), `,"only":null`, "", 1)
+	if w := perform(h, "POST", "/v1/jobs", token, "shard", shard); w.Code >= 300 {
+		t.Fatalf("shard: %d %s", w.Code, w.Body.String())
+	}
+	if w := perform(h, "POST", "/v1/jobs", token, "shard", body(`[]`)); w.Code != 400 {
+		t.Fatalf("empty only on a used key: %d %s", w.Code, w.Body.String())
+	}
+	w = perform(h, "GET", "/v1/jobs/"+id, token, "", "")
+	requested, _ := decodeView(t, w.Body.Bytes())["requested"].(map[string]any)
+	if only, _ := requested["only"].([]any); w.Code != 200 || len(only) != 2 || only[0] != "HerdrUITests/ChatTests" || only[1] != "HerdrUITests/PairingLinkTests/testX" {
+		t.Fatalf("job view: %d %s", w.Code, w.Body.String())
+	}
+	if w := perform(h, "GET", "/v1/capabilities", token, "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"job_only"`) {
+		t.Fatalf("capabilities: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestSubmitTestTemplateJobPinsSimulatorAndShard(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
@@ -127,6 +178,7 @@ func TestSubmitTestTemplateJobPinsSimulatorAndShard(t *testing.T) {
 	for name, changed := range map[string]model.Request{
 		"shard":     viaJSON[model.Request](t, request, func(m map[string]any) { m["shard"] = "iphone-chrome" }),
 		"simulator": viaJSON[model.Request](t, request, func(m map[string]any) { m["simulator"] = iPad }),
+		"test list": viaJSON[model.Request](t, request, func(m map[string]any) { m["only"] = []string{"HerdrUITests/ChatTests"} }),
 	} {
 		if _, _, err := Submit(ctx, f.db, registry, nil, org, "shard-1", changed, testTime); !errors.Is(err, store.ErrConflict) {
 			t.Fatalf("replay with another %s: %v", name, err)
@@ -150,8 +202,13 @@ func TestSubmitTestTemplateJobPinsSimulatorAndShard(t *testing.T) {
 		"unlisted simulator": func(request, profile, _ map[string]any) {
 			request["simulator"], profile["simulator"] = unlisted, unlisted
 		},
-		"no shard":       func(request, profile, _ map[string]any) { delete(request, "shard"); delete(profile, "shard") },
-		"snapshot shard": func(_, profile, _ map[string]any) { profile["shard"] = "iphone-chrome" },
+		"no shard":                  func(request, profile, _ map[string]any) { delete(request, "shard"); delete(profile, "shard") },
+		"snapshot shard":            func(_, profile, _ map[string]any) { profile["shard"] = "iphone-chrome" },
+		"only outside the snapshot": func(request, _, _ map[string]any) { request["only"] = []string{"HerdrUITests/GramTests"} },
+		"only outside the request":  func(_, profile, _ map[string]any) { profile["only"] = []string{"HerdrUITests/GramTests"} },
+		"malformed only": func(request, profile, _ map[string]any) {
+			request["only"], profile["only"] = []string{"GramTests"}, []string{"GramTests"}
+		},
 		"no simulator":   func(request, profile, _ map[string]any) { delete(request, "simulator"); delete(profile, "simulator") },
 		"required tests": func(_, profile, _ map[string]any) { profile["required_tests"] = []string{"HerdrUITests/GramTests"} },
 		"build with a shard": func(request, profile, template map[string]any) {
