@@ -388,11 +388,7 @@ func (e *Engine) planBundle(work string, b worker.SignableBundle, identity strin
 	if err != nil {
 		return bundlePlan{}, fmt.Errorf("profile %s: %w", app.ProfilePath, err)
 	}
-	decoded, err := decodeProfileCMS(raw)
-	if err != nil {
-		return bundlePlan{}, refusal("profile %s: %v", app.ProfilePath, err)
-	}
-	profile, err := parseProfile(raw, decoded, b.BundleID, app.TeamID, identity, e.options.Now())
+	profile, err := app.profile(raw, b.BundleID, identity, e.options.Now())
 	if err != nil {
 		return bundlePlan{}, refusal("%v", err)
 	}

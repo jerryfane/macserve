@@ -162,6 +162,28 @@ func RecordControllerRebind(s Store, anchorPath, controller, anchorSHA256 string
 	return s.Save(l, loc)
 }
 
+// ReleaseAppRebindLedger is native setup's side of qualify
+// rebind-release-app (qualification.ReleaseAppLedger). The controller stays
+// the same, so the new anchor is recorded like a re-signed controller's: a
+// ControllerRebind with equal digests, which older releases also accept.
+type ReleaseAppRebindLedger struct{ ControllerRebindLedger }
+
+// Check is CheckControllerRebind, and the ledger's installed controller must
+// be the anchored one.
+func (r ReleaseAppRebindLedger) Check(controller string) error {
+	if err := CheckControllerRebind(r.Store); err != nil {
+		return err
+	}
+	l, _, err := r.Store.Load()
+	if err != nil || l == nil {
+		return err
+	}
+	if installed := l.InstalledController(); installed != controller {
+		return fmt.Errorf("the setup ledger records controller %q, not the approved %s; complete its rebind or upgrade first", installed, controller)
+	}
+	return nil
+}
+
 // ControllerRebindLedger is native setup's side of qualify
 // rebind-controller (qualification.RebindLedger): Check before the anchor
 // changes and Record after, both under the activation anchor lock.

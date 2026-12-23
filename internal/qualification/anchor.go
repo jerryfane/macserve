@@ -385,10 +385,5 @@ func ActivationCheck(ctx context.Context) error {
 	if _, err := anchoredConfiguration(); err != nil {
 		return err
 	}
-	mc, err := maintenance.LoadConfig(maintenancePath)
-	if err != nil {
-		return err
-	}
-	_, err = maintenance.Check(ctx, mc)
-	return err
+	return installedHealth(ctx)
 }

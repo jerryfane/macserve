@@ -61,15 +61,21 @@ func LoadConfig(path string) (Config, error) {
 	if !info.Mode().IsRegular() || info.Size() > 1<<20 {
 		return c, errors.New("controller configuration must be a bounded regular file")
 	}
-	d := json.NewDecoder(io.LimitReader(f, (1<<20)+1))
+	return ParseConfig(io.LimitReader(f, (1<<20)+1))
+}
+
+// ParseConfig decodes and validates one strict controller.json document.
+func ParseConfig(r io.Reader) (Config, error) {
+	var c Config
+	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
-	if err = d.Decode(&c); err != nil {
+	if err := d.Decode(&c); err != nil {
 		return c, err
 	}
-	if err = d.Decode(new(any)); err != io.EOF {
+	if err := d.Decode(new(any)); err != io.EOF {
 		return c, errors.New("trailing controller configuration")
 	}
-	if err = c.validate(); err != nil {
+	if err := c.validate(); err != nil {
 		return c, err
 	}
 	return c, nil
