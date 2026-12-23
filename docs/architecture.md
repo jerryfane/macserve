@@ -308,10 +308,14 @@ when exactly one release app was added and nothing else changed. The new files a
 repository in `release-scope.json`, its app (and only extensions named `APP.*`) in `signer-policy.json`, and at most
 its own repository pin in `controller.json`. `DIR` is root-protected and holds the approved bytes of those three files
 under the same names; their digests must be the approved ones. The app must use an approved archive template and an
-Apple team and certificate already in the policy, and its provisioning profiles must be installed under
-`signer-profiles/` and be ones the signer accepts. Another app, a removed or changed app, team, certificate, setting,
-file or binary, an unprotected file, or an approval that is not valid now is refused, and nothing is written. One
-approval takes at most 64 such rebinds.
+Apple team and certificate already in the policy, and its provisioning profiles must be installed directly in
+`signer-profiles/` (under any file name) and be ones the signer accepts. Another app, a removed or changed app, team,
+certificate, setting, file or binary, an unprotected file, or an approval that is not valid now is refused, and
+nothing is written.
+
+**What this grants.** The signer does not tie apps to repositories. Once added, the repository may have any app in
+`signer-policy.json` signed, not only the one named by `--bundle-id`. A full owner approval has the same effect. Add
+only a repository you trust with every app in that file.
 
 The anchor keeps its schema; only the digests of those files change. The replaced anchor
 (`<old digest>.anchor`) and a record of the change (`<new digest>.json`) are kept in

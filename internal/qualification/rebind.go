@@ -63,7 +63,7 @@ func rebindLocked(from, to string, ledger RebindLedger, check func() error) (Reb
 	if err := ledger.Check(); err != nil {
 		return RebindResult{}, err
 	}
-	a, anchorRaw, err := loadAnchorBytes()
+	a, anchorRaw, err := loadAnchorBytes(protectedRead)
 	if err != nil {
 		return RebindResult{}, err
 	}

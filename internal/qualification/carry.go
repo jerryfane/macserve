@@ -163,7 +163,7 @@ func carryChanges(anchored, now map[string]string) error {
 // bindings when the live configuration differs from the anchor only in
 // the installed binaries.
 func carryableConfiguration() (ActivationAnchor, []byte, map[string]string, error) {
-	a, raw, err := loadAnchorBytes()
+	a, raw, err := loadAnchorBytes(protectedRead)
 	if err != nil {
 		return a, nil, nil, err
 	}

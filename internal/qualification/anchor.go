@@ -209,18 +209,18 @@ func releaseBinaries(installed CarryBinaries) (CarryBinaries, error) {
 }
 
 func loadAnchor() (ActivationAnchor, error) {
-	a, _, err := loadAnchorBytes()
+	a, _, err := loadAnchorBytes(protectedRead)
 	return a, err
 }
 
-func loadAnchorBytes() (ActivationAnchor, []byte, error) {
+func loadAnchorBytes(read func(path string) ([]byte, error)) (ActivationAnchor, []byte, error) {
 	var a ActivationAnchor
-	b, err := protectedRead(anchorPath)
+	b, err := read(anchorPath)
 	if err != nil {
 		return a, nil, fmt.Errorf("activation anchor unavailable (the owner's approve-and-start writes it): %w", err)
 	}
 	if err = decode(b, &a); err != nil {
-		return a, nil, err
+		return a, nil, fmt.Errorf("activation anchor: %w", err)
 	}
 	return a, b, validAnchor(a)
 }
@@ -308,12 +308,12 @@ func validAnchor(a ActivationAnchor) error {
 }
 
 // anchoredConfiguration returns the anchor when every live binding equals it.
-func anchoredConfiguration() (ActivationAnchor, error) {
-	a, err := loadAnchor()
+func anchoredConfiguration(read func(path string) ([]byte, error), bindings func() (map[string]string, error)) (ActivationAnchor, error) {
+	a, _, err := loadAnchorBytes(read)
 	if err != nil {
 		return a, err
 	}
-	now, err := currentBindings()
+	now, err := bindings()
 	if err != nil {
 		return a, err
 	}
@@ -360,7 +360,7 @@ func requalifyAllowed(_ context.Context, c Challenge) error {
 	if !c.Requalify {
 		return errors.New("reapprove needs a requalify sitting (begin --requalify)")
 	}
-	a, err := anchoredConfiguration()
+	a, err := anchoredConfiguration(protectedRead, currentBindings)
 	if err != nil {
 		return err
 	}
@@ -382,8 +382,12 @@ func ActivationCheck(ctx context.Context) error {
 	if err := rootOnly(); err != nil {
 		return err
 	}
-	if _, err := anchoredConfiguration(); err != nil {
+	return activationCheck(protectedRead, currentBindings, func() error { return installedHealth(ctx) })
+}
+
+func activationCheck(read func(path string) ([]byte, error), bindings func() (map[string]string, error), health func() error) error {
+	if _, err := anchoredConfiguration(read, bindings); err != nil {
 		return err
 	}
-	return installedHealth(ctx)
+	return health()
 }

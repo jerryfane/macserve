@@ -102,8 +102,11 @@ rebind-release-app --repository OWNER/NAME --bundle-id APP --before DIR
   only by that repository in the release scope, that app (and its APP.*
   extensions) in the signer policy and at most its repository pin in
   controller.json. Its template, toolchain, owner, Apple team and certificate
-  must already be approved, its provisioning profiles valid, and the installed
-  qualification valid now; anything else refuses before a write. Saves the old
+  must already be approved, its provisioning profiles valid (any file name,
+  directly in signer-profiles), and the installed qualification valid now;
+  anything else refuses before a write. The signer does not tie apps to
+  repositories: once added, the repository may have ANY app in
+  signer-policy.json signed, not only APP. Saves the old
   anchor and a record in var/qualification/release-app-rebinds, rebinds only
   the changed files, records the anchor in the setup ledger if there is one and
   runs activation-check. Prints one JSON line {"result":"rebound" or

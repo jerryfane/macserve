@@ -24,8 +24,6 @@ import (
 )
 
 const (
-	// releaseAppCap bounds the release apps added since the owner's approval.
-	releaseAppCap = 64
 	// releaseAppDir holds one record per release-app rebind and the anchor
 	// it replaced. It is outside the config directory, whose every file is
 	// an anchor binding, and outside the anchor, whose format older
@@ -115,6 +113,8 @@ type releaseAppHost struct {
 // must equal the anchor. Only the anchor's digests of those files change, so
 // its format does not. Everything is checked, live health included, before
 // anything is written; re-running after an interruption completes the rebind.
+// The signer does not tie apps to repositories, so the added repository may
+// have any app in the signer policy signed, as after a full approval.
 func RebindReleaseApp(ctx context.Context, o ReleaseAppOptions, ledger ReleaseAppLedger) (ReleaseAppResult, error) {
 	if err := rootOnly(); err != nil {
 		return ReleaseAppResult{}, err
@@ -175,15 +175,8 @@ func (h releaseAppHost) rebind(o ReleaseAppOptions, ledger ReleaseAppLedger) (Re
 	if o.Repository == "" || o.BundleID == "" || !cleanPath(o.Before) {
 		return refuse(errors.New("a repository, a bundle ID and a clean absolute directory with the previous files are required"))
 	}
-	anchorRaw, err := h.read(anchorPath)
+	a, anchorRaw, err := loadAnchorBytes(h.read)
 	if err != nil {
-		return refuse(fmt.Errorf("activation anchor unavailable (the owner's approve-and-start writes it): %w", err))
-	}
-	var a ActivationAnchor
-	if err := decode(anchorRaw, &a); err != nil {
-		return refuse(fmt.Errorf("activation anchor: %w", err))
-	}
-	if err := validAnchor(a); err != nil {
 		return refuse(err)
 	}
 	if a.Schema != anchorSchema || a.Release == nil {
@@ -205,13 +198,13 @@ func (h releaseAppHost) rebind(o ReleaseAppOptions, ledger ReleaseAppLedger) (Re
 			return refuse(fmt.Errorf("previous %s: %w", filepath.Base(path), err))
 		}
 	}
-	records, err := h.records(a)
-	if err != nil {
-		return refuse(err)
-	}
 	anchorSHA := digest(anchorRaw)
 	changed := bindingChanges(a.Bindings, live)
 	if len(changed) == 0 {
+		records, err := h.records(a)
+		if err != nil {
+			return refuse(err)
+		}
 		for name, r := range records {
 			if !r.committed(a, o, before) {
 				continue
@@ -283,15 +276,10 @@ func (h releaseAppHost) rebind(o ReleaseAppOptions, ledger ReleaseAppLedger) (Re
 	if err != nil {
 		return refuse(err)
 	}
-	name := record.AnchorAfterSHA256 + ".json"
-	// An interrupted attempt at this same rebind does not count twice.
-	if _, retry := records[name]; !retry && len(records) >= releaseAppCap {
-		return refuse(fmt.Errorf("release app cap reached (%d since the owner's approval); the owner must approve again", releaseAppCap))
-	}
 	if err := h.health(); err != nil {
 		return refuse(fmt.Errorf("the installed qualification is not valid now: %w", err))
 	}
-	result := ReleaseAppResult{Result: "rebound", ReleaseApp: app, AnchorBeforeSHA256: anchorSHA, AnchorSHA256: record.AnchorAfterSHA256, Record: filepath.Join(releaseAppDir, name), PreviousAnchor: previousAnchorPath(anchorSHA)}
+	result := ReleaseAppResult{Result: "rebound", ReleaseApp: app, AnchorBeforeSHA256: anchorSHA, AnchorSHA256: record.AnchorAfterSHA256, Record: filepath.Join(releaseAppDir, record.AnchorAfterSHA256+".json"), PreviousAnchor: previousAnchorPath(anchorSHA)}
 	err = commitAnchor(anchorRaw, nextRaw, func() ([]byte, error) { return h.read(anchorPath) }, func() error {
 		if err := h.makeDir(releaseAppDir); err != nil {
 			return err
@@ -324,28 +312,7 @@ func (h releaseAppHost) finish(result ReleaseAppResult, controllerRelease string
 	if err := ledger.Record(controllerRelease, result.AnchorSHA256); err != nil {
 		return ReleaseAppResult{}, fmt.Errorf("the anchor binds the release app, but recording it failed; re-run the rebind: %w", err)
 	}
-	err := func() error {
-		raw, err := h.read(anchorPath)
-		if err != nil {
-			return err
-		}
-		var a ActivationAnchor
-		if err := decode(raw, &a); err != nil {
-			return err
-		}
-		if err := validAnchor(a); err != nil {
-			return err
-		}
-		live, err := h.bindings()
-		if err != nil {
-			return err
-		}
-		if changed := bindingChanges(a.Bindings, live); len(changed) != 0 {
-			return fmt.Errorf("configuration changed since the rebind: %v", changed)
-		}
-		return h.health()
-	}()
-	if err != nil {
+	if err := activationCheck(h.read, h.bindings, h.health); err != nil {
 		return ReleaseAppResult{}, fmt.Errorf("the anchor binds the release app, but the activation check failed; correct it and re-run the rebind: %w", err)
 	}
 	return result, nil
@@ -486,8 +453,10 @@ func addedReleaseApp(before, after map[string][]byte, registry *profiles.Registr
 		if added.TeamID != app.TeamID {
 			return refuse("%s and %s are of different Apple teams", o.BundleID, id)
 		}
-		if want := deploy.SignerProfilesDir + "/" + id + ".mobileprovision"; added.ProfilePath != want {
-			return refuse("the provisioning profile of %s must be %s", id, want)
+		// Any name: CheckProfile binds the file's content to the bundle,
+		// team and certificate. Validate requires a clean path.
+		if filepath.Dir(added.ProfilePath) != deploy.SignerProfilesDir {
+			return refuse("the provisioning profile of %s must be directly in %s, not %s", id, deploy.SignerProfilesDir, added.ProfilePath)
 		}
 	}
 	// Apple compares bundle IDs without case. An ID inside an approved app

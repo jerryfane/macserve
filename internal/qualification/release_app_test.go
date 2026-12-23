@@ -58,6 +58,7 @@ type appWorld struct {
 	crash     string
 	healthErr error
 	onHealth  func()
+	onScan    func(map[string]string) // edits what a binding scan reports
 	recorded  []string
 	checkErr  error
 	recordErr error
@@ -198,6 +199,9 @@ func (w *appWorld) host() releaseAppHost {
 					}
 					out[dir+"/"+name] = digest(b)
 				}
+			}
+			if w.onScan != nil {
+				w.onScan(out)
 			}
 			return out, nil
 		},
@@ -349,6 +353,12 @@ func TestRebindReleaseAppAccepts(t *testing.T) {
 		bundles []string
 	}{
 		"owner form": {func(w *appWorld) { w.addApp() }, []string{deploy.ReleaseScopePath, deploy.SignerPolicyPath}, []string{newBundle}},
+		"profile under another name": {func(w *appWorld) {
+			w.addApp()
+			a := appPolicy("example", appTeam)
+			w.write(a.ProfilePath, newBundle)
+			w.policy(func(p *signer.Policy) { p.Apps[newBundle] = a })
+		}, []string{deploy.ReleaseScopePath, deploy.SignerPolicyPath}, []string{newBundle}},
 		"pinned, extensions, Flutter": {func(w *appWorld) {
 			w.addApp()
 			w.addPin()
@@ -558,7 +568,9 @@ func TestRebindReleaseAppRefusesInvalidAppOrApproval(t *testing.T) {
 		"Flutter pin":             {entry(func(e *keyholder.ReleaseEntry) { p := appPin; e.Flutter = &p }), "differs from the approved template"},
 		"duplicate repo ID":       {entry(func(e *keyholder.ReleaseEntry) { e.RepositoryID = 11 }), "unique numeric ID"},
 		"new team without cert":   {app(newBundle, func(a *signer.AppPolicy) { a.TeamID = "CCCCCCCCCC" }), "no identity"},
-		"foreign profile path":    {app(newBundle, func(a *signer.AppPolicy) { a.ProfilePath = "/tmp/x.mobileprovision" }), "must be"},
+		"foreign profile path":    {app(newBundle, func(a *signer.AppPolicy) { a.ProfilePath = "/tmp/x.mobileprovision" }), "must be directly in"},
+		"nested profile path":     {app(newBundle, func(a *signer.AppPolicy) { a.ProfilePath = deploy.SignerProfilesDir + "/x/y.mobileprovision" }), "must be directly in"},
+		"unclean profile path":    {app(newBundle, func(a *signer.AppPolicy) { a.ProfilePath = deploy.SignerProfilesDir + "/../x.mobileprovision" }), "signer policy: app"},
 		"extension of other team": {app(newBundle+".widgets", func(a *signer.AppPolicy) { a.TeamID = otherTeam }), "different Apple teams"},
 		"unapproved template":     {anchor(func(a *ActivationAnchor) { a.Parameters.Profiles = map[string]string{} }), "not the approved one"},
 		"old anchor schema":       {anchor(func(a *ActivationAnchor) { a.Schema, a.Release = singleBinarySchema, nil }), "predates"},
@@ -652,35 +664,17 @@ func TestRebindReleaseAppNeedsPinWithoutOwner(t *testing.T) {
 	}
 }
 
-// The cap counts the rebinds of this approval only, and an interrupted
-// attempt at the same rebind once.
-func TestRebindReleaseAppCap(t *testing.T) {
-	w := newAppWorld(t)
-	w.addApp()
-	var a ActivationAnchor
-	if err := decode(w.anchor, &a); err != nil {
-		t.Fatal(err)
-	}
-	record := func(i int, approved time.Time) {
-		d := digest([]byte(fmt.Sprint(i, approved)))
-		w.write(releaseAppDir+"/"+d+".json", ReleaseAppRecord{Schema: releaseAppSchema, Session: a.Session, ApprovedAt: approved, AnchorAfterSHA256: d})
-	}
-	record(0, a.ApprovedAt.Add(-time.Hour))
-	for i := range releaseAppCap {
-		record(i, a.ApprovedAt)
-	}
-	if _, err := w.rebind(); err == nil || !strings.Contains(err.Error(), "cap reached") {
-		t.Fatalf("got %v", err)
-	}
-	record(1, a.ApprovedAt.Add(-time.Hour))
-	if err := os.Remove(w.path(releaseAppDir + "/" + digest([]byte(fmt.Sprint(0, a.ApprovedAt))) + ".json")); err != nil {
-		t.Fatal(err)
-	}
-	w.crash = "after record"
-	w.dies(t)
-	w.crash = ""
-	if _, err := w.rebind(); err != nil {
-		t.Fatalf("retry at the cap: %v", err)
+// The digest to be bound comes from the binding scan, the validated bytes
+// from a read. When they differ, even if every scan agrees, nothing vouches
+// for the scanned file and the rebind must refuse.
+func TestRebindReleaseAppBindsOnlyValidatedBytes(t *testing.T) {
+	for _, path := range releaseAppPaths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			w := newAppWorld(t)
+			w.addApp()
+			w.onScan = func(live map[string]string) { live[path] = digest([]byte("other content")) }
+			w.refused(t, path+" changed while it was read")
+		})
 	}
 }
 
@@ -778,7 +772,14 @@ func TestRebindReleaseAppLateFailures(t *testing.T) {
 	if _, err := w.host().rebind(o, w); err == nil || !strings.Contains(err.Error(), "no release app was added") {
 		t.Fatalf("got %v", err)
 	}
+	scope := w.read(beforeDir + "/release-scope.json")
 	w.writeRaw(beforeDir+"/release-scope.json", []byte("{}"))
+	if _, err := w.rebind(); err == nil || !strings.Contains(err.Error(), "no release app was added") {
+		t.Fatalf("got %v", err)
+	}
+	// Nor for a later approval of the same configuration.
+	w.writeRaw(beforeDir+"/release-scope.json", scope)
+	edit(w, anchorPath, func(a *ActivationAnchor) { a.ApprovedAt = a.ApprovedAt.Add(time.Second) })
 	if _, err := w.rebind(); err == nil || !strings.Contains(err.Error(), "no release app was added") {
 		t.Fatalf("got %v", err)
 	}
