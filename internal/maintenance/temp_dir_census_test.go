@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/jerryfane/macserve/internal/worker"
 )
@@ -106,5 +109,25 @@ func TestInspectCensusFailsClosedWhenJobTempDirUnresolved(t *testing.T) {
 	}
 	if censusCalled {
 		t.Fatal("census ran despite unresolved jobTempDir")
+	}
+}
+
+// Apple's ibtoold leaves its error pipe in the job account's temp dir
+// (Studio, 2026-12-23: every probe and qualification of v0.1.87 was refused).
+// The census must neither refuse it nor open it, which would block.
+func TestMutableAccountingAcceptsNamedPipe(t *testing.T) {
+	root := censusFixtureDir(t)
+	censusFixtureFile(t, filepath.Join(root, "file"), 4096)
+	if err := unix.Mkfifo(filepath.Join(root, "ib8x0RAg-IBTOOLD-ERROR.YtaokqCVPW"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	total, _, err := accountBytes(ctx, []string{root}, root, uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total < 4096 {
+		t.Fatalf("total = %d, want at least the regular file", total)
 	}
 }
