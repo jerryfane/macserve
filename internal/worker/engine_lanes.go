@@ -91,18 +91,14 @@ func (e *Engine) changedLocked() {
 }
 
 // enter admits job into a lane. solo reports that no other job runs, so the
-// job holds the whole account until releaseAccount. It waits while another
-// job holds the account for a full-account step.
+// job holds the whole account until releaseAccount. It waits while Recover
+// works or another job holds the account for a full-account step.
 func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error) {
 	for {
 		e.mu.Lock()
 		if e.closed {
 			e.mu.Unlock()
 			return false, ErrClosed
-		}
-		if e.recovering {
-			e.mu.Unlock()
-			return false, ErrBusy
 		}
 		if _, dup := e.running[job.ID]; dup {
 			e.mu.Unlock()
@@ -114,7 +110,8 @@ func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error
 				return false, ErrBusy
 			}
 		} else {
-			if e.drain != "" {
+			// A Recover in progress may end the drain.
+			if e.drain != "" && !e.recovering {
 				reason := e.drain
 				e.mu.Unlock()
 				return false, fmt.Errorf("%w: %s", ErrDrain, reason)
@@ -131,7 +128,7 @@ func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error
 				return false, ErrBusy
 			}
 		}
-		if e.accountHeld == "" {
+		if e.accountHeld == "" && !e.recovering {
 			solo = len(e.running) == 0
 			e.running[job.ID] = &laneEntry{start: e.options.Now(), exclusive: job.Exclusive(), script: job.Profile.Concurrent()}
 			if solo && e.laneMode() {

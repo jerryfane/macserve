@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,19 @@ func tempDirFixture(t *testing.T) (base, raw, realDir string) {
 		t.Fatal(err)
 	}
 	return base, raw, realDir
+}
+
+func sweepDeletingDirs(ctx context.Context, base, rawTempDir string, owner uint32, now time.Time) error {
+	canonical, err := canonicalJobTempDir(rawTempDir)
+	if err != nil {
+		return err
+	}
+	dir, baseStat, err := openJobTempDir(base, canonical, owner)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return sweepDeletingDir(ctx, dir, baseStat, owner, now, false)
 }
 
 func TestCleanupSweepsStaleDeletingDirs(t *testing.T) {
@@ -248,6 +263,133 @@ func TestRecoverContinuesAnIdleSweepCutShort(t *testing.T) {
 	}
 	for _, dir := range stale {
 		requireEntry(t, dir, false)
+	}
+}
+
+// cutMidTree makes Recover's sweep end inside the stale tree dir, after one of
+// its two subdirectories is gone and the other partly removed; atCut runs then.
+func cutMidTree(t *testing.T, engine *Engine, dir string, mtime time.Time, atCut func()) {
+	t.Helper()
+	for _, name := range []string{"a/n0", "a/n1", "b/n0", "b/n1"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(dir, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	saved := lstatAt
+	defer func() { lstatAt = saved }()
+	files := 0
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if name == "n0" || name == "n1" {
+			if files++; files == 3 {
+				atCut()
+				cancel()
+			}
+		}
+		return saved(fd, name, st, flags)
+	}
+	_ = engine.Recover(ctx)
+	if files != 3 {
+		t.Fatalf("sweep saw %d files, want a cut at the third", files)
+	}
+}
+
+func TestRecoverContinuesATreeCutShort(t *testing.T) {
+	// The kernel stamps the removals, so the engine's clock must be real.
+	now := time.Now()
+	engine, tempDir, _ := idleSweepFixture(t, &fakeRunner{}, &now)
+	dir := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+	cutMidTree(t, engine, dir, now.Add(-2*time.Hour), func() {})
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 1 {
+		t.Fatalf("after the cut: %v %v, want one subdirectory", left, err)
+	}
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, dir, false)
+}
+
+// The old mtime goes back to the directory the sweep opened, never to a fresh
+// one that took its name meanwhile.
+func TestRecoverKeepsAFreshDirThatReplacedACutTree(t *testing.T) {
+	now := time.Now()
+	engine, tempDir, _ := idleSweepFixture(t, &fakeRunner{}, &now)
+	dir := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+	cutMidTree(t, engine, dir, now.Add(-2*time.Hour), func() {
+		if err := os.Rename(dir, filepath.Join(tempDir, "moved")); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, dir, true)
+}
+
+func TestRecoverDoesNotSweepBeforeRecoveryIsProven(t *testing.T) {
+	for name, record := range map[string]struct{ path, data string }{
+		"quarantined":          {quarantineRecord, `{"quarantined":true}`},
+		"unresolved simulator": {"manifests/job-left.json", `{"job_id":"job-left","developer_dir":"/Developer","device_udid":"11111111-2222-3333-4444-555555555555"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+			runner := &fakeRunner{hook: func(_ context.Context, c Command, _, _ io.Writer) (bool, ProcessResult, error) {
+				return slices.Contains(c.Args, "simctl"), ProcessResult{ExitCode: 1, CleanupOK: true}, errors.New("simulator service unavailable")
+			}}
+			engine, tempDir, _ := idleSweepFixture(t, runner, &now)
+			stale := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+			agedDir(t, stale, now.Add(-2*time.Hour))
+			if err := engine.root.WriteFile(record.path, []byte(record.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.Recover(context.Background()); err == nil {
+				t.Fatal("Recover succeeded before the record was resolved")
+			}
+			requireEntry(t, stale, true)
+
+			// Once resolved, the same Recover sweeps.
+			for _, path := range []string{record.path, quarantineRecord} {
+				if err := engine.root.Remove(path); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+			if err := engine.Recover(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			requireEntry(t, stale, false)
+		})
+	}
+}
+
+// Refused entries stay, so an idle host logs them again at every sweep.
+func TestRecoverLogsFirstRefusalsAndCount(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	engine, tempDir, logs := idleSweepFixture(t, &fakeRunner{}, &now)
+	for i := range 50 {
+		if err := os.WriteFile(filepath.Join(tempDir, fmt.Sprintf("ib%d-IBTOOLD-ERROR.AAAAAAAAAA", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*logs) != 1 {
+		t.Fatalf("logs = %v", *logs)
+	}
+	if got := strings.Count((*logs)[0], "refusing unexpected file type"); got != contaminationEntries || !strings.Contains((*logs)[0], "+42 more") {
+		t.Fatalf("log names %d refusals, want %d and a count of the rest: %s", got, contaminationEntries, (*logs)[0])
 	}
 }
 

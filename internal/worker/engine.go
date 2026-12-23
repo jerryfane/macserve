@@ -76,7 +76,7 @@ type Engine struct {
 	accountHeld string
 	changed     chan struct{}
 	// enterWaiting, when set (tests only), is called each time enter
-	// waits for another job's hold on the whole account to end.
+	// waits for Recover or another job's hold on the whole account to end.
 	enterWaiting func(jobID string)
 	recovering   bool
 	drain        string
