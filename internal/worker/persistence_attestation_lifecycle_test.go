@@ -320,6 +320,30 @@ func TestVerifyHotPersistenceSharesReadLockAndBlocksOnWriter(t *testing.T) {
 	}
 }
 
+// admissionReader opens the attestation lock as another lane's admission
+// does. hold takes it shared and releases it two seconds later; the test does
+// not end, nor the file close, before that release.
+func admissionReader(t *testing.T, options Options) (hold func()) {
+	t.Helper()
+	reader, err := os.OpenFile(filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock"), os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	fd := int(reader.Fd())
+	return func() {
+		if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		released := make(chan struct{})
+		time.AfterFunc(2*time.Second, func() {
+			defer close(released)
+			syscall.Flock(fd, syscall.LOCK_UN)
+		})
+		t.Cleanup(func() { <-released })
+	}
+}
+
 // #283 review (F2): hot admissions hold the shared lock for up to a bracket
 // (hotInspectionShare) and several lanes overlap after a drain pause lifts;
 // a revocation that waited only 1s for the exclusive lock failed behind them
@@ -327,17 +351,7 @@ func TestVerifyHotPersistenceSharesReadLockAndBlocksOnWriter(t *testing.T) {
 func TestRevocationWaitsOutOverlappingAdmissionReaders(t *testing.T) {
 	options, expected := attestationFixture(t)
 	attestFixture(t, options, expected, false)
-	lockPath := filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock")
-	reader, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	if err := syscall.Flock(int(reader.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		t.Fatal(err)
-	}
-	released := time.AfterFunc(2*time.Second, func() { syscall.Flock(int(reader.Fd()), syscall.LOCK_UN) })
-	defer released.Stop()
+	admissionReader(t, options)()
 	if err := revokePersistenceAttestation(options, ErrContamination); err != nil {
 		t.Fatalf("revocation failed behind an admission reader: %v", err)
 	}
@@ -353,17 +367,9 @@ func TestRevocationWaitsOutOverlappingAdmissionReaders(t *testing.T) {
 func TestHotContaminationRevokeWaitsOutAdmissionReaders(t *testing.T) {
 	options, expected := attestationFixture(t)
 	attestFixture(t, options, expected, false)
-	lockPath := filepath.Join(filepath.Dir(options.PersistencePath), persistenceAttestationFile+".lock")
-	reader, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	err = verifyHotPersistence(context.Background(), options, func(context.Context, Options, PersistenceManifest) error {
-		if err := syscall.Flock(int(reader.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-			t.Fatal(err)
-		}
-		time.AfterFunc(2*time.Second, func() { syscall.Flock(int(reader.Fd()), syscall.LOCK_UN) })
+	hold := admissionReader(t, options)
+	err := verifyHotPersistence(context.Background(), options, func(context.Context, Options, PersistenceManifest) error {
+		hold()
 		return ErrContamination
 	})
 	if !errors.Is(err, ErrContamination) {

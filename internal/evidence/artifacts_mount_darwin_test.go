@@ -12,6 +12,31 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 )
 
+// detachImage detaches the image at mountPoint. A volume just written to can
+// stay busy for a moment (exit 16, Spotlight or fseventsd), even for -force,
+// so it retries, plainly at first and then with -force.
+func detachImage(t *testing.T, mountPoint string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	const plain, attempts = 3, 8
+	for attempt := 1; ; attempt++ {
+		args := []string{"detach", "-quiet", mountPoint}
+		if attempt > plain {
+			args = append(args, "-force")
+		}
+		out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).CombinedOutput()
+		if err == nil {
+			return
+		}
+		if attempt == attempts || ctx.Err() != nil {
+			t.Errorf("hdiutil detach failed %d times: %v %s", attempt, err, out)
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // Artifact collection never collects from or descends a mount point beneath
 // the artifact root: any user can attach an image at a directory it owns.
 func TestCollectRefusesRealMount(t *testing.T) {
@@ -29,13 +54,7 @@ func TestCollectRefusesRealMount(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", mountPoint, image).CombinedOutput(); err != nil {
 		t.Skipf("hdiutil attach unavailable: %v %s", err, out)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", "-quiet", "-force", mountPoint).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach: %v %s", err, out)
-		}
-	})
+	t.Cleanup(func() { detachImage(t, mountPoint) })
 	if err := os.WriteFile(filepath.Join(mountPoint, "build.txt"), []byte("mounted"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -60,13 +79,7 @@ func TestCollectRefusesRealMountAtRoot(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", root, image).CombinedOutput(); err != nil {
 		t.Skipf("hdiutil attach unavailable: %v %s", err, out)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", "-quiet", "-force", root).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach: %v %s", err, out)
-		}
-	})
+	t.Cleanup(func() { detachImage(t, root) })
 	if err := os.WriteFile(filepath.Join(root, "build.txt"), []byte("mounted"), 0600); err != nil {
 		t.Fatal(err)
 	}
