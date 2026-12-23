@@ -25,20 +25,20 @@ import (
 // (cleanup_ok, idle verdict not_required: nothing of it ran and the engine
 // does not drain, #148). Recover records whether a job still executed.
 type holdWorld struct {
-	t          *testing.T
-	mu         sync.Mutex
-	queue      []string
-	deadlines  map[string]time.Time
-	events     []string
-	epochs     []string
-	complete   map[string]worker.Result
-	refused    map[string]protocol.AdmissionRefusal
+	t                  *testing.T
+	mu                 sync.Mutex
+	queue              []string
+	deadlines          map[string]time.Time
+	events             []string
+	epochs             []string
+	complete           map[string]worker.Result
+	refused            map[string]protocol.AdmissionRefusal
 	stalled            map[string]bool
 	infraRetry         map[string]model.InfraRetry
 	peakWorkspaceBytes map[string]int64
 	gates              map[string]chan struct{}
-	started    chan string
-	live       int
+	started            chan string
+	live               int
 	// recoverErr is the verdict of the first Recover after a hold.
 	recoverErr error
 	held       bool
