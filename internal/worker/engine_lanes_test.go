@@ -264,6 +264,46 @@ func TestLaneResidueDrainsUntilIdleQuiesce(t *testing.T) {
 	}
 }
 
+// A lane whose source transfer failed calls Recover while the client may have
+// leased another job: that job waits for the sweep instead of failing.
+func TestJobWaitsWhileRecoverSweeps(t *testing.T) {
+	runner := newLaneFake()
+	engine := laneEngine(t, runner, 2)
+	source, data := sourceFixture(t)
+	sweeping, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	engine.jobTempDir = func(context.Context) (string, error) {
+		once.Do(func() { close(sweeping) })
+		<-release
+		return "", errors.New("no temp dir")
+	}
+	engine.sweepLog = func(string, ...any) {}
+	waiting := make(chan struct{})
+	var waited sync.Once
+	engine.enterWaiting = func(string) { waited.Do(func() { close(waiting) }) }
+	recovered := make(chan error, 1)
+	go func() { recovered <- engine.Recover(context.Background()) }()
+	<-sweeping
+	b := runLane(engine, fixtureLaneJob(t, "job-b", model.Build), source, data)
+	select {
+	case <-waiting:
+	case early := <-b:
+		close(release)
+		<-recovered
+		t.Fatalf("job ended during the sweep: %+v %v", early.result, early.err)
+	case <-time.After(30 * time.Second):
+		close(release)
+		t.Fatal("job-b never waited for Recover")
+	}
+	close(release)
+	if err := <-recovered; err != nil {
+		t.Fatal(err)
+	}
+	if got := <-b; got.err != nil || got.result.State != model.Succeeded || !got.result.CleanupOK {
+		t.Fatalf("job after the sweep: %+v %v", got.result, got.err)
+	}
+}
+
 // #214: a job waiting in enter while another job finalizing alone holds the
 // whole account is refused when that job's cleanup fails and drains the
 // worker. Nothing of it ran, so it is refused (cleanup_ok, idle verdict

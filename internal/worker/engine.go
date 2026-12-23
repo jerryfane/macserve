@@ -76,7 +76,7 @@ type Engine struct {
 	accountHeld string
 	changed     chan struct{}
 	// enterWaiting, when set (tests only), is called each time enter
-	// waits for another job's hold on the whole account to end.
+	// waits for Recover or another job's hold on the whole account to end.
 	enterWaiting func(jobID string)
 	recovering   bool
 	drain        string
@@ -102,6 +102,9 @@ type Engine struct {
 	// sweepMu avoids concurrent sweeps racing on the same Deleting-* entries
 	// when multiple lanes finish together.
 	sweepMu sync.Mutex
+	// nextIdleSweep is when Recover next sweeps the job temp dir (sweepIdle);
+	// only Recover, which never runs twice at once, uses it.
+	nextIdleSweep time.Time
 	// jobTempDir resolves the job account's DARWIN_USER_TEMP_DIR; nil uses
 	// getconf for nativeRunner and skips the sweep for fake test runners.
 	jobTempDir func(context.Context) (string, error)
@@ -452,7 +455,8 @@ func (e *Engine) registryNames() ([]string, error) {
 // and refuses, signalling nothing of that snapshot, when anything else is
 // unattributed; once it settles, admission is checked once more, and a
 // refused cleanup keeps the admission's refusal. Passing admission ends a
-// drain.
+// drain. Before the admission check, and whatever its verdict, it sweeps the
+// job temp dir when that is due (sweepIdle).
 func (e *Engine) Recover(ctx context.Context) error {
 	e.mu.Lock()
 	if e.closed {
@@ -483,6 +487,7 @@ func (e *Engine) Recover(ctx context.Context) error {
 	if err := e.recoverOwned(ctx, false); err != nil {
 		return err
 	}
+	e.sweepIdle(ctx)
 	if err := e.admission(ctx); err != nil {
 		cleaner, ok := e.options.Runner.(interface{ QuiesceIdleAgents(context.Context) error })
 		if idle || !ok || !errors.Is(err, errRelaunchUnverified) {

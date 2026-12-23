@@ -256,6 +256,14 @@ directory under `/private/var/folders` with no symlinks, removed descriptor-rela
 at every depth without following symlinks, and bounded per entry by a 15 s budget so a large tree leaves any
 remaining entries for a later sweep) so deferred deletions left behind when `CoreSimulatorService` is torn
 down cannot accumulate; sweep failures are logged to worker stderr and do not fail the job.
+The worker runs the same sweep while no job runs: at its start and then every 10 minutes, before the admission
+check and whatever its verdict. So a host whose leftovers exceed the maintenance census bound of 1,000,000
+entries, and which therefore gets no job, recovers without an administrator. An idle sweep cut off by its 15 s
+budget continues at the next poll. It does not run while the worker is quarantined or a recorded simulator is
+unresolved. Only the idle sweep also removes what Apple's `ibtoold` leaves in that directory: named pipes and
+empty directories named `<token>-IBTOOLD-ERROR.<token>`, under the same age, owner and filesystem rules. A
+running build can hold such a pipe for longer than an hour, so the post-job sweep, which may run beside another
+job, leaves them alone.
 
 Reset holds the exclusive broker lock, updates the audited baseline, retries owned-resource cleanup
 and clears the marker only after full clean verification. It removes recorded simulator UDIDs; for an

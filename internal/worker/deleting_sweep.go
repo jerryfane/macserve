@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,13 +16,19 @@ import (
 
 const (
 	// staleDeletingAge is the minimum mtime age before a Deleting-<UUID>
-	// directory in the job account's DARWIN_USER_TEMP_DIR is considered
-	// abandoned by a torn-down CoreSimulatorService and eligible for removal.
+	// directory or an ibtoold leftover in the job account's
+	// DARWIN_USER_TEMP_DIR is considered abandoned and eligible for removal.
 	staleDeletingAge = time.Hour
-	// sweepDeletingTimeout bounds one post-job sweep so a large backlog cannot
-	// overrun a job's cleanup window.
+	// sweepDeletingTimeout bounds one sweep so a large backlog cannot overrun
+	// a job's cleanup window or hold up the idle worker's next lease.
 	sweepDeletingTimeout = 15 * time.Second
+	// idleSweepInterval is the time between idle sweeps that finished.
+	idleSweepInterval = 10 * time.Minute
 )
+
+// ibtooldLeftover is the name of the error pipe Apple's ibtoold leaves, for
+// example ib8x0RAg-IBTOOLD-ERROR.YtaokqCVPW.
+var ibtooldLeftover = regexp.MustCompile(`^[0-9A-Za-z_-]+-IBTOOLD-ERROR\.[0-9A-Za-z]+$`)
 
 // isDeletingDeviceDirName reports whether name is CoreSimulatorService's
 // deferred-deletion directory name: "Deleting-" followed by a UUID.
@@ -30,17 +37,34 @@ func isDeletingDeviceDirName(name string) bool {
 	return ok && udidPattern.MatchString(rest)
 }
 
+// sweepIdle sweeps the job account's temp dir from Recover, while no job
+// runs. The post-job sweep alone cannot recover a host whose leftovers exceed
+// the maintenance census bound: health is then not ready and no job runs
+// (#312). A sweep cut short continues at the next Recover; otherwise the next
+// one is due after idleSweepInterval.
+func (e *Engine) sweepIdle(ctx context.Context) {
+	now := e.options.Now()
+	if now.Before(e.nextIdleSweep) {
+		return
+	}
+	if e.sweepStaleDeletingDirs(ctx, true) {
+		e.nextIdleSweep = now.Add(idleSweepInterval)
+	}
+}
+
 // sweepStaleDeletingDirs removes abandoned CoreSimulator Deleting-<UUID>
 // directories older than staleDeletingAge from the job account's
-// DARWIN_USER_TEMP_DIR. Failures are non-fatal and logged to worker stderr.
-func (e *Engine) sweepStaleDeletingDirs(ctx context.Context) {
+// DARWIN_USER_TEMP_DIR, and with idle (no job runs) ibtoold's leftovers too.
+// Failures are non-fatal and logged to worker stderr. It reports false when
+// its time ran out while entries were being removed.
+func (e *Engine) sweepStaleDeletingDirs(ctx context.Context, idle bool) (finished bool) {
 	if e.jobTempDir == nil {
 		if _, native := e.options.Runner.(*nativeRunner); !native {
-			return
+			return true
 		}
 	}
 	if !e.sweepMu.TryLock() {
-		return
+		return true
 	}
 	defer e.sweepMu.Unlock()
 	sweepCtx, cancel := context.WithTimeout(ctx, sweepDeletingTimeout)
@@ -64,52 +88,66 @@ func (e *Engine) sweepStaleDeletingDirs(ctx context.Context) {
 	e.tempDirCache.base = base
 	e.tempDirCache.resolve = resolve
 
+	finished = true
 	dir, baseStat, _, err := e.tempDirCache.open(sweepCtx, owner, gid)
 	if err == nil {
 		defer dir.Close()
-		err = sweepDeletingDir(sweepCtx, dir, baseStat, owner, e.options.Now())
+		err = sweepDeletingDir(sweepCtx, dir, baseStat, owner, e.options.Now(), idle)
+		finished = err == nil || sweepCtx.Err() == nil
 	}
 	if err != nil {
 		logf := e.sweepLog
 		if logf == nil {
 			logf = log.Printf
 		}
-		logf("worker: sweep stale simulator Deleting-* dirs: %v", err)
+		logf("worker: sweep stale job temp dir leftovers: %v", err)
 	}
+	return finished
 }
 
-// sweepDeletingDirs opens and validates the job account's DARWIN_USER_TEMP_DIR
-// and removes stale Deleting-<UUID> direct children on the same filesystem.
-func sweepDeletingDirs(ctx context.Context, base, rawTempDir string, owner uint32, now time.Time) error {
-	canonical, err := canonicalJobTempDir(rawTempDir)
-	if err != nil {
-		return err
+// failureList keeps a sweep's first failures, at most limit, and counts the
+// rest: refused entries stay, so every later sweep would log them all again.
+type failureList struct {
+	limit, more int
+	first       []error
+}
+
+func (l *failureList) add(err error) {
+	if len(l.first) == l.limit {
+		l.more++
+		return
 	}
-	dir, baseStat, err := openJobTempDir(base, canonical, owner)
-	if err != nil {
-		return err
+	l.first = append(l.first, err)
+}
+
+func (l *failureList) err() error {
+	if l.more > 0 {
+		return errors.Join(append(l.first, fmt.Errorf("+%d more", l.more))...)
 	}
-	defer dir.Close()
-	return sweepDeletingDir(ctx, dir, baseStat, owner, now)
+	return errors.Join(l.first...)
 }
 
 // sweepDeletingDir removes direct children of dir named Deleting-<UUID> whose
 // mtime is older than staleDeletingAge, walking descriptor-relatively without
 // following symlinks or crossing filesystems and stopping promptly when ctx
-// expires.
-func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, owner uint32, now time.Time) error {
+// expires. With idle it also removes, by the same rules, ibtooldLeftover named
+// pipes and empty directories. ibtoold is a build child that can keep its pipe
+// for as long as its job runs, longer than staleDeletingAge, so these are
+// removed only while no job runs; they are never opened, which could block.
+func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, owner uint32, now time.Time, idle bool) error {
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return err
 	}
 
-	var failures []error
+	failures := failureList{limit: contaminationEntries}
+	var cut error
 	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			failures = append(failures, err)
+		if cut = ctx.Err(); cut != nil {
 			break
 		}
-		if !isDeletingDeviceDirName(name) {
+		ibtoold := idle && ibtooldLeftover.MatchString(name)
+		if !ibtoold && !isDeletingDeviceDirName(name) {
 			continue
 		}
 		var entry unix.Stat_t
@@ -117,34 +155,49 @@ func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, o
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			failures = append(failures, fmt.Errorf("%s: %w", strconv.Quote(name), err))
+			failures.add(fmt.Errorf("%s: %w", strconv.Quote(name), err))
 			continue
 		}
-		if entry.Mode&unix.S_IFMT != unix.S_IFDIR {
-			failures = append(failures, fmt.Errorf("%s: refusing non-directory entry", strconv.Quote(name)))
+		kind := entry.Mode & unix.S_IFMT
+		if kind != unix.S_IFDIR && !(ibtoold && kind == unix.S_IFIFO) {
+			failures.add(fmt.Errorf("%s: refusing unexpected file type", strconv.Quote(name)))
 			continue
 		}
 		if entry.Dev != baseStat.Dev || entry.Uid != owner {
-			failures = append(failures, fmt.Errorf("%s: foreign ownership or filesystem", strconv.Quote(name)))
+			failures.add(fmt.Errorf("%s: foreign ownership or filesystem", strconv.Quote(name)))
 			continue
 		}
 		if now.Sub(time.Unix(entry.Mtim.Unix())) <= staleDeletingAge {
 			continue
 		}
+		if ibtoold {
+			flags := 0
+			if kind == unix.S_IFDIR {
+				flags = unix.AT_REMOVEDIR
+			}
+			if err := unix.Unlinkat(int(dir.Fd()), name, flags); err != nil && !errors.Is(err, unix.ENOENT) {
+				failures.add(fmt.Errorf("%s: %w", strconv.Quote(name), err))
+			}
+			continue
+		}
 		if err := removeDirSameDevice(ctx, int(dir.Fd()), name, uint64(baseStat.Dev)); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", strconv.Quote(name), err))
+			err = fmt.Errorf("%s: %w", strconv.Quote(name), err)
 			if ctx.Err() != nil {
+				cut = err
 				break
 			}
+			failures.add(err)
 		}
 	}
-	return errors.Join(failures...)
+	return errors.Join(failures.err(), cut)
 }
 
 // removeDirSameDevice recursively removes directory name beneath parentFD
 // using descriptor-relative operations without following symlinks, refusing
 // any entry on a device other than expectedDev at every level, and checking
 // ctx between entries so a single tree cannot overrun the sweep deadline.
+// A directory cut short gets back the mtime it was opened with, which the
+// removals reset, so that the tree stays stale and the next sweep continues it.
 func removeDirSameDevice(ctx context.Context, parentFD int, name string, expectedDev uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -174,10 +227,10 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, expecte
 		return readErr
 	}
 
-	var errs []error
+	failures := failureList{limit: 1}
+	var cut error
 	for _, entryName := range names {
-		if err := ctx.Err(); err != nil {
-			errs = append(errs, err)
+		if cut = ctx.Err(); cut != nil {
 			break
 		}
 		var st unix.Stat_t
@@ -185,34 +238,39 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, expecte
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
+			failures.add(fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
 			continue
 		}
 		if uint64(st.Dev) != expectedDev {
-			errs = append(errs, fmt.Errorf("%s: foreign filesystem", strconv.Quote(entryName)))
+			failures.add(fmt.Errorf("%s: foreign filesystem", strconv.Quote(entryName)))
 			continue
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			if err := removeDirSameDevice(ctx, fd, entryName, expectedDev); err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
+				err = fmt.Errorf("%s: %w", strconv.Quote(entryName), err)
 				if ctx.Err() != nil {
+					cut = err
 					break
 				}
+				failures.add(err)
 			}
 			continue
 		}
 		if err := unix.Unlinkat(fd, entryName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			errs = append(errs, fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
+			failures.add(fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
 		}
 	}
 
+	if cut != nil {
+		times := []unix.Timeval{unix.NsecToTimeval(opened.Atim.Nano()), unix.NsecToTimeval(opened.Mtim.Nano())}
+		if err := unix.Futimes(fd, times); err != nil {
+			cut = errors.Join(cut, fmt.Errorf("restore mtime: %w", err))
+		}
+	}
 	if err := child.Close(); err != nil {
-		errs = append(errs, err)
+		failures.add(err)
 	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(failures.err(), cut); err != nil {
 		return err
 	}
 	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
