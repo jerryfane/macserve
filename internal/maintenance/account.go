@@ -254,7 +254,9 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		if inPool {
 			pool += size
 		}
-		if kind == unix.S_IFREG || kind == unix.S_IFLNK || kind == unix.S_IFSOCK {
+		// Apple's ibtoold leaves named pipes in the job account's temp dir. Like a
+		// socket, a pipe is never opened here and holds no storage beyond its entry.
+		if kind == unix.S_IFREG || kind == unix.S_IFLNK || kind == unix.S_IFSOCK || kind == unix.S_IFIFO {
 			return nil
 		}
 		if kind != unix.S_IFDIR {
