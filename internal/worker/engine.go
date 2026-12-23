@@ -446,7 +446,8 @@ func (e *Engine) registryNames() ([]string, error) {
 }
 
 // Recover retries recorded resources, then verifies admission before a new
-// claim. It runs only while no job runs. After a job ended beside others,
+// claim. It runs only while no job runs, and waits for a Recover already in
+// progress before it does its own. After a job ended beside others,
 // or while draining, it first quiesces the whole job account, as a job's
 // final cleanup does with one lane: a survivor is contamination. Otherwise,
 // an admission that refuses as an unverified relaunch runs the runner's
@@ -458,14 +459,26 @@ func (e *Engine) registryNames() ([]string, error) {
 // drain. Before the admission check, and whatever its verdict, it sweeps the
 // job temp dir when that is due (sweepIdle).
 func (e *Engine) Recover(ctx context.Context) error {
-	e.mu.Lock()
-	if e.closed {
+	for {
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return ErrClosed
+		}
+		if len(e.running) != 0 {
+			e.mu.Unlock()
+			return ErrBusy
+		}
+		if !e.recovering {
+			break
+		}
+		wait := e.changed
 		e.mu.Unlock()
-		return ErrClosed
-	}
-	if len(e.running) != 0 || e.recovering {
-		e.mu.Unlock()
-		return ErrBusy
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait:
+		}
 	}
 	e.recovering = true
 	idle := e.idlePending || e.drain != ""

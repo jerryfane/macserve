@@ -264,11 +264,60 @@ func TestLaneResidueDrainsUntilIdleQuiesce(t *testing.T) {
 	}
 }
 
-// A lane whose source transfer failed calls Recover while the client may have
-// leased another job: that job waits for the sweep instead of failing.
-func TestJobWaitsWhileRecoverSweeps(t *testing.T) {
+// Two lanes whose source transfers failed both call Recover: the second waits
+// for the first and then recovers itself, instead of reporting a busy worker
+// as an unverified cleanup. Its own deadline still ends the wait.
+func TestRecoverWaitsForOverlappingRecover(t *testing.T) {
 	runner := newLaneFake()
 	engine := laneEngine(t, runner, 2)
+	sweeping, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	engine.jobTempDir = func(context.Context) (string, error) {
+		once.Do(func() { close(sweeping) })
+		<-release
+		return "", errors.New("no temp dir")
+	}
+	engine.sweepLog = func(string, ...any) {}
+	recovered := make(chan error, 2)
+	go func() { recovered <- engine.Recover(context.Background()) }()
+	<-sweeping
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := engine.Recover(ended); !errors.Is(err, context.Canceled) {
+		t.Errorf("overlapping Recover past its deadline: %v", err)
+	}
+	go func() { recovered <- engine.Recover(context.Background()) }()
+	close(release)
+	for range 2 {
+		if err := <-recovered; err != nil {
+			t.Errorf("overlapping Recover: %v", err)
+		}
+	}
+	admissions := 0
+	for _, event := range runner.take() {
+		if event == "admission" {
+			admissions++
+		}
+	}
+	if admissions != 2 {
+		t.Errorf("%d admission checks, want one per Recover", admissions)
+	}
+}
+
+// A lane whose source transfer failed calls Recover while the client may have
+// leased another job: that job waits for the sweep instead of failing, also
+// when the worker drains, because that Recover may end the drain.
+func TestJobWaitsWhileRecoverSweeps(t *testing.T) {
+	t.Run("idle", func(t *testing.T) { jobWaitsWhileRecoverSweeps(t, false) })
+	t.Run("draining", func(t *testing.T) { jobWaitsWhileRecoverSweeps(t, true) })
+}
+
+func jobWaitsWhileRecoverSweeps(t *testing.T, draining bool) {
+	runner := newLaneFake()
+	engine := laneEngine(t, runner, 2)
+	if draining {
+		engine.setDrain("test")
+	}
 	source, data := sourceFixture(t)
 	sweeping, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
