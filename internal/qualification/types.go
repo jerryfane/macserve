@@ -298,11 +298,23 @@ func replaceJSON(p string, v any) error {
 }
 func replace(p string, b []byte) error { return replaceMode(p, b, 0600) }
 func replaceMode(p string, b []byte, mode os.FileMode) error {
+	return replaceStaged(filepath.Dir(p), p, b, mode)
+}
+
+// replaceStaged is replaceMode with its temporary file in the protected
+// directory stage, on p's filesystem: a crash then leaves nothing in p's
+// directory, which matters where every file is configuration identity.
+func replaceStaged(stage, p string, b []byte, mode os.FileMode) error {
 	if len(b) > maxArtifact {
 		return errors.New("artifact exceeds 4 MiB")
 	}
 	if e := protectedDirectory(filepath.Dir(p)); e != nil {
 		return e
+	}
+	if stage != filepath.Dir(p) {
+		if e := protectedDirectory(stage); e != nil {
+			return e
+		}
 	}
 	if _, e := os.Lstat(p); e == nil {
 		if _, e = protectedRead(p); e != nil {
@@ -311,7 +323,13 @@ func replaceMode(p string, b []byte, mode os.FileMode) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	f, e := os.CreateTemp(filepath.Dir(p), ".qualification-")
+	return swapFile(stage, p, b, mode)
+}
+
+// swapFile writes b to a new file in stage, syncs it and renames it to p,
+// so p is always either the old file or the complete new one.
+func swapFile(stage, p string, b []byte, mode os.FileMode) error {
+	f, e := os.CreateTemp(stage, ".qualification-")
 	if e != nil {
 		return e
 	}

@@ -120,6 +120,11 @@ func Load(filename string) (*Registry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Parse(data)
+}
+
+// Parse is Load on the document's bytes.
+func Parse(data []byte) (*Registry, error) {
 	if len(data) > maxConfigBytes {
 		return nil, fmt.Errorf("%w: configuration exceeds 1 MiB", ErrInvalid)
 	}

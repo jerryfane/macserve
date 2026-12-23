@@ -302,6 +302,29 @@ The activation anchor (schema 3) binds both binaries; a release carry may rebind
 `macserve qualify rebind-controller` rebinds a controller-only change installed by the administrator. On a Mac set up by
 `macserve setup` it also records the new controller and anchor in the setup ledger (refused while an upgrade runs), so
 setup, upgrade and doctor keep accepting them.
+
+`macserve qualify rebind-release-app --repository OWNER/NAME --bundle-id APP --before DIR` rebinds a live approval
+when exactly one release app was added and nothing else changed. The new files are already installed: one more
+repository in `release-scope.json`, its app (and only extensions named `APP.*`) in `signer-policy.json`, and at most
+its own repository pin in `controller.json`. `DIR` is root-protected and holds the approved bytes of those three files
+under the same names; their digests must be the approved ones. The app must use an approved archive template and an
+Apple team and certificate already in the policy, and its provisioning profiles must be installed directly in
+`signer-profiles/` (under any file name) and be ones the signer accepts. Another app, a removed or changed app, team,
+certificate, setting, file or binary, an unprotected file, or an approval that is not valid now is refused, and
+nothing is written.
+
+**What this grants.** The signer does not tie apps to repositories. Once added, the repository may have any app in
+`signer-policy.json` signed, not only the one named by `--bundle-id`. A full owner approval has the same effect. Add
+only a repository you trust with every app in that file.
+
+The anchor keeps its schema; only the digests of those files change. The replaced anchor
+(`<old digest>.anchor`) and a record of the change (`<new digest>.json`) are kept in
+`var/qualification/release-app-rebinds/`. The anchor is replaced in one step after both are saved, so after an
+interruption it is either the old or the complete new one: re-run the same command to finish, or put back the three
+files from `DIR` and, if the anchor was already replaced, its saved copy. Restoring is for an interrupted command:
+once it finished, `macserve setup`'s ledger names the new anchor, and `setup` and `upgrade` refuse the old one. v0.1.89
+reads the new anchor as any other; it only lacks this command.
+
 When binaries are installed Developer ID signed, root-owned `config/installed-binaries.json` maps each installed
 digest to its release digest; native checks compare on-disk bytes to `installed_sha256` and release provenance to
 `release_sha256` (absent file: the installed bytes are the release bytes).

@@ -647,8 +647,9 @@ load for the root tools that do not lease.
 ### Release scope
 
 `/Library/macserve/config/release-scope.json` is written by the owner, root:wheel `0644`, unknown fields rejected,
-and is anchored configuration (changing it needs a new approval). Absent, the keyholder refuses every release
-receipt. It lists, per repository, every input that changes an Apple-signed build's output except its version labels:
+and is anchored configuration (changing it needs a new approval, except for one added release app; see
+[architecture](architecture.md#two-binaries-and-class-k)). Absent, the keyholder refuses every release receipt.
+It lists, per repository, every input that changes an Apple-signed build's output except its version labels:
 
 ```json
 {

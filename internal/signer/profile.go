@@ -26,6 +26,36 @@ type Profile struct {
 	Entitlements map[string]any
 }
 
+// profile decodes and validates the app's provisioning profile file bytes.
+func (a AppPolicy) profile(raw []byte, bundleID, identity string, now time.Time) (Profile, error) {
+	decoded, err := decodeProfileCMS(raw)
+	if err != nil {
+		return Profile{}, fmt.Errorf("profile %s: %v", a.ProfilePath, err)
+	}
+	return parseProfile(raw, decoded, bundleID, a.TeamID, identity, now)
+}
+
+// CheckProfile reports why the signer would refuse to sign bundleID under
+// this policy with the provisioning profile file bytes raw: the profile
+// must be one the signer accepts at now for the bundle, the team and the
+// team's identity, and grant every required entitlement.
+func (p Policy) CheckProfile(bundleID string, raw []byte, now time.Time) error {
+	app := p.Apps[bundleID]
+	if len(raw) > maxProfileBytes {
+		return fmt.Errorf("profile %s exceeds %d bytes", app.ProfilePath, maxProfileBytes)
+	}
+	profile, err := app.profile(raw, bundleID, p.Identity(app.TeamID), now)
+	if err != nil {
+		return err
+	}
+	for _, key := range app.RequiredEntitlements {
+		if _, ok := profile.Entitlements[key]; !ok {
+			return fmt.Errorf("profile %s does not grant the required entitlement %s", app.ProfilePath, key)
+		}
+	}
+	return nil
+}
+
 // parseProfile validates a decoded profile plist for bundleID: App Store
 // distribution (no ProvisionedDevices, no ProvisionsAllDevices, the
 // beta-reports-active marker App Store profiles carry), the iOS platform,

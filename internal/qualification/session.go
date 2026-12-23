@@ -309,7 +309,7 @@ func Begin(ctx context.Context, o BeginOptions) error {
 		if o.Previous != "" {
 			return errors.New("requalify chains to the anchored session; do not pass --previous")
 		}
-		a, err := anchoredConfiguration()
+		a, err := anchoredConfiguration(protectedRead, currentBindings)
 		if err != nil {
 			return err
 		}

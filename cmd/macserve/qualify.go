@@ -95,6 +95,22 @@ rebind-controller --from-installed-sha256 OLD --to-installed-sha256 NEW
   the new controller release digest and anchor digest in the ledger. Prints
   one JSON line {"result":"rebound" or "already-bound",...,"anchor_sha256"};
   re-running once bound and recorded is a no-op.
+rebind-release-app --repository OWNER/NAME --bundle-id APP --before DIR
+  Root, after macserve-admin added one release app: DIR (root-protected) holds
+  the approved controller.json, release-scope.json and signer-policy.json from
+  before the change. The live configuration may differ from the schema-3 anchor
+  only by that repository in the release scope, that app (and its APP.*
+  extensions) in the signer policy and at most its repository pin in
+  controller.json. Its template, toolchain, owner, Apple team and certificate
+  must already be approved, its provisioning profiles valid (any file name,
+  directly in signer-profiles), and the installed qualification valid now;
+  anything else refuses before a write. The signer does not tie apps to
+  repositories: once added, the repository may have ANY app in
+  signer-policy.json signed, not only APP. Saves the old
+  anchor and a record in var/qualification/release-app-rebinds, rebinds only
+  the changed files, records the anchor in the setup ledger if there is one and
+  runs activation-check. Prints one JSON line {"result":"rebound" or
+  "already-bound",...}; re-run it with the same arguments after an interruption.
 `
 
 func runQualify(args []string, stdout, stderr io.Writer) int {
@@ -108,7 +124,7 @@ func runQualify(args []string, stdout, stderr io.Writer) int {
 	session := fs.String("session", "", "protected sitting directory")
 	var env, allow, udp, ownerCanary, private, previous, role, out, listen, transport, owner, receipts *string
 	var requalify, carry *bool
-	var proof, rebindFrom, rebindTo *string
+	var proof, rebindFrom, rebindTo, repository, bundleID, before *string
 	var duration *time.Duration
 	switch command {
 	case "plan":
@@ -138,6 +154,10 @@ func runQualify(args []string, stdout, stderr io.Writer) int {
 	case "rebind-controller":
 		rebindFrom = fs.String("from-installed-sha256", "", "anchored on-disk controller digest")
 		rebindTo = fs.String("to-installed-sha256", "", "installed on-disk controller digest")
+	case "rebind-release-app":
+		repository = fs.String("repository", "", "the added release repository, lowercase owner/name")
+		bundleID = fs.String("bundle-id", "", "the added app's bundle ID")
+		before = fs.String("before", "", "protected directory with the three approved files")
 	case "approve", "reapprove", "activation-check":
 	default:
 		fmt.Fprint(stderr, qualifyUsage)
@@ -153,6 +173,26 @@ func runQualify(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "unexpected positional arguments")
 		return 2
+	}
+	if command == "rebind-release-app" {
+		if *repository == "" || *bundleID == "" || *before == "" {
+			fmt.Fprintln(stderr, "--repository, --bundle-id and --before are required")
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := context.WithTimeout(ctx, worker.PersistenceOperationTimeout)
+		defer cancel()
+		ledger := setup.ReleaseAppRebindLedger{ControllerRebindLedger: setup.ControllerRebindLedger{Store: setup.SystemStore(), AnchorPath: setup.InstallRoot + "/config/activation-anchor.json", Now: time.Now}}
+		result, err := qualification.RebindReleaseApp(ctx, qualification.ReleaseAppOptions{Repository: *repository, BundleID: *bundleID, Before: *before}, ledger)
+		if err == nil {
+			err = json.NewEncoder(stdout).Encode(result)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "macserve qualify %s: %v\n", command, err)
+			return 1
+		}
+		return 0
 	}
 	if command == "rebind-controller" {
 		if *rebindFrom == "" || *rebindTo == "" {
