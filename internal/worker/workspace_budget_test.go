@@ -157,28 +157,125 @@ func TestCheckLockfilesWhileOneVanishes(t *testing.T) {
 	}
 }
 
-// The evidence pass still refuses an entry that vanishes, naming it (#309).
-func TestWalkWorkspaceNamesVanishedEntry(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "checkout/build"), 0700); err != nil {
-		t.Fatal(err)
+// #309: a system service still deleting job files after the quiesce made the
+// evidence pass fail a job whose tests all passed. The evidence and cleanup
+// passes skip an entry that vanishes at any step; prepare still refuses it,
+// and any other error is refused by every pass. Each refusal names the entry.
+func TestWalkWorkspaceVanishedEntry(t *testing.T) {
+	const evidence, cleanup, prepare = "evidence", "cleanup", "prepare"
+	for _, tc := range []struct {
+		pass, step string
+		want       error
+	}{
+		{evidence, "stat", nil},
+		{evidence, "open", nil},
+		{evidence, "list", nil},
+		{evidence, "denied", unix.EACCES},
+		{cleanup, "stat", nil},
+		{cleanup, "open", nil},
+		{cleanup, "list", nil},
+		{cleanup, "denied", unix.EACCES},
+		{prepare, "stat", unix.ENOENT},
+		{prepare, "open", unix.ENOENT},
+	} {
+		t.Run(tc.pass+"/"+tc.step, func(t *testing.T) {
+			dir := t.TempDir()
+			build := filepath.Join(dir, "checkout/build")
+			if err := os.MkdirAll(build, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var target unix.Stat_t
+			if err := unix.Lstat(build, &target); err != nil {
+				t.Fatal(err)
+			}
+			remove := func() {
+				if err := os.Remove(build); err != nil {
+					t.Error(err)
+				}
+			}
+			savedStat, savedFstat := lstatAt, fstatFD
+			t.Cleanup(func() { lstatAt, fstatFD = savedStat, savedFstat })
+			lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+				if name == "build" {
+					switch tc.step {
+					case "denied":
+						return unix.EACCES
+					case "stat":
+						remove()
+					case "open":
+						defer remove()
+					}
+				}
+				return savedStat(fd, name, st, flags)
+			}
+			fstatFD = func(fd int, st *unix.Stat_t) error {
+				err := savedFstat(fd, st)
+				if tc.step == "list" && st.Dev == target.Dev && st.Ino == target.Ino {
+					remove()
+				}
+				return err
+			}
+			directory, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			err = walkWorkspace(context.Background(), directory, uint32(os.Geteuid()), tc.pass == prepare, uint32(os.Getegid()), tc.pass == cleanup, nil)
+			if !errors.Is(err, tc.want) || err != nil && !strings.Contains(err.Error(), `"checkout/build"`) {
+				t.Fatalf("walk = %v, want %v", err, tc.want)
+			}
+			if tc.step != "denied" {
+				requireEntry(t, build, false)
+			}
+		})
 	}
-	saved := lstatAt
-	t.Cleanup(func() { lstatAt = saved })
-	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
-		if name == "build" {
-			return unix.ENOENT
-		}
-		return saved(fd, name, st, flags)
-	}
-	directory, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer directory.Close()
-	err = walkWorkspace(context.Background(), directory, uint32(os.Geteuid()), false, uint32(os.Getegid()), false, nil)
-	if !errors.Is(err, unix.ENOENT) || !strings.Contains(err.Error(), `"checkout/build"`) {
-		t.Fatalf("vanished workspace entry: %v", err)
+}
+
+// #309, end to end: a file deleted under the evidence pass does not fail a
+// passed job, unless it is a required artifact, which its collection misses.
+func TestJobWhileWorkspaceFileVanishes(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cache file", true: "required artifact"}[required], func(t *testing.T) {
+			const name = "vanishing.txt"
+			runner := &fakeRunner{hook: func(_ context.Context, c Command, _, _ io.Writer) (bool, ProcessResult, error) {
+				if len(c.Args) > 0 && c.Args[0] == "build" {
+					if err := os.WriteFile(filepath.Join(c.Dir, name), []byte("output"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				return false, ProcessResult{}, nil
+			}}
+			engine := engineFixture(t, runner)
+			source, data := sourceFixture(t)
+			job := fixtureJob(t, model.Build)
+			job.Profile.Artifacts = []model.ArtifactRule{{Path: "checkout/" + name, Required: required}}
+			resignJob(t, &job)
+			saved := lstatAt
+			t.Cleanup(func() { lstatAt = saved })
+			// The name stays listed and its stat finds nothing, whichever
+			// walk comes first; the required one is then really gone.
+			lstatAt = func(fd int, entry string, st *unix.Stat_t, flags int) error {
+				if entry != name {
+					return saved(fd, entry, st, flags)
+				}
+				if required {
+					if err := unix.Unlinkat(fd, entry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+						t.Error(err)
+					}
+				}
+				return unix.ENOENT
+			}
+			result, err := engine.Execute(context.Background(), job, source, bytes.NewReader(data), nil, nil)
+			if !result.CleanupOK {
+				t.Fatalf("cleanup: %+v %v", result, err)
+			}
+			if !required && (err != nil || result.State != model.Succeeded) {
+				t.Fatalf("vanished cache file: %+v %v", result, err)
+			}
+			if required && (result.State != model.Failed || !strings.Contains(result.Reason, `required pattern "checkout/vanishing.txt" did not match`)) {
+				t.Fatalf("vanished required artifact: %+v %v", result, err)
+			}
+		})
 	}
 }
 

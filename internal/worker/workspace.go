@@ -55,7 +55,7 @@ func walkSameDevice(ctx context.Context, dir *os.File, rel string, device uint64
 	var walk func(*os.File, string) error
 	walk = func(dir *os.File, prefix string) error {
 		for {
-			names, readErr := dir.Readdirnames(128)
+			names, readErr := readWorkspaceNames(dir, prefix, prefix != rel)
 			if readErr != nil && readErr != io.EOF {
 				return readErr
 			}
@@ -72,7 +72,7 @@ func walkSameDevice(ctx context.Context, dir *os.File, rel string, device uint64
 					if errors.Is(err, unix.ENOENT) {
 						continue
 					}
-					return err
+					return workspaceError("stat", rel, err)
 				}
 				if uint64(stat.Dev) != device {
 					if tolerate != nil && stat.Mode&unix.S_IFMT == unix.S_IFDIR && tolerate(rel, uint64(stat.Dev)) {
@@ -91,14 +91,15 @@ func walkSameDevice(ctx context.Context, dir *os.File, rel string, device uint64
 					if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 						continue
 					}
-					return err
+					return workspaceError("open", rel, err)
 				}
 				child := os.NewFile(uintptr(fd), name)
 				// Only the directory actually opened is walked: the name may
 				// have been renamed over or mounted on since the stat.
 				var opened unix.Stat_t
-				err = fstatFD(fd, &opened)
-				if err == nil && uint64(opened.Dev) != device {
+				if err = fstatFD(fd, &opened); err != nil {
+					err = workspaceError("stat opened", rel, err)
+				} else if uint64(opened.Dev) != device {
 					if tolerate != nil && tolerate(rel, uint64(opened.Dev)) {
 						child.Close()
 						continue
@@ -119,6 +120,37 @@ func walkSameDevice(ctx context.Context, dir *os.File, rel string, device uint64
 		}
 	}
 	return walk(dir, rel)
+}
+
+// workspaceError names the step and the workspace path of err, whose errno
+// alone would be all a failed job reports (#309).
+func workspaceError(step, rel string, err error) error {
+	return fmt.Errorf("%s workspace entry %s: %w", step, quotedPath(rel), err)
+}
+
+// quotedPath quotes a job's path for an error. A job can nest directories
+// without bound, and the controller refuses a result whose reason exceeds
+// 4096 bytes, so only the end of a long path is kept.
+func quotedPath(rel string) string {
+	const keep = 256
+	if len(rel) > keep {
+		rel = "..." + rel[len(rel)-keep:]
+	}
+	return strconv.Quote(rel)
+}
+
+// readWorkspaceNames reads the next names of the open directory dir at rel;
+// io.EOF ends it. A directory deleted since it was opened reports ENOENT,
+// which ends it too when gone is accepted.
+func readWorkspaceNames(dir *os.File, rel string, gone bool) ([]string, error) {
+	names, err := dir.Readdirnames(128)
+	if err == nil || err == io.EOF || gone && errors.Is(err, unix.ENOENT) {
+		if err != nil {
+			err = io.EOF
+		}
+		return names, err
+	}
+	return nil, workspaceError("list", rel, err)
 }
 
 // chargedBytes is the disk use the workspace budget charges an inode: the
@@ -142,12 +174,16 @@ func chargedBytes(stat *unix.Stat_t) (int64, error) {
 // never follows a symlink and never crosses a mount: a mounted directory is
 // foreign unless tolerate (nil tolerates nothing) accepts it, and then it is
 // skipped. It is used only before launching jobs or after proven UID
-// quiescence, not as a concurrent chmod tool.
+// quiescence, not as a concurrent chmod tool. System services can still be
+// deleting job files then (#309), so an entry that vanishes is skipped,
+// except by prepare, before which no job command ran. A required artifact
+// that vanished still fails its collection.
 func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepare bool, gid uint32, repair bool, tolerate nestedMountCheck) error {
 	var base unix.Stat_t
 	if err := unix.Fstat(int(directory.Fd()), &base); err != nil {
-		return err
+		return workspaceError("stat opened", ".", err)
 	}
+	gone := func(err error) bool { return !prepare && errors.Is(err, unix.ENOENT) }
 	count := 0
 	var visit func(*os.File, string) error
 	visit = func(dir *os.File, prefix string) error {
@@ -155,27 +191,27 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 			return err
 		}
 		var stat unix.Stat_t
-		if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
-			return err
+		if err := fstatFD(int(dir.Fd()), &stat); err != nil {
+			return workspaceError("stat opened", prefix, err)
 		}
 		if stat.Dev != base.Dev || (stat.Uid != owner && stat.Uid != uint32(os.Geteuid())) {
 			return fmt.Errorf("%w: workspace directory ownership or filesystem changed", ErrContamination)
 		}
 		if prepare {
 			if err := dir.Chown(int(owner), int(gid)); err != nil {
-				return err
+				return workspaceError("chown", prefix, err)
 			}
 		}
 		if repair {
 			if err := repairDirectoryFlags(dir, &stat); err != nil {
-				return err
+				return workspaceError("repair flags of", prefix, err)
 			}
 			if err := dir.Chmod(os.FileMode(stat.Mode&0777) | 0700); err != nil {
-				return err
+				return workspaceError("chmod", prefix, err)
 			}
 		}
 		for {
-			names, readErr := dir.Readdirnames(128)
+			names, readErr := readWorkspaceNames(dir, prefix, !prepare && prefix != ".")
 			if readErr != nil && readErr != io.EOF {
 				return readErr
 			}
@@ -190,14 +226,17 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 				rel := path.Join(prefix, name)
 				var entry unix.Stat_t
 				if err := lstatAt(int(dir.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-					return fmt.Errorf("stat workspace entry %s: %w", strconv.Quote(rel), err)
+					if gone(err) {
+						continue
+					}
+					return workspaceError("stat", rel, err)
 				}
 				kind := entry.Mode & unix.S_IFMT
 				// Unlink non-directories without changing their targets. On Darwin,
 				// clear only user unlink-blocking flags on a confined single-link inode.
 				if repair && kind != unix.S_IFDIR {
-					if err := repairEntryFlags(dir, name, &entry, &base, owner); err != nil {
-						return err
+					if err := repairEntryFlags(dir, name, &entry, &base, owner); err != nil && !gone(err) {
+						return workspaceError("repair flags of", rel, err)
 					}
 					continue
 				}
@@ -231,13 +270,18 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 				}
 				fd, err := unix.Openat(int(dir.Fd()), name, flags, 0)
 				if err != nil {
-					return fmt.Errorf("open workspace entry %s: %w", strconv.Quote(rel), err)
+					if gone(err) {
+						continue
+					}
+					return workspaceError("open", rel, err)
 				}
 				file := os.NewFile(uintptr(fd), name)
 				if kind == unix.S_IFDIR {
 					err = visit(file, rel)
 				} else if prepare {
-					err = file.Chown(int(owner), int(gid))
+					if err = file.Chown(int(owner), int(gid)); err != nil {
+						err = workspaceError("chown", rel, err)
+					}
 				}
 				closeErr := file.Close()
 				if err := errors.Join(err, closeErr); err != nil {
@@ -277,7 +321,7 @@ func (e *Engine) workspacePass(ctx context.Context, jobID string, prepare, repai
 	err = errors.Join(fstatFD(int(parent.Fd()), &parentStat), fstatFD(int(file.Fd()), &jobStat))
 	parent.Close()
 	if err != nil {
-		return err
+		return fmt.Errorf("stat workspace of job %s: %w", strconv.Quote(jobID), err)
 	}
 	if parentStat.Dev != jobStat.Dev {
 		return fmt.Errorf("%w: %w: %s", ErrContamination, errWorkspaceMount, strconv.Quote(jobID))

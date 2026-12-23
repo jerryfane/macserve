@@ -434,7 +434,7 @@ func (c *artifactCollector) temporary() (*os.File, string, error) {
 	name := ".partial-" + hex.EncodeToString(random[:])
 	fd, err := unix.Openat(int(c.dest.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("create export %q: %w", name, err)
 	}
 	return os.NewFile(uintptr(fd), name), name, nil
 }
@@ -482,7 +482,7 @@ func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) 
 	defer func() {
 		temp.Close()
 		if err := unix.Unlinkat(int(c.dest.Fd()), tempName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			resultErr = errors.Join(resultErr, err)
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove partial export of %q: %w", candidate.name, err))
 		}
 	}()
 	writer := &artifactWriter{collector: c, file: temp, hash: sha256.New()}
@@ -518,7 +518,7 @@ func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) 
 	id := hex.EncodeToString(writer.hash.Sum(nil))
 	if err = unix.Linkat(int(c.dest.Fd()), tempName, int(c.dest.Fd()), id, 0); err != nil {
 		if !errors.Is(err, unix.EEXIST) {
-			return artifact, err
+			return artifact, fmt.Errorf("publish export of %q: %w", candidate.name, err)
 		}
 		if err = c.existingDigest(id, writer.size); err != nil {
 			return artifact, err
@@ -587,7 +587,7 @@ func Collect(ctx context.Context, root string, rules []model.ArtifactRule, dest 
 		artifacts = nil
 		for _, name := range c.created {
 			if err := unix.Unlinkat(int(export.Fd()), name, 0); err != nil {
-				resultErr = errors.Join(resultErr, err)
+				resultErr = errors.Join(resultErr, fmt.Errorf("remove export %q: %w", name, err))
 			}
 		}
 	}()

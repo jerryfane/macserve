@@ -1131,24 +1131,24 @@ func lockfilesWith(ctx context.Context, root *os.Root, owner uint32, flutter boo
 			return nil
 		}
 		if stat.Mode&unix.S_IFMT != unix.S_IFREG {
-			return fmt.Errorf("dependency lockfile %s is not regular", strconv.Quote(rel))
+			return fmt.Errorf("dependency lockfile %s is not regular", quotedPath(rel))
 		}
 		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("open dependency lockfile %s: %w", strconv.Quote(rel), err)
+			return fmt.Errorf("open dependency lockfile %s: %w", quotedPath(rel), err)
 		}
 		file := os.NewFile(uintptr(fd), name)
 		var opened unix.Stat_t
 		if err := unix.Fstat(fd, &opened); err != nil {
 			file.Close()
-			return fmt.Errorf("stat dependency lockfile %s: %w", strconv.Quote(rel), err)
+			return fmt.Errorf("stat dependency lockfile %s: %w", quotedPath(rel), err)
 		}
 		if opened.Mode&unix.S_IFMT != unix.S_IFREG || uint64(opened.Dev) != device || opened.Uid != owner || opened.Nlink != 1 || opened.Size > 16<<20 {
 			file.Close()
-			return fmt.Errorf("dependency lockfile %s has unsafe ownership, links, type, device or size", strconv.Quote(rel))
+			return fmt.Errorf("dependency lockfile %s has unsafe ownership, links, type, device or size", quotedPath(rel))
 		}
 		h := sha256.New()
 		n, copyErr := io.Copy(h, io.LimitReader(&contextReader{ctx: ctx, reader: file}, (16<<20)+1))
@@ -1157,7 +1157,7 @@ func lockfilesWith(ctx context.Context, root *os.Root, owner uint32, flutter boo
 		}
 		closeErr := file.Close()
 		if err := errors.Join(copyErr, closeErr); err != nil {
-			return fmt.Errorf("read dependency lockfile %s: %w", strconv.Quote(rel), err)
+			return fmt.Errorf("read dependency lockfile %s: %w", quotedPath(rel), err)
 		}
 		digests[strings.TrimPrefix(rel, "checkout/")] = hex.EncodeToString(h.Sum(nil))
 		return nil
