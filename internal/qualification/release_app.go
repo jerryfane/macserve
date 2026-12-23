@@ -510,34 +510,27 @@ func sameOrInside(id, app string) bool {
 	return id == app || strings.HasPrefix(id, app+".")
 }
 
-// approvedTemplate requires entry to name an archive template (or profile)
-// the owner's qualification covers, with its exact toolchain, that admits the
+// approvedTemplate requires entry to name an archive template the owner's
+// qualification covers, with its exact toolchain, that admits the
 // repository.
 func approvedTemplate(entry keyholder.ReleaseEntry, repository, owner string, registry *profiles.Registry, qualified map[string]string) error {
 	digest := registry.Digests()[entry.ProfileID]
 	if digest == "" || qualified[entry.ProfileID] != digest || entry.ProfileDigest != digest {
 		return fmt.Errorf("release-scope.json: template %s is not the approved one", entry.ProfileID)
 	}
-	check := func(version int, kind model.Kind, xcode model.Xcode, flutter *model.FlutterPin, admitted bool) error {
+	for _, t := range registry.Templates() {
+		if t.ID != entry.ProfileID {
+			continue
+		}
 		switch {
-		case kind != model.IOSArchive:
+		case t.Kind != model.IOSArchive:
 			return fmt.Errorf("release-scope.json: %s does not build release archives", entry.ProfileID)
-		case entry.ProfileVersion != version || entry.Xcode != xcode || (entry.Flutter == nil) != (flutter == nil) || flutter != nil && *entry.Flutter != *flutter:
+		case entry.ProfileVersion != t.Version || entry.Xcode != t.Xcode || (entry.Flutter == nil) != (t.Flutter == nil) || t.Flutter != nil && *entry.Flutter != *t.Flutter:
 			return fmt.Errorf("release-scope.json: the version or toolchain of %s differs from the approved template", repository)
-		case !admitted:
+		case !slices.Contains(t.Owners, owner):
 			return fmt.Errorf("template %s does not admit %s", entry.ProfileID, repository)
 		}
 		return nil
-	}
-	for _, t := range registry.Templates() {
-		if t.ID == entry.ProfileID {
-			return check(t.Version, t.Kind, t.Xcode, t.Flutter, slices.Contains(t.Owners, owner))
-		}
-	}
-	for _, p := range registry.List() {
-		if p.ID == entry.ProfileID {
-			return check(p.Version, p.Kind, p.Xcode, nil, p.Repo == repository)
-		}
 	}
 	return fmt.Errorf("release-scope.json: template %s is not the approved one", entry.ProfileID)
 }

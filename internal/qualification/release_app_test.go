@@ -35,6 +35,7 @@ const (
 	beforeDir  = "/private/before"
 	archiveID  = "org-archive-v1"
 	flutterID  = "org-flutter-v1"
+	buildID    = "org-build-v1"
 	deployFile = configDir + "/deploy.env"
 )
 
@@ -43,6 +44,7 @@ var (
 	appTemplates = []model.Template{
 		{ID: archiveID, Version: 1, Kind: model.IOSArchive, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer"},
 		{ID: flutterID, Version: 2, Kind: model.IOSArchive, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer", Flutter: &appPin},
+		{ID: buildID, Version: 1, Kind: model.Build, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer"},
 	}
 )
 
@@ -545,7 +547,11 @@ func TestRebindReleaseAppRefusesInvalidAppOrApproval(t *testing.T) {
 			w.addApp()
 			w.writeRaw(deploy.ReleaseScopePath, w.read(beforeDir+"/release-scope.json"))
 		}, "must add exactly the repository"},
-		"template digest":         {entry(func(e *keyholder.ReleaseEntry) { e.ProfileDigest = strings.Repeat("9", 64) }), "not the approved one"},
+		"template digest": {entry(func(e *keyholder.ReleaseEntry) { e.ProfileDigest = strings.Repeat("9", 64) }), "not the approved one"},
+		"build template": {func(w *appWorld) {
+			w.addApp()
+			w.scope(func(m map[string]keyholder.ReleaseEntry) { m[newRepo] = w.entry(20, buildID) })
+		}, "does not build release archives"},
 		"unknown template":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileID = "other" }), "not the approved one"},
 		"template version":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileVersion = 9 }), "differs from the approved template"},
 		"Xcode":                   {entry(func(e *keyholder.ReleaseEntry) { e.Xcode.Build = "27A999" }), "differs from the approved template"},
@@ -573,6 +579,10 @@ func TestRebindReleaseAppRefusesInvalidAppOrApproval(t *testing.T) {
 		"duplicate key": {func(w *appWorld) {
 			w.addApp()
 			w.writeRaw(deploy.SignerPolicyPath, bytes.Replace(w.read(deploy.SignerPolicyPath), []byte(`"identities"`), []byte(`"identities":{},"identities"`), 1))
+		}, "duplicate"},
+		"duplicate controller key": {func(w *appWorld) {
+			w.addApp()
+			w.writeRaw(deploy.ControllerConfigPath, bytes.Replace(w.read(deploy.ControllerConfigPath), []byte(`"listen"`), []byte(`"listen":"100.64.0.9:1","listen"`), 1))
 		}, "duplicate"},
 		"unknown field": {func(w *appWorld) {
 			w.addApp()

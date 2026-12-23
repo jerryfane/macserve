@@ -1134,3 +1134,33 @@ func mustDigest(t *testing.T, path string) string {
 	}
 	return d
 }
+
+// TestReleaseAppRebindKeepsLedgerConsistent: a rebind for an added release
+// app changes the anchor and not the controller, so the ledger must record
+// it once and keep upgrades working, and refuse it when the ledger's
+// controller is not the anchored one.
+func TestReleaseAppRebindKeepsLedgerConsistent(t *testing.T) {
+	u := newUpgradeHost(t)
+	anchor := u.h.configPath("activation-anchor.json")
+	ledger := ReleaseAppRebindLedger{ControllerRebindLedger{Store: u.h.Store, AnchorPath: anchor, Now: func() time.Time { return u.h.Now().Add(time.Minute) }}}
+	controller := u.installedController()
+	if err := ledger.Check(digestHex([]byte("other"))); err == nil || !strings.Contains(err.Error(), "not the approved") {
+		t.Fatalf("another controller: %v", err)
+	}
+	if err := ledger.Check(controller); err != nil {
+		t.Fatal(err)
+	}
+	next := []byte(`{"app":1}`)
+	writeRoot(t, anchor, next, 0o644)
+	for range 2 {
+		if err := ledger.Record(controller, digestHex(next)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l := u.ledger(); len(l.Rebinds) != 1 || l.InstalledController() != controller || l.AnchorSHA256() != digestHex(next) {
+		t.Fatalf("not recorded once: %+v", l.Rebinds)
+	}
+	if r := u.upgrade(Request{}); r.Error != "" || !r.Done {
+		t.Fatalf("upgrade after the rebind: %+v", r)
+	}
+}

@@ -40,10 +40,7 @@ func (a AppPolicy) profile(raw []byte, bundleID, identity string, now time.Time)
 // must be one the signer accepts at now for the bundle, the team and the
 // team's identity, and grant every required entitlement.
 func (p Policy) CheckProfile(bundleID string, raw []byte, now time.Time) error {
-	app, ok := p.Apps[bundleID]
-	if !ok {
-		return fmt.Errorf("signer policy: no app %q", bundleID)
-	}
+	app := p.Apps[bundleID]
 	if len(raw) > maxProfileBytes {
 		return fmt.Errorf("profile %s exceeds %d bytes", app.ProfilePath, maxProfileBytes)
 	}
