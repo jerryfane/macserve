@@ -142,6 +142,203 @@ func TestCleanupSweepsStaleDeletingDirs(t *testing.T) {
 	}
 }
 
+// refusingAdmission is a worker on which no job can run.
+type refusingAdmission struct{ *fakeRunner }
+
+func (refusingAdmission) Admission(context.Context) error { return errors.New("admission refused") }
+
+func idleSweepFixture(t *testing.T, runner Runner, now *time.Time) (*Engine, string, *[]string) {
+	t.Helper()
+	base, raw, tempDir := tempDirFixture(t)
+	engine := engineFixture(t, runner)
+	engine.options.Now = func() time.Time { return *now }
+	engine.sweepBase = base
+	engine.jobTempDir = func(context.Context) (string, error) { return raw, nil }
+	logs := &[]string{}
+	engine.sweepLog = func(format string, args ...any) { *logs = append(*logs, fmt.Sprintf(format, args...)) }
+	return engine, tempDir, logs
+}
+
+func agedDir(t *testing.T, path string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(path, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func agedPipe(t *testing.T, path string, mtime time.Time) {
+	t.Helper()
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireEntry(t *testing.T, path string, want bool) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if got := err == nil; got != want {
+		t.Fatalf("%s exists = %v, want %v", filepath.Base(path), got, want)
+	}
+}
+
+// #312: leftovers beyond the census bound keep health from becoming ready, so
+// no job runs and no post-job sweep happens. The idle worker sweeps itself.
+func TestRecoverSweepsStaleDeletingDirsWithoutAJob(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	engine, tempDir, _ := idleSweepFixture(t, refusingAdmission{&fakeRunner{}}, &now)
+	first := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+	second := filepath.Join(tempDir, "Deleting-22222222-2222-3333-4444-555555555555")
+	agedDir(t, first, now.Add(-2*time.Hour))
+	agedDir(t, second, now.Add(-55*time.Minute))
+	recoverRefused := func() {
+		t.Helper()
+		if err := engine.Recover(context.Background()); err == nil || !strings.Contains(err.Error(), "admission refused") {
+			t.Fatalf("Recover = %v, want the admission refusal", err)
+		}
+	}
+
+	recoverRefused()
+	requireEntry(t, first, false)
+	requireEntry(t, second, true)
+
+	// second passes the age limit before the next idle sweep is due.
+	now = now.Add(6 * time.Minute)
+	recoverRefused()
+	requireEntry(t, second, true)
+	now = now.Add(idleSweepInterval)
+	recoverRefused()
+	requireEntry(t, second, false)
+}
+
+func TestRecoverContinuesAnIdleSweepCutShort(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	engine, tempDir, _ := idleSweepFixture(t, &fakeRunner{}, &now)
+	var stale []string
+	for i := range 3 {
+		dir := filepath.Join(tempDir, fmt.Sprintf("Deleting-%08d-2222-3333-4444-555555555555", i))
+		agedDir(t, dir, now.Add(-2*time.Hour))
+		stale = append(stale, dir)
+	}
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if isDeletingDeviceDirName(name) {
+			cancel()
+		}
+		return saved(fd, name, st, flags)
+	}
+	_ = engine.Recover(ctx)
+	for _, dir := range stale {
+		requireEntry(t, dir, true)
+	}
+	lstatAt = saved
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range stale {
+		requireEntry(t, dir, false)
+	}
+}
+
+func TestRecoverSweepsStaleIBToolLeftovers(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+	engine, tempDir, logs := idleSweepFixture(t, &fakeRunner{}, &now)
+	path := func(name string) string { return filepath.Join(tempDir, name) }
+
+	pipe, emptyDir := path("ib8x0RAg-IBTOOLD-ERROR.YtaokqCVPW"), path("ibEmpty1-IBTOOLD-ERROR.AAAAAAAAAA")
+	agedPipe(t, pipe, old)
+	if err := os.Mkdir(emptyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(emptyDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	kept := []string{path("ibFresh1-IBTOOLD-ERROR.AAAAAAAAAA"), path("ibFull01-IBTOOLD-ERROR.AAAAAAAAAA"), path("ibFile01-IBTOOLD-ERROR.AAAAAAAAAA"), path("ibLink01-IBTOOLD-ERROR.AAAAAAAAAA")}
+	agedPipe(t, kept[0], now.Add(-30*time.Minute))
+	agedDir(t, kept[1], old)
+	if err := os.WriteFile(kept[2], nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(kept[2], old, old); err != nil {
+		t.Fatal(err)
+	}
+	target := path("other-pipe")
+	agedPipe(t, target, old)
+	if err := os.Symlink(target, kept[3]); err != nil {
+		t.Fatal(err)
+	}
+	kept = append(kept, target)
+	for _, name := range []string{"-IBTOOLD-ERROR.AAAAAAAAAA", "ib8x0RAg-IBTOOLD-ERROR", "ib8x0RAg-IBTOOLD-ERROR.", "ib8x0RAg-IBTOOLD-ERROR.AAAA.txt", "ib8x0RAg-ibtoold-error.AAAAAAAAAA"} {
+		agedPipe(t, path(name), old)
+		kept = append(kept, path(name))
+	}
+
+	// The post-job sweep can run beside another job, whose ibtoold may hold
+	// a pipe older than the age limit.
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-beside"}); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, pipe, true)
+
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, pipe, false)
+	requireEntry(t, emptyDir, false)
+	for _, p := range kept {
+		requireEntry(t, p, true)
+	}
+	joined := strings.Join(*logs, "\n")
+	for _, refused := range kept[1:4] {
+		if !strings.Contains(joined, filepath.Base(refused)) {
+			t.Errorf("refusal of %s not logged: %v", filepath.Base(refused), *logs)
+		}
+	}
+}
+
+func TestRecoverKeepsForeignIBToolPipes(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	for name, change := range map[string]func(*unix.Stat_t){
+		"owner":  func(st *unix.Stat_t) { st.Uid++ },
+		"device": func(st *unix.Stat_t) { st.Dev++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine, tempDir, logs := idleSweepFixture(t, &fakeRunner{}, &now)
+			pipe := filepath.Join(tempDir, "ib8x0RAg-IBTOOLD-ERROR.YtaokqCVPW")
+			agedPipe(t, pipe, now.Add(-2*time.Hour))
+			saved := lstatAt
+			t.Cleanup(func() { lstatAt = saved })
+			lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+				err := saved(fd, name, st, flags)
+				if err == nil && name == filepath.Base(pipe) {
+					change(st)
+				}
+				return err
+			}
+			if err := engine.Recover(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			requireEntry(t, pipe, true)
+			if len(*logs) != 1 || !strings.Contains((*logs)[0], "foreign ownership or filesystem") {
+				t.Fatalf("logs = %v", *logs)
+			}
+		})
+	}
+}
+
 func TestCleanupSweepFailureIsNonFatal(t *testing.T) {
 	engine := engineFixture(t, &fakeRunner{})
 	engine.jobTempDir = func(context.Context) (string, error) {
