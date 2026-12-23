@@ -187,9 +187,10 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 				if count > maxArchiveEntries {
 					return errors.New("workspace entry limit exceeded")
 				}
+				rel := path.Join(prefix, name)
 				var entry unix.Stat_t
 				if err := lstatAt(int(dir.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-					return err
+					return fmt.Errorf("stat workspace entry %s: %w", strconv.Quote(rel), err)
 				}
 				kind := entry.Mode & unix.S_IFMT
 				// Unlink non-directories without changing their targets. On Darwin,
@@ -206,7 +207,6 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 					}
 					continue // unlinking later removes only the link, never its target
 				}
-				rel := path.Join(prefix, name)
 				if entry.Dev != base.Dev && kind == unix.S_IFDIR && tolerate != nil && tolerate(rel, uint64(entry.Dev)) {
 					continue
 				}
@@ -231,7 +231,7 @@ func walkWorkspace(ctx context.Context, directory *os.File, owner uint32, prepar
 				}
 				fd, err := unix.Openat(int(dir.Fd()), name, flags, 0)
 				if err != nil {
-					return fmt.Errorf("open workspace entry: %w", err)
+					return fmt.Errorf("open workspace entry %s: %w", strconv.Quote(rel), err)
 				}
 				file := os.NewFile(uintptr(fd), name)
 				if kind == unix.S_IFDIR {

@@ -110,6 +110,78 @@ func TestWorkspaceWalksRefuseMountPoint(t *testing.T) {
 	}
 }
 
+// #309: a job whose tests passed failed with a bare "no such file or
+// directory". A lockfile that vanishes between its stat and its open is
+// gone, not an error, unless the job tracks it; that refusal names it.
+func TestCheckLockfilesWhileOneVanishes(t *testing.T) {
+	const name = "checkout/build/Package.resolved"
+	for _, tracked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "untracked", true: "tracked"}[tracked], func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			x := &execution{engine: &Engine{options: Options{JobUID: uint32(os.Geteuid())}}, job: parallelUITestJob(t, ""), root: root, result: &Result{}}
+			x.result.Observation.LockfileDigests = map[string]string{}
+			if tracked {
+				x.result.Observation.LockfileDigests["build/Package.resolved"] = "digest"
+			}
+			saved := lstatAt
+			t.Cleanup(func() { lstatAt = saved })
+			lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+				err := saved(fd, name, st, flags)
+				if name == "Package.resolved" {
+					if err := os.Remove(file); err != nil {
+						t.Error(err)
+					}
+				}
+				return err
+			}
+			err = x.checkLockfiles(context.Background())
+			if !tracked && err != nil {
+				t.Fatalf("vanished lockfile: %v", err)
+			}
+			if tracked && (err == nil || err.Error() != "tracked dependency lockfile mutated: build/Package.resolved") {
+				t.Fatalf("vanished tracked lockfile: %v", err)
+			}
+		})
+	}
+}
+
+// The evidence pass still refuses an entry that vanishes, naming it (#309).
+func TestWalkWorkspaceNamesVanishedEntry(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "checkout/build"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if name == "build" {
+			return unix.ENOENT
+		}
+		return saved(fd, name, st, flags)
+	}
+	directory, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	err = walkWorkspace(context.Background(), directory, uint32(os.Geteuid()), false, uint32(os.Getegid()), false, nil)
+	if !errors.Is(err, unix.ENOENT) || !strings.Contains(err.Error(), `"checkout/build"`) {
+		t.Fatalf("vanished workspace entry: %v", err)
+	}
+}
+
 // v0.1.15 tool evidence, Mac Studio 16:34:42: quiesce's SIGKILL round killed
 // fskit_agent, a tolerated launch. launchd tore its pid domain down with a
 // SIGTERM and a 5 s cleanup delay, and the DeviceFS extension instance it had
