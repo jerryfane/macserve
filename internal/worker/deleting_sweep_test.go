@@ -533,6 +533,60 @@ func TestCleanupDoesNotSweepWithUnresolvedSimulator(t *testing.T) {
 	}
 }
 
+// validateJobTempDir runs the checks a resolved job temp dir passes before
+// every sweep.
+func validateJobTempDir(base, raw string, jobUID uint32) (string, error) {
+	canonical, err := canonicalJobTempDir(raw)
+	if err != nil {
+		return "", err
+	}
+	f, _, err := openJobTempDir(base, canonical, jobUID)
+	if err != nil {
+		return "", err
+	}
+	return canonical, f.Close()
+}
+
+// A directory put in a stale tree's place after the sweep judged it is
+// another directory: it is refused and nothing in it is removed.
+func TestSweepDeletingDirsRefusesReplacedDirectory(t *testing.T) {
+	const stale = "Deleting-11111111-2222-3333-4444-555555555555"
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for _, swapped := range []string{stale, "nested"} {
+		t.Run(swapped, func(t *testing.T) {
+			base, raw, realDir := tempDirFixture(t)
+			tree := filepath.Join(realDir, stale)
+			if err := os.MkdirAll(filepath.Join(tree, "nested"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(tree, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			target := tree
+			if swapped != stale {
+				target = filepath.Join(tree, swapped)
+			}
+			keep := filepath.Join(target, "keep")
+			saved := lstatAt
+			t.Cleanup(func() { lstatAt = saved })
+			lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+				err := saved(fd, name, st, flags)
+				if name == swapped {
+					if err := errors.Join(os.Rename(target, filepath.Join(base, "aside")), os.Mkdir(target, 0700), os.WriteFile(keep, nil, 0600)); err != nil {
+						t.Error(err)
+					}
+				}
+				return err
+			}
+			err := sweepDeletingDirs(context.Background(), base, raw, uint32(os.Geteuid()), now)
+			if err == nil || !strings.Contains(err.Error(), "directory replaced before opening") {
+				t.Errorf("sweep of a replaced directory: %v", err)
+			}
+			requireEntry(t, keep, true)
+		})
+	}
+}
+
 func TestJobTempDirValidation(t *testing.T) {
 	base, raw, realDir := tempDirFixture(t)
 	uid := uint32(os.Geteuid())
