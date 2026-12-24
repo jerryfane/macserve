@@ -829,9 +829,7 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	if executed && cause == nil && result.State == model.Failed && result.CleanupOK && result.InfraRetry != "" {
 		saved.InfraRetry = result.InfraRetry
 	}
-	if executed && result.PeakWorkspaceBytes > 0 {
-		saved.PeakWorkspaceBytes = result.PeakWorkspaceBytes
-	}
+	saved.PeakWorkspaceBytes = result.PeakWorkspaceBytes
 	seal, err := c.seal(saved)
 	if err != nil {
 		return false, err

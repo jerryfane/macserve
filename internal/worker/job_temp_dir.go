@@ -69,23 +69,6 @@ func openJobTempDir(base, canonicalPath string, jobUID uint32) (*os.File, unix.S
 	return file, st, nil
 }
 
-// validateJobTempDir canonicalizes raw and verifies it is a real directory
-// under /private/var/folders (beneath base) owned by jobUID with no symlinks.
-func validateJobTempDir(base, raw string, jobUID uint32) (string, error) {
-	canonical, err := canonicalJobTempDir(raw)
-	if err != nil {
-		return "", err
-	}
-	f, _, err := openJobTempDir(base, canonical, jobUID)
-	if err != nil {
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	return canonical, nil
-}
-
 type jobTempDirKey struct {
 	uid uint32
 	gid uint32

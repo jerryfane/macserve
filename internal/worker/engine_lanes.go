@@ -84,7 +84,8 @@ func (e *Engine) lanes() int { return max(e.options.Lanes, 1) }
 // laneMode reports whether jobs may overlap.
 func (e *Engine) laneMode() bool { return e.lanes() > 1 }
 
-// changedLocked wakes every enter waiting for the account; mu is held.
+// changedLocked wakes every enter and Recover waiting for the account; mu is
+// held.
 func (e *Engine) changedLocked() {
 	close(e.changed)
 	e.changed = make(chan struct{})

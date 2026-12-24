@@ -180,7 +180,7 @@ func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, o
 			}
 			continue
 		}
-		if err := removeDirSameDevice(ctx, int(dir.Fd()), name, uint64(baseStat.Dev)); err != nil {
+		if err := removeDirSameDevice(ctx, int(dir.Fd()), name, &entry); err != nil {
 			err = fmt.Errorf("%s: %w", strconv.Quote(name), err)
 			if ctx.Err() != nil {
 				cut = err
@@ -193,12 +193,14 @@ func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, o
 }
 
 // removeDirSameDevice recursively removes directory name beneath parentFD
-// using descriptor-relative operations without following symlinks, refusing
-// any entry on a device other than expectedDev at every level, and checking
-// ctx between entries so a single tree cannot overrun the sweep deadline.
+// using descriptor-relative operations without following symlinks. listed is
+// the directory's lstat the caller judged: another directory opened under the
+// name is refused untouched, as is any entry on another device at every
+// level. ctx is checked between entries so a single tree cannot overrun the
+// sweep deadline.
 // A directory cut short gets back the mtime it was opened with, which the
 // removals reset, so that the tree stays stale and the next sweep continues it.
-func removeDirSameDevice(ctx context.Context, parentFD int, name string, expectedDev uint64) error {
+func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed *unix.Stat_t) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -216,9 +218,13 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, expecte
 		child.Close()
 		return err
 	}
-	if uint64(opened.Dev) != expectedDev {
+	if opened.Dev != listed.Dev {
 		child.Close()
 		return fmt.Errorf("%s: foreign filesystem", strconv.Quote(name))
+	}
+	if opened.Ino != listed.Ino {
+		child.Close()
+		return fmt.Errorf("%s: directory replaced before opening", strconv.Quote(name))
 	}
 
 	names, readErr := child.Readdirnames(-1)
@@ -241,12 +247,12 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, expecte
 			failures.add(fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
 			continue
 		}
-		if uint64(st.Dev) != expectedDev {
+		if st.Dev != listed.Dev {
 			failures.add(fmt.Errorf("%s: foreign filesystem", strconv.Quote(entryName)))
 			continue
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			if err := removeDirSameDevice(ctx, fd, entryName, expectedDev); err != nil {
+			if err := removeDirSameDevice(ctx, fd, entryName, &st); err != nil {
 				err = fmt.Errorf("%s: %w", strconv.Quote(entryName), err)
 				if ctx.Err() != nil {
 					cut = err

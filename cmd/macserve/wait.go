@@ -32,6 +32,27 @@ type waitPins struct {
 	RetryIterations int `json:"retry_iterations,omitempty"`
 }
 
+// expected is what a receipt for sha must prove. Every pinned request field
+// a receipt binds belongs here: one left out is never compared.
+func (p waitPins) expected(sha string) receipt.Expected {
+	return receipt.Expected{
+		RepositoryID:    p.RepositoryID,
+		Repo:            p.Request.Repo,
+		SHA:             sha,
+		Profile:         p.Request.Profile,
+		ProfileDigest:   p.ProfileDigest,
+		Kind:            p.Request.Kind,
+		Xcode:           p.Request.Xcode,
+		Simulator:       p.Request.Simulator,
+		RequiredTests:   p.RequiredTests,
+		Release:         p.Request.Release,
+		BuildForTesting: p.Request.BuildForTesting,
+		Products:        p.Request.Products,
+		Only:            p.Request.Only,
+		RetryIterations: p.RetryIterations,
+	}
+}
+
 func runWait(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("wait", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -103,7 +124,7 @@ func runWait(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	result, err := waiter.Run(ctx, waiter.Options{Client: client, Repo: pins.Request.Repo, RepositoryID: pins.RepositoryID, PullRequest: pr, Profile: pins.Request.Profile, RequestID: requestID, Mode: mode, AppID: pins.AppID, Timeout: timeout, Keys: keys,
-		Expected: receipt.Expected{RepositoryID: pins.RepositoryID, Repo: pins.Request.Repo, SHA: sha, Profile: pins.Request.Profile, ProfileDigest: pins.ProfileDigest, Kind: pins.Request.Kind, Xcode: pins.Request.Xcode, Simulator: pins.Request.Simulator, RequiredTests: pins.RequiredTests, Release: pins.Request.Release, BuildForTesting: pins.Request.BuildForTesting, Products: pins.Request.Products, Only: pins.Request.Only, RetryIterations: pins.RetryIterations},
+		Expected: pins.expected(sha),
 	})
 	if err != nil {
 		return fail(err)

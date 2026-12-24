@@ -36,6 +36,7 @@ import (
 const testRepo = "example-org/example-app"
 
 var testGate = health.GateState{Ready: true, FreeBytes: 1 << 40}
+
 const testProfile = "example-build-v1"
 
 var testSHA = strings.Repeat("a", 40)

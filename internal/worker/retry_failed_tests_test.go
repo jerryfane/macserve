@@ -85,6 +85,32 @@ func TestRetryFailedTestsArguments(t *testing.T) {
 	}
 }
 
+// A recipe's own -collect-test-diagnostics, in either spelling, is dropped:
+// the test command carries only the worker's never.
+func TestRecipeTestDiagnosticsReplaced(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "checkout"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	x := &execution{engine: &Engine{}, job: parallelUITestJob(t, ""), root: root, workspace: dir}
+	for _, own := range [][]string{{"-collect-test-diagnostics", "on-failure"}, {"-collect-test-diagnostics=on-failure"}} {
+		recipe := model.Command{Executable: "/usr/bin/xcodebuild", Args: append([]string{"test", "-scheme", "Herdr"}, own...)}
+		command, err := x.recipeCommand(recipe, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(command.Args, " ")
+		if strings.Contains(args, "on-failure") || strings.Count(args, "-collect-test-diagnostics") != 1 || argValue(command.Args, "-collect-test-diagnostics") != "never" {
+			t.Errorf("recipe option %q: %q", own, command.Args)
+		}
+	}
+}
+
 // A retry job still fails on a test that failed on every attempt, and on a
 // test command that exited non-zero, even when every case's last attempt
 // passed: xcodebuild exits 0 when each test passes on some attempt, so a
