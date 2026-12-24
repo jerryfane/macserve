@@ -3,14 +3,13 @@ package maintenance
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/jerryfane/macserve/internal/mounttable"
+	"github.com/jerryfane/macserve/internal/mounttest"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,28 +25,7 @@ func TestMountEntryFromStudioStatfs(t *testing.T) {
 	}
 }
 
-// attachImage mounts a fresh disk image at mountPoint as the current user, the
-// way a job could try to hide data at the CoreDevice mount point.
-func attachImage(t *testing.T, mountPoint string) {
-	t.Helper()
-	image := filepath.Join(t.TempDir(), "hide.dmg")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "create", "-quiet", "-megabytes", "4", "-fs", "HFS+", "-volname", "hide", image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil create unavailable: %v %s", err, out)
-	}
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", mountPoint, image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil attach unavailable: %v %s", err, out)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", "-quiet", "-force", mountPoint).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach: %v %s", err, out)
-		}
-	})
-}
-
+// A job could try to hide data at the CoreDevice mount point.
 func TestMutableAccountingRefusesRealImageAtCoreDevicePath(t *testing.T) {
 	home := censusFixtureDir(t)
 	mountPoint := filepath.Join(home, coreDeviceMountPoint)
@@ -57,7 +35,7 @@ func TestMutableAccountingRefusesRealImageAtCoreDevicePath(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, coreDeviceData), 0700); err != nil {
 		t.Fatal(err)
 	}
-	attachImage(t, mountPoint)
+	mounttest.Attach(t, mountPoint)
 	n, _, err := accountBytes(context.Background(), []string{home}, home, uint32(os.Geteuid()))
 	if n != -1 || err == nil || !strings.Contains(err.Error(), `"Library/Developer/CoreDevice/DeviceFS": mutable mount crossing: "hfs" mount is not the job CoreDevice devicefs`) {
 		t.Fatalf("disk image at the CoreDevice path was not refused: bytes=%d err=%v", n, err)

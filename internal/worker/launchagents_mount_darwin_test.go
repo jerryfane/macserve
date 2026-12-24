@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
+
+	"github.com/jerryfane/macserve/internal/mounttest"
 )
 
 // A job can attach a disk image under ~/Library/LaunchAgents; reset must refuse
@@ -18,22 +18,7 @@ func TestResetLaunchAgentsNeverEntersRealMount(t *testing.T) {
 	if err := os.MkdirAll(mountPoint, 0700); err != nil {
 		t.Fatal(err)
 	}
-	image := filepath.Join(t.TempDir(), "agents.dmg")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "create", "-quiet", "-megabytes", "4", "-fs", "HFS+", "-volname", "agents", image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil create unavailable: %v %s", err, out)
-	}
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", mountPoint, image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil attach unavailable: %v %s", err, out)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", "-quiet", "-force", mountPoint).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach: %v %s", err, out)
-		}
-	})
+	mounttest.Attach(t, mountPoint)
 	inside := filepath.Join(mountPoint, "job.plist")
 	if err := os.WriteFile(inside, []byte("mounted"), 0600); err != nil {
 		t.Fatal(err)

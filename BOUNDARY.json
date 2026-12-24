@@ -28,6 +28,7 @@
       "internal/maintenance/**",
       "internal/model/**",
       "internal/mounttable/**",
+      "internal/mounttest/**",
       "internal/onboarding/**",
       "internal/peercred/**",
       "internal/pfctl/**",

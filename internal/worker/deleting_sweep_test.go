@@ -29,12 +29,13 @@ func tempDirFixture(t *testing.T) (base, raw, realDir string) {
 	return base, raw, realDir
 }
 
+// tempDirCacheFixture is a cache whose getconf prints raw, below base.
+func tempDirCacheFixture(base, raw string) *jobTempDirCache {
+	return &jobTempDirCache{base: base, resolve: func(context.Context, uint32, uint32) (string, error) { return raw, nil }}
+}
+
 func sweepDeletingDirs(ctx context.Context, base, rawTempDir string, owner uint32, now time.Time) error {
-	canonical, err := canonicalJobTempDir(rawTempDir)
-	if err != nil {
-		return err
-	}
-	dir, baseStat, err := openJobTempDir(base, canonical, owner)
+	dir, baseStat, _, err := tempDirCacheFixture(base, rawTempDir).open(ctx, owner, 0)
 	if err != nil {
 		return err
 	}
@@ -533,20 +534,6 @@ func TestCleanupDoesNotSweepWithUnresolvedSimulator(t *testing.T) {
 	}
 }
 
-// validateJobTempDir runs the checks a resolved job temp dir passes before
-// every sweep.
-func validateJobTempDir(base, raw string, jobUID uint32) (string, error) {
-	canonical, err := canonicalJobTempDir(raw)
-	if err != nil {
-		return "", err
-	}
-	f, _, err := openJobTempDir(base, canonical, jobUID)
-	if err != nil {
-		return "", err
-	}
-	return canonical, f.Close()
-}
-
 // A directory put in a stale tree's place after the sweep judged it is
 // another directory: it is refused and nothing in it is removed.
 func TestSweepDeletingDirsRefusesReplacedDirectory(t *testing.T) {
@@ -590,19 +577,22 @@ func TestSweepDeletingDirsRefusesReplacedDirectory(t *testing.T) {
 func TestJobTempDirValidation(t *testing.T) {
 	base, raw, realDir := tempDirFixture(t)
 	uid := uint32(os.Geteuid())
+	resolve := func(raw string, owner uint32) (string, error) {
+		return tempDirCacheFixture(base, raw).resolvePath(context.Background(), owner, 0)
+	}
 
-	got, err := validateJobTempDir(base, raw+"\n", uid)
+	got, err := resolve(raw+"\n", uid)
 	if err != nil || got != "/private/var/folders/ab/cdef0123456789/T" {
-		t.Fatalf("validateJobTempDir valid = (%q, %v)", got, err)
+		t.Fatalf("valid temp dir = (%q, %v)", got, err)
 	}
-	if _, err := validateJobTempDir(base, raw, uid+1); err == nil {
-		t.Fatal("validateJobTempDir accepted wrong owner")
+	if _, err := resolve(raw, uid+1); err == nil {
+		t.Fatal("accepted wrong owner")
 	}
-	if _, err := validateJobTempDir(base, "/tmp/ab/T/", uid); err == nil {
-		t.Fatal("validateJobTempDir accepted path outside /var/folders")
+	if _, err := resolve("/tmp/ab/T/", uid); err == nil {
+		t.Fatal("accepted path outside /var/folders")
 	}
-	if _, err := validateJobTempDir(base, "/var/folders/ab/cdef0123456789/X/", uid); err == nil {
-		t.Fatal("validateJobTempDir accepted non-/T leaf")
+	if _, err := resolve("/var/folders/ab/cdef0123456789/X/", uid); err == nil {
+		t.Fatal("accepted non-/T leaf")
 	}
 	// Replace T with a symlink.
 	linkTarget := filepath.Join(base, "real-target")
@@ -615,8 +605,8 @@ func TestJobTempDirValidation(t *testing.T) {
 	if err := os.Symlink(linkTarget, realDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := validateJobTempDir(base, raw, uid); err == nil {
-		t.Fatal("validateJobTempDir followed symlink at leaf")
+	if _, err := resolve(raw, uid); err == nil {
+		t.Fatal("followed symlink at leaf")
 	}
 }
 
