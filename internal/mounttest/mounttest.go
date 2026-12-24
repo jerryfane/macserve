@@ -4,8 +4,10 @@ package mounttest
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -29,7 +31,9 @@ func Attach(t *testing.T, mountPoint string) {
 
 // detach detaches the image at mountPoint. A volume just written to can stay
 // busy for a moment (exit 16, Spotlight or fseventsd), even for -force, so it
-// retries, plainly at first and then with -force.
+// retries, plainly at first and then with -force. A detach that reports busy
+// can still unmount the volume a moment later, and the next one then fails
+// with exit 1, so a mount point that is no longer mounted counts as detached.
 func detach(t *testing.T, mountPoint string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -41,7 +45,7 @@ func detach(t *testing.T, mountPoint string) {
 			args = append(args, "-force")
 		}
 		out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).CombinedOutput()
-		if err == nil {
+		if err == nil || !mounted(t, mountPoint) {
 			return
 		}
 		if attempt == attempts || ctx.Err() != nil {
@@ -50,4 +54,15 @@ func detach(t *testing.T, mountPoint string) {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// mounted reports whether mountPoint is on another device than its parent.
+func mounted(t *testing.T, mountPoint string) bool {
+	t.Helper()
+	var at, parent syscall.Stat_t
+	if err := errors.Join(syscall.Lstat(mountPoint, &at), syscall.Lstat(filepath.Dir(mountPoint), &parent)); err != nil {
+		t.Errorf("mount point: %v", err)
+		return false
+	}
+	return at.Dev != parent.Dev
 }
