@@ -173,8 +173,9 @@ sparse files (Xcode 27 preallocates `CompilationCache.noindex` at 37 GiB logical
 disk) no longer inflate it, and APFS clones are charged per inode, which over-counts shared blocks.
 Exported artifacts keep a logical-size bound, because collection copies them densely. The budget,
 lockfile and artifact walks refuse a mount point inside the workspace and never descend it.
-The walks after a job's commands skip an entry that a system service deletes meanwhile (#309); a required
-artifact or a tracked lockfile that is gone still fails the job.
+Reads of a chosen artifact are repeated until they are consistent, three times at most. All other walks after a
+job's commands skip an entry that a system service deletes meanwhile (#309). A required artifact or a tracked
+lockfile that is gone still fails the job.
 Quiesce gives every residual process instance two graces from the snapshot that first lists it
 (SIGKILL at first sight after the first grace), so an extension orphaned when quiesce killed its
 host is terminated, not reported unsignalled; residual processes still appearing ten graces in

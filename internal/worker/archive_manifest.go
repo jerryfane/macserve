@@ -151,7 +151,9 @@ func buildSigningManifest(ctx context.Context, tree *archiveTree, release model.
 		if !ok || node.dir {
 			return m, archiveRefusal("bundle %s executable %s is not a regular file", strconv.Quote(bundle), strconv.Quote(info.executable))
 		}
-		if machO, err := tree.isMachO(node); err != nil || !machO {
+		if machO, err := tree.isMachO(node); err != nil {
+			return m, err
+		} else if !machO {
 			return m, archiveRefusal("bundle %s executable %s is not a Mach-O file", strconv.Quote(bundle), strconv.Quote(info.executable))
 		}
 		executables[executable] = true
