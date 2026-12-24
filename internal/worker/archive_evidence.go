@@ -186,7 +186,8 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 // decode and canonicalized. A bundle without one requested none; differing
 // files for one bundle name refuse the archive. Symlinks are never followed
 // (Xcode links products into BuildProductsPath); an .xcent symlink, hard
-// link or special file, and any mount point, refuse.
+// link or special file, one that vanishes once listed, and any mount point,
+// refuse.
 func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64, names map[string]bool, decode PlistDecoder) (requestedEntitlements, error) {
 	found := requestedEntitlements{}
 	dir := workspace
@@ -204,12 +205,16 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 		dir = next
 	}
 	defer dir.Close()
-	err := walkDescriptors(ctx, dir, device, maxIntermediateRun, unix.Fstatat, func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
+	requested := func(rel string) bool {
+		bundle, isXcent := strings.CutSuffix(path.Base(rel), ".xcent")
+		return isXcent && names[bundle] && slices.Contains(strings.Split(path.Dir(rel), "/"), "Release-iphoneos")
+	}
+	err := walkDescriptors(ctx, dir, device, maxIntermediateRun, unix.Fstatat, requested, func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
 		mode := stat.Mode & unix.S_IFMT
-		bundle, isXcent := strings.CutSuffix(name, ".xcent")
-		if !isXcent || !names[bundle] || !slices.Contains(strings.Split(path.Dir(rel), "/"), "Release-iphoneos") {
+		if !requested(rel) {
 			return mode == unix.S_IFDIR, nil
 		}
+		bundle := strings.TrimSuffix(name, ".xcent")
 		if mode != unix.S_IFREG || uint64(stat.Nlink) != 1 {
 			return false, archiveRefusal("entitlements %s are not a singly linked regular file (mode %o)", strconv.Quote(rel), mode)
 		}
@@ -218,7 +223,7 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 		}
 		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("open entitlements %s: %w", strconv.Quote(rel), err)
 		}
 		file := os.NewFile(uintptr(fd), name)
 		defer file.Close()
@@ -251,7 +256,10 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, ino uint64, kind string, decode PlistDecoder) ([]byte, error) {
 	var opened unix.Stat_t
 	if err := fstatFD(int(file.Fd()), &opened); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stat %s %s: %w", kind, strconv.Quote(rel), err)
+	}
+	if ino == 0 && opened.Nlink == 0 {
+		return nil, unprovenf("%s %s were deleted while opening", kind, strconv.Quote(rel))
 	}
 	mode := opened.Mode & unix.S_IFMT
 	if mode != unix.S_IFREG || ino != 0 && uint64(opened.Ino) != ino || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {

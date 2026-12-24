@@ -1097,7 +1097,7 @@ func lockfiles(ctx context.Context, root *os.Root, owner uint32, flutter bool) (
 // lockfilesWith digests the dependency lockfiles under checkout. It runs
 // after job code has run, so it walks only the workspace device (see
 // walkSameDevice) and opens each lockfile from its parent's descriptor. One
-// that vanishes between its stat and its open has no digest, like one that
+// that vanishes after its stat has no digest, like one that
 // vanished before the stat; checkLockfiles still refuses a tracked one.
 func lockfilesWith(ctx context.Context, root *os.Root, owner uint32, flutter bool, statat statAt) (map[string]string, error) {
 	top, err := root.Open(".")
@@ -1108,7 +1108,7 @@ func lockfilesWith(ctx context.Context, root *os.Root, owner uint32, flutter boo
 	err = unix.Fstat(int(top.Fd()), &workspace)
 	top.Close()
 	if err != nil {
-		return nil, err
+		return nil, workspaceError("stat opened", ".", err)
 	}
 	device := uint64(workspace.Dev)
 	checkout, err := root.OpenFile("checkout", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
@@ -1142,9 +1142,13 @@ func lockfilesWith(ctx context.Context, root *os.Root, owner uint32, flutter boo
 		}
 		file := os.NewFile(uintptr(fd), name)
 		var opened unix.Stat_t
-		if err := unix.Fstat(fd, &opened); err != nil {
+		if err := fstatFD(fd, &opened); err != nil {
 			file.Close()
 			return fmt.Errorf("stat dependency lockfile %s: %w", quotedPath(rel), err)
+		}
+		if opened.Nlink == 0 {
+			file.Close()
+			return nil
 		}
 		if opened.Mode&unix.S_IFMT != unix.S_IFREG || uint64(opened.Dev) != device || opened.Uid != owner || opened.Nlink != 1 || opened.Size > 16<<20 {
 			file.Close()

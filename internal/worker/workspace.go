@@ -46,7 +46,7 @@ func walkSameDevice(ctx context.Context, dir *os.File, rel string, device uint64
 	mount := func(rel string) error { return fmt.Errorf("%w: %s", errWorkspaceMount, strconv.Quote(rel)) }
 	var top unix.Stat_t
 	if err := unix.Fstat(int(dir.Fd()), &top); err != nil {
-		return err
+		return workspaceError("stat opened", rel, err)
 	}
 	if uint64(top.Dev) != device {
 		return mount(rel)
