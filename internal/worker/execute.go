@@ -357,13 +357,12 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 				archiveCtx, archiveCancel = context.WithTimeout(context.Background(), ArchiveEvidenceTimeout)
 				defer archiveCancel()
 				start := time.Now()
-				var artifactErr error
-				if job.Request.BuildForTesting {
-					artifactErr = x.exportTestProducts(archiveCtx)
-				} else {
-					artifactErr = x.archiveEvidence(archiveCtx, archiveSettings)
-				}
-				returned = errors.Join(returned, artifactErr)
+				returned = errors.Join(returned, evidence.Reread(archiveCtx, func() error {
+					if job.Request.BuildForTesting {
+						return x.exportTestProducts(archiveCtx)
+					}
+					return x.archiveEvidence(archiveCtx, archiveSettings)
+				}))
 				uncharge(time.Since(start))
 			}
 		}

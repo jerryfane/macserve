@@ -3,11 +3,12 @@ package worker
 import (
 	"context"
 	"errors"
-	"io/fs"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -67,74 +68,86 @@ func TestCleanupUnmountsMetalToolchainWhileEntryVanishes(t *testing.T) {
 	requireEntry(t, workspace, false)
 }
 
+// A read of the entitlements that loses an entry is repeated, but never falls
+// back to no entitlements when the lost entry held, or may have held, some.
 func TestArchiveEntitlementsWhileEntryVanishes(t *testing.T) {
 	for name, tc := range map[string]struct {
-		victim  string
-		refused bool
+		xcent, victim string
+		refused       bool
 	}{
-		"other entry": {victim: "Release-iphoneos/other.o"},
-		"directory":   {victim: "Release-iphoneos/Other.build"},
-		"requested":   {victim: "Release-iphoneos/App.app.xcent", refused: true},
+		"other entry":            {xcent: "App.app.xcent", victim: "other.o"},
+		"other entry, none":      {victim: "other.o"},
+		"directory":              {xcent: "App.app.xcent", victim: "Other.build"},
+		"requested":              {xcent: "App.app.xcent", victim: "App.app.xcent", refused: true},
+		"requested, read before": {xcent: "1/App.app.xcent", victim: "1", refused: true},
+		"directory of requested": {xcent: "App.build/App.app.xcent", victim: "App.build", refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			intermediates := filepath.Join(append([]string{dir}, archiveIntermediates...)...)
-			trigger := filepath.Join(intermediates, "Release-iphoneos", "A.build")
-			for _, sub := range []string{trigger, filepath.Join(intermediates, "Release-iphoneos", "Other.build")} {
-				if err := os.MkdirAll(sub, 0700); err != nil {
+			release := filepath.Join(append(append([]string{dir}, archiveIntermediates...), "Release-iphoneos")...)
+			write := func(name string) {
+				path := filepath.Join(release, name)
+				if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0700), os.WriteFile(path, []byte("{}"), 0600)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			for _, file := range []string{"App.app.xcent", "other.o"} {
-				if err := os.WriteFile(filepath.Join(intermediates, "Release-iphoneos", file), []byte("{}"), 0600); err != nil {
-					t.Fatal(err)
-				}
+			for _, file := range []string{"A.build/a.o", "Other.build/o.o", "other.o"} {
+				write(file)
+			}
+			if tc.xcent != "" {
+				write(tc.xcent)
 			}
 			workspace := openWorkspace(t, dir)
 			var st unix.Stat_t
 			if err := unix.Fstat(int(workspace.Fd()), &st); err != nil {
 				t.Fatal(err)
 			}
-			deleteWhenOpened(t, trigger, filepath.Join(intermediates, tc.victim))
+			deleteWhenOpened(t, filepath.Join(release, "A.build"), filepath.Join(release, tc.victim))
 			decode := func(_ context.Context, raw []byte) ([]byte, error) { return raw, nil }
 			found, err := archiveEntitlements(context.Background(), workspace, uint64(st.Dev), map[string]bool{"App.app": true}, decode)
 			if tc.refused {
-				if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), `stat archive entry "Release-iphoneos/App.app.xcent"`) {
-					t.Fatalf("vanished entitlements: %v", err)
+				if err == nil || !strings.Contains(err.Error(), `"Release-iphoneos/`+tc.victim) {
+					t.Fatalf("vanished entitlements: %v, %v", found, err)
 				}
 				return
 			}
-			if _, ok := found["App.app"]; err != nil || !ok {
+			if _, ok := found["App.app"]; err != nil || ok != (tc.xcent != "") {
 				t.Fatalf("entitlements %v, %v", found, err)
 			}
 		})
 	}
 }
 
-// Only what is exported is required of the products directory.
-func TestScanTestProductsVanishedEntry(t *testing.T) {
-	dir := t.TempDir()
-	for _, sub := range []string{"Other", testProductsPlatform} {
-		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for vanished, refused := range map[string]bool{"Other": false, testProductsPlatform: true} {
-		t.Run(vanished, func(t *testing.T) {
+// A scanned tree whose directory gained or lost an entry is not sealed.
+func TestSealTreeRefusesChangedDirectory(t *testing.T) {
+	for name, change := range map[string]func(dir string) error{
+		"gained": func(dir string) error { return os.WriteFile(filepath.Join(dir, "new"), nil, 0600) },
+		"lost":   func(dir string) error { return os.Remove(filepath.Join(dir, "file")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			platform := filepath.Join(dir, testProductsPlatform)
+			if err := errors.Join(os.Mkdir(platform, 0700), os.WriteFile(filepath.Join(platform, "file"), nil, 0600)); err != nil {
+				t.Fatal(err)
+			}
+			// A change within one clock tick would not show in the mtime.
+			if err := os.Chtimes(platform, time.Time{}, time.Unix(1, 0)); err != nil {
+				t.Fatal(err)
+			}
 			root := openWorkspace(t, dir)
 			var st unix.Stat_t
 			if err := unix.Fstat(int(root.Fd()), &st); err != nil {
 				t.Fatal(err)
 			}
-			statat := func(fd int, name string, st *unix.Stat_t, flags int) error {
-				if name == vanished {
-					return unix.ENOENT
-				}
-				return unix.Fstatat(fd, name, st, flags)
+			tree, err := scanTree(context.Background(), root, uint64(st.Dev), fixtureLimits, keepTestProduct)
+			if err != nil {
+				t.Fatal(err)
 			}
-			_, err := scanTree(context.Background(), root, uint64(st.Dev), fixtureLimits, statat, keepTestProduct)
-			if refused != errors.Is(err, fs.ErrNotExist) || !refused && err != nil {
-				t.Fatalf("scan: %v", err)
+			if err := change(platform); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sealTree(context.Background(), tree, io.Discard, fixtureLimits.bytes, testProductsTarName); err == nil || !strings.Contains(err.Error(), testProductsPlatform) {
+				t.Fatalf("changed directory: %v", err)
 			}
 		})
 	}

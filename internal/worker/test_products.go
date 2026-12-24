@@ -110,7 +110,7 @@ func scanTestProducts(ctx context.Context, workspace *os.File, limits archiveLim
 		}
 		root = next
 	}
-	tree, err := scanTree(ctx, root, device, limits, unix.Fstatat, keepTestProduct)
+	tree, err := scanTree(ctx, root, device, limits, keepTestProduct)
 	if err != nil {
 		root.Close()
 		return nil, "", err

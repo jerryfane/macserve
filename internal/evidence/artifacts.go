@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"mime"
 	"os"
 	"path"
@@ -28,30 +29,106 @@ var (
 	ErrArtifact      = errors.New("invalid or unsafe artifact")
 	ErrArtifactLimit = errors.New("artifact budget exceeded")
 
-	// errVanished is collect's result for a selected entry that was deleted
-	// after it was matched. System services can still delete job files after
-	// the job's processes are gone, so Collect skips it.
-	errVanished = errors.New("artifact vanished")
+	// ErrChanged marks a read whose source changed meanwhile (see Reread).
+	ErrChanged = errors.New("changed while it was read")
 )
+
+const (
+	rereadAttempts = 3
+	rereadPause    = 100 * time.Millisecond
+)
+
+// inconsistent reports that a read did not see one state of its source: an
+// entry it had listed was gone, or something changed.
+func inconsistent(err error) bool {
+	return errors.Is(err, ErrChanged) || errors.Is(err, unix.ENOENT)
+}
+
+// Reread runs read, which returns job files whole or fails and leaves nothing
+// behind, again while it fails as inconsistent: system services can still
+// delete job files after the job's processes are gone. The last failure is
+// final, so an enclosing Reread does not repeat it.
+func Reread(ctx context.Context, read func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := read()
+		if !inconsistent(err) {
+			return err
+		}
+		if attempt == rereadAttempts {
+			return fmt.Errorf("%w: missing or changing in %d reads: %v", ErrArtifact, attempt, err)
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(rereadPause):
+		}
+	}
+}
+
+// sameStat reports whether nothing happened to an entry between two stats.
+func sameStat(a, b unix.Stat_t) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
+}
+
+// listedDir is a directory's path below a read's root and its stat before it
+// was listed.
+type listedDir struct {
+	name string
+	stat unix.Stat_t
+}
+
+// Listing is the directories a read has listed.
+type Listing []listedDir
+
+// Add records the open directory dir, name below the root, before its listing.
+func (l *Listing) Add(dir *os.File, name string) error {
+	stat, err := statFile(dir)
+	*l = append(*l, listedDir{name, stat})
+	return err
+}
+
+// Recheck ends a read: every directory, opened again by its name, must still
+// be the one listed, unchanged.
+func (l Listing) Recheck(ctx context.Context, open func(name string) (*os.File, error)) error {
+	for _, dir := range l {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		file, err := open(dir.name)
+		if err != nil {
+			return stepError("reopen", dir.name, err)
+		}
+		stat, err := statFile(file)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		if !sameStat(dir.stat, stat) {
+			return stepError("read", dir.name, ErrChanged)
+		}
+	}
+	return nil
+}
 
 const defaultArtifactBytes int64 = 5 << 30
 const defaultArtifactEntries = 10000
 
-type artifactCandidate struct {
-	name string
-	info os.FileInfo
-}
-
-type artifactCollector struct {
-	ctx         context.Context
-	source      *os.File
-	dest        *os.File
-	limits      Limits
+// artifactUsage is what counts against Limits.
+type artifactUsage struct {
 	entries     int
 	inputBytes  int64
 	outputBytes int64
-	created     []string
-	buffer      []byte
+}
+
+type artifactCollector struct {
+	artifactUsage
+	ctx     context.Context
+	source  *os.File
+	dest    *os.File
+	limits  Limits
+	listed  Listing // by the current match or collect
+	created []string
+	buffer  []byte
 }
 
 func artifactError(format string, args ...any) error {
@@ -239,8 +316,15 @@ func statFile(file *os.File) (unix.Stat_t, error) {
 	return stat, nil
 }
 
-// directoryNames lists dir in order. A directory deleted since it was opened
-// has no more names.
+// recheck checks the directories the current match or collect listed.
+func (c *artifactCollector) recheck() error {
+	return c.listed.Recheck(c.ctx, func(name string) (*os.File, error) {
+		file, _, err := openArtifactPath(c.source, name)
+		return file, err
+	})
+}
+
+// directoryNames lists dir in order.
 func directoryNames(dir *os.File, limit int) ([]string, error) {
 	var names []string
 	for {
@@ -249,7 +333,7 @@ func directoryNames(dir *os.File, limit int) ([]string, error) {
 			return nil, fmt.Errorf("%w: directory entry count", ErrArtifactLimit)
 		}
 		names = append(names, batch...)
-		if err == io.EOF || errors.Is(err, unix.ENOENT) {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -260,24 +344,40 @@ func directoryNames(dir *os.File, limit int) ([]string, error) {
 	return names, nil
 }
 
-// matchArtifacts adds the entries below dir that match parts to candidates and
-// counts them. An entry deleted since it was listed is no match, and a
-// directory deleted since it was opened has no more; the root must exist.
-func matchArtifacts(ctx context.Context, dir *os.File, prefix string, parts []string, candidates map[string]artifactCandidate, seen map[string]bool, limit int) (int, error) {
-	gone := func(err error) bool { return prefix != "" && errors.Is(err, unix.ENOENT) }
+// match returns the sorted names of the entries that rules select.
+func (c *artifactCollector) match(rules []model.ArtifactRule) ([]string, error) {
+	c.listed = nil
+	seen := make(map[string]bool)
+	for _, rule := range rules {
+		if err := c.matchBelow(c.source, ".", strings.Split(rule.Path, "/"), seen); err != nil {
+			return nil, err
+		}
+	}
+	var names []string
+	for name, selected := range seen {
+		if selected {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, c.recheck()
+}
+
+// matchBelow adds the entries below dir that match parts to seen: true for a
+// selected entry, false for a directory on the way to one.
+func (c *artifactCollector) matchBelow(dir *os.File, prefix string, parts []string, seen map[string]bool) error {
 	// Re-open rather than dup: duplicated directory descriptors share offsets.
 	walk, _, err := openArtifactAt(dir, ".")
-	if gone(err) {
-		return 0, nil
-	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer walk.Close()
-	matched := 0
+	if err := c.listed.Add(walk, prefix); err != nil {
+		return err
+	}
 	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
+		if err := c.ctx.Err(); err != nil {
+			return err
 		}
 		names, readErr := walk.Readdirnames(128)
 		for _, name := range names {
@@ -285,45 +385,30 @@ func matchArtifacts(ctx context.Context, dir *os.File, prefix string, parts []st
 			if !ok {
 				continue
 			}
-			relative := name
-			if prefix != "" {
-				relative = prefix + "/" + name
-			}
-			if !seen[relative] {
-				seen[relative] = true
-				if len(seen) > limit {
-					return 0, fmt.Errorf("%w: matching entry count", ErrArtifactLimit)
-				}
+			relative := path.Join(prefix, name)
+			seen[relative] = seen[relative] || len(parts) == 1
+			if len(seen) > c.limits.MaxEntries {
+				return fmt.Errorf("%w: matching entry count", ErrArtifactLimit)
 			}
 			file, info, err := openArtifactAt(walk, name)
-			if errors.Is(err, unix.ENOENT) {
-				continue
-			}
 			if err != nil {
-				return 0, err
+				return err
 			}
-			if len(parts) == 1 {
-				candidates[relative] = artifactCandidate{name: relative, info: info}
-				matched++
-			} else if info.IsDir() {
-				count, err := matchArtifacts(ctx, file, relative, parts[1:], candidates, seen, limit)
-				file.Close()
-				if err != nil {
-					return 0, err
-				}
-				matched += count
-				continue
+			if len(parts) > 1 && info.IsDir() {
+				err = c.matchBelow(file, relative, parts[1:], seen)
 			}
 			file.Close()
+			if err != nil {
+				return err
+			}
 		}
-		if readErr == io.EOF || gone(readErr) {
-			break
+		if readErr == io.EOF {
+			return nil
 		}
 		if readErr != nil {
-			return 0, readErr
+			return readErr
 		}
 	}
-	return matched, nil
 }
 
 func (c *artifactCollector) accountEntry(info os.FileInfo) error {
@@ -343,8 +428,7 @@ func (c *artifactCollector) accountEntry(info os.FileInfo) error {
 	return nil
 }
 
-// copyFile copies the open file, which must not change meanwhile. One deleted
-// meanwhile is still copied whole.
+// copyFile copies the open file, which must not change meanwhile.
 func (c *artifactCollector) copyFile(dst io.Writer, file *os.File, before os.FileInfo) error {
 	if err := c.accountEntry(before); err != nil {
 		return err
@@ -357,43 +441,28 @@ func (c *artifactCollector) copyFile(dst io.Writer, file *os.File, before os.Fil
 	if err != nil {
 		return err
 	}
-	if written != before.Size() {
-		return artifactError("file shortened during collection")
-	}
 	var extra [1]byte
 	count, readErr := file.Read(extra[:])
-	if count != 0 || readErr != io.EOF {
-		return artifactError("file grew or changed during collection")
-	}
-	after, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !unchanged(before, after) {
-		return artifactError("file changed during collection")
-	}
 	closing, err := statFile(file)
 	if err != nil {
 		return err
 	}
-	if opened.Ctim != closing.Ctim && closing.Nlink != 0 {
-		return artifactError("file metadata changed during collection")
+	if written != before.Size() || count != 0 || readErr != io.EOF || !sameStat(opened, closing) {
+		return stepError("read", file.Name(), ErrChanged)
 	}
 	return nil
 }
 
-// archive writes the directory dir and everything beneath it. It skips
-// entries deleted meanwhile, but refuses a directory that changed in any
-// other way it can see.
-func (c *artifactCollector) archive(tw *tar.Writer, dir *os.File, before os.FileInfo, name string, depth int) error {
+// archive writes the directory dir, source below the source root, and
+// everything beneath it, as name.
+func (c *artifactCollector) archive(tw *tar.Writer, dir *os.File, before os.FileInfo, source, name string, depth int) error {
 	if depth > 128 {
 		return fmt.Errorf("%w: directory nesting", ErrArtifactLimit)
 	}
 	if err := c.accountEntry(before); err != nil {
 		return err
 	}
-	opened, err := statFile(dir)
-	if err != nil {
+	if err := c.listed.Add(dir, source); err != nil {
 		return err
 	}
 	if err := tw.WriteHeader(&tar.Header{Name: name + "/", Typeflag: tar.TypeDir, Mode: 0755, ModTime: time.Unix(0, 0), Format: tar.FormatPAX}); err != nil {
@@ -405,14 +474,11 @@ func (c *artifactCollector) archive(tw *tar.Writer, dir *os.File, before os.File
 	}
 	for _, child := range names {
 		file, info, err := openArtifactAt(dir, child)
-		if errors.Is(err, unix.ENOENT) {
-			continue
-		}
 		if err != nil {
 			return err
 		}
 		if info.IsDir() {
-			err = c.archive(tw, file, info, name+"/"+child, depth+1)
+			err = c.archive(tw, file, info, source+"/"+child, name+"/"+child, depth+1)
 		} else {
 			if info.Size() > c.limits.MaxFileBytes || info.Size() > c.limits.MaxTotalBytes-c.inputBytes {
 				err = fmt.Errorf("%w: input size", ErrArtifactLimit)
@@ -429,39 +495,6 @@ func (c *artifactCollector) archive(tw *tar.Writer, dir *os.File, before os.File
 		}
 		if closeErr != nil {
 			return closeErr
-		}
-	}
-	after, err := dir.Stat()
-	if err != nil {
-		return err
-	}
-	closing, err := statFile(dir)
-	if err != nil {
-		return err
-	}
-	if unchanged(before, after) && opened.Ctim == closing.Ctim {
-		return nil
-	}
-	if before.Mode() != after.Mode() {
-		return artifactError("directory metadata changed during collection")
-	}
-	// Deleting an entry changes its directory: accept that when the directory
-	// holds no name that was not listed.
-	again, _, err := openArtifactAt(dir, ".")
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer again.Close()
-	left, err := directoryNames(again, c.limits.MaxEntries)
-	if err != nil {
-		return err
-	}
-	for _, name := range left {
-		if _, listed := slices.BinarySearch(names, name); !listed {
-			return artifactError("directory changed during collection")
 		}
 	}
 	return nil
@@ -526,34 +559,33 @@ func (c *artifactCollector) existingDigest(name string, size int64) error {
 	return nil
 }
 
-func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) (artifact Artifact, resultErr error) {
+// collect exports the selected entry name. A failed attempt leaves no output
+// and does not count against the limits.
+func (c *artifactCollector) collect(name string, now time.Time) (artifact Artifact, resultErr error) {
 	if err := c.ctx.Err(); err != nil {
 		return artifact, err
 	}
-	file, before, err := openArtifactPath(c.source, candidate.name)
-	if errors.Is(err, unix.ENOENT) {
-		return artifact, errVanished
-	}
+	file, before, err := openArtifactPath(c.source, name)
 	if err != nil {
 		return artifact, err
 	}
 	defer file.Close()
-	// A directory is listed only now, so entries it lost since do not matter.
-	if !os.SameFile(candidate.info, before) || candidate.info.Mode() != before.Mode() || !before.IsDir() && !unchanged(candidate.info, before) {
-		return artifact, artifactError("selected entry changed")
-	}
 	temp, tempName, err := c.temporary()
 	if err != nil {
 		return artifact, err
 	}
+	selected, usage := name, c.artifactUsage
+	c.listed = nil
 	defer func() {
 		temp.Close()
 		if err := unix.Unlinkat(int(c.dest.Fd()), tempName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			resultErr = errors.Join(resultErr, fmt.Errorf("remove partial export of %q: %w", candidate.name, err))
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove partial export of %q: %w", selected, err))
+		}
+		if resultErr != nil {
+			c.artifactUsage = usage
 		}
 	}()
 	writer := &artifactWriter{collector: c, file: temp, hash: sha256.New()}
-	name := candidate.name
 	mediaType := mime.TypeByExtension(path.Ext(name))
 	if mediaType == "" {
 		mediaType = "application/octet-stream"
@@ -565,17 +597,8 @@ func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) 
 		gz.Header.ModTime = time.Unix(0, 0)
 		gz.Header.OS = 255
 		tw := tar.NewWriter(gz)
-		if err = c.archive(tw, file, before, path.Base(candidate.name), 0); err == nil {
-			err = errors.Join(tw.Close(), gz.Close())
-		}
-		if err == nil {
-			// What is left of a directory deleted meanwhile is no artifact.
-			var still *os.File
-			if still, _, err = openArtifactPath(c.source, candidate.name); err == nil {
-				err = still.Close()
-			} else if errors.Is(err, unix.ENOENT) {
-				err = errVanished
-			}
+		if err = c.archive(tw, file, before, selected, path.Base(selected), 0); err == nil {
+			err = errors.Join(tw.Close(), gz.Close(), c.recheck())
 		}
 	} else {
 		err = c.copyFile(writer, file, before)
@@ -595,7 +618,7 @@ func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) 
 	id := hex.EncodeToString(writer.hash.Sum(nil))
 	if err = unix.Linkat(int(c.dest.Fd()), tempName, int(c.dest.Fd()), id, 0); err != nil {
 		if !errors.Is(err, unix.EEXIST) {
-			return artifact, fmt.Errorf("publish export of %q: %w", candidate.name, err)
+			return artifact, fmt.Errorf("publish export of %q: %w", selected, err)
 		}
 		if err = c.existingDigest(id, writer.size); err != nil {
 			return artifact, err
@@ -607,8 +630,9 @@ func (c *artifactCollector) collect(candidate artifactCandidate, now time.Time) 
 }
 
 // Collect exports only approved path.Match selections. Both source bytes and
-// sealed bytes are independently bounded. A selected entry deleted meanwhile
-// is skipped, unless a required rule then has none left. On any failure every export created
+// sealed bytes are independently bounded. Each export is a consistent picture
+// of its entry: after an inconsistent read the rules are matched again and what
+// is still missing is read again (see Reread). On any failure every export created
 // by this call is removed; pre-existing content-addressed exports are untouched.
 func Collect(ctx context.Context, root string, rules []model.ArtifactRule, dest string, limits Limits, now time.Time) (artifacts []Artifact, resultErr error) {
 	if err := ctx.Err(); err != nil {
@@ -669,34 +693,34 @@ func Collect(ctx context.Context, root string, rules []model.ArtifactRule, dest 
 			}
 		}
 	}()
-	candidates := make(map[string]artifactCandidate)
-	seen := make(map[string]bool)
-	for _, rule := range rules {
-		count, err := matchArtifacts(ctx, source, "", strings.Split(rule.Path, "/"), candidates, seen, limits.MaxEntries)
+	exported := make(map[string]Artifact)
+	if err := Reread(ctx, func() error {
+		names, err := c.match(rules)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if count == 0 && rule.Required {
-			return nil, artifactError("required pattern %q did not match", rule.Path)
+		var again error
+		for _, name := range names {
+			if _, done := exported[name]; done {
+				continue
+			}
+			artifact, err := c.collect(name, now)
+			if inconsistent(err) {
+				again = err
+			} else if err != nil {
+				return err
+			} else {
+				exported[name] = artifact
+			}
 		}
+		return again
+	}); err != nil {
+		return nil, err
 	}
-	names := make([]string, 0, len(candidates))
-	for name := range candidates {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	artifacts = make([]Artifact, 0, len(names))
-	collected := make([]string, 0, len(names))
-	for _, name := range names {
-		artifact, err := c.collect(candidates[name], now)
-		if err == errVanished {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		artifacts = append(artifacts, artifact)
-		collected = append(collected, name)
+	collected := slices.Sorted(maps.Keys(exported))
+	artifacts = make([]Artifact, 0, len(collected))
+	for _, name := range collected {
+		artifacts = append(artifacts, exported[name])
 	}
 	for _, rule := range rules {
 		if rule.Required && !slices.ContainsFunc(collected, func(name string) bool {

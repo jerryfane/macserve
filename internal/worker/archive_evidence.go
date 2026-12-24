@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"golang.org/x/sys/unix"
@@ -141,7 +142,7 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 	if err != nil {
 		return nil, SigningManifest{}, fmt.Errorf("open %s: %w", profiles.ArchivePath, err)
 	}
-	tree, err := scanArchive(ctx, root, device, limits, unix.Fstatat)
+	tree, err := scanTree(ctx, root, device, limits, nil)
 	var m SigningManifest
 	if err == nil {
 		m, err = buildSigningManifest(ctx, tree, release, decode)
@@ -186,63 +187,95 @@ func archiveManifest(ctx context.Context, workspace *os.File, release model.Rele
 // decode and canonicalized. A bundle without one requested none; differing
 // files for one bundle name refuse the archive. Symlinks are never followed
 // (Xcode links products into BuildProductsPath); an .xcent symlink, hard
-// link or special file, one that vanishes once listed, and any mount point,
-// refuse.
+// link or special file, and any mount point, refuse. So does an .xcent an
+// inconsistent read had listed and the last one did not find, and, unless every
+// bundle has its file, a directory lost before it was listed.
 func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64, names map[string]bool, decode PlistDecoder) (requestedEntitlements, error) {
-	found := requestedEntitlements{}
-	dir := workspace
-	for _, part := range archiveIntermediates {
-		next, err := openDirAt(dir, part, device)
-		if dir != workspace {
-			dir.Close()
-		}
-		if errors.Is(err, unix.ENOENT) {
-			return found, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", strconv.Quote(part), err)
-		}
-		dir = next
-	}
-	defer dir.Close()
 	requested := func(rel string) bool {
 		bundle, isXcent := strings.CutSuffix(path.Base(rel), ".xcent")
 		return isXcent && names[bundle] && slices.Contains(strings.Split(path.Dir(rel), "/"), "Release-iphoneos")
 	}
-	err := walkDescriptors(ctx, dir, device, maxIntermediateRun, unix.Fstatat, requested, func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
-		mode := stat.Mode & unix.S_IFMT
-		if !requested(rel) {
-			return mode == unix.S_IFDIR, nil
+	var found requestedEntitlements
+	// The .xcent files any read listed, true until the current one read them,
+	// and the directories, true until a read listed their entries.
+	missing := map[string]bool{}
+	err := evidence.Reread(ctx, func() error {
+		found = requestedEntitlements{}
+		for rel := range missing {
+			missing[rel] = missing[rel] || requested(rel)
 		}
-		bundle := strings.TrimSuffix(name, ".xcent")
-		if mode != unix.S_IFREG || uint64(stat.Nlink) != 1 {
-			return false, archiveRefusal("entitlements %s are not a singly linked regular file (mode %o)", strconv.Quote(rel), mode)
+		dir := workspace
+		for _, part := range archiveIntermediates {
+			next, err := openDirAt(dir, part, device)
+			if dir != workspace {
+				dir.Close()
+			}
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("open %s: %w", strconv.Quote(part), err)
+			}
+			dir = next
 		}
-		if stat.Size > maxInfoPlistBytes {
-			return false, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
-		}
-		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		defer dir.Close()
+		dirs, err := walkDescriptors(ctx, dir, device, maxIntermediateRun, func(dir string, entries []os.DirEntry) {
+			missing[dir] = false
+			for _, entry := range entries {
+				if rel := path.Join(dir, entry.Name()); entry.IsDir() || requested(rel) {
+					missing[rel] = true
+				}
+			}
+		}, func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
+			mode := stat.Mode & unix.S_IFMT
+			if !requested(rel) {
+				return mode == unix.S_IFDIR, nil
+			}
+			bundle := strings.TrimSuffix(name, ".xcent")
+			if mode != unix.S_IFREG || uint64(stat.Nlink) != 1 {
+				return false, archiveRefusal("entitlements %s are not a singly linked regular file (mode %o)", strconv.Quote(rel), mode)
+			}
+			if stat.Size > maxInfoPlistBytes {
+				return false, archiveRefusal("entitlements %s exceed %d bytes", strconv.Quote(rel), maxInfoPlistBytes)
+			}
+			fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return false, fmt.Errorf("open entitlements %s: %w", strconv.Quote(rel), err)
+			}
+			file := os.NewFile(uintptr(fd), name)
+			defer file.Close()
+			decoded, err := readCheckoutPlist(ctx, file, rel, device, uint64(stat.Ino), "entitlements", decode)
+			if err != nil {
+				return false, err
+			}
+			canonical, digest, err := canonicalEntitlements(decoded)
+			if err != nil {
+				return false, fmt.Errorf("entitlements %s: %w", strconv.Quote(rel), err)
+			}
+			if previous, ok := found[bundle]; ok && previous.digest != digest {
+				return false, archiveRefusal("conflicting entitlements for %s", strconv.Quote(bundle))
+			}
+			found[bundle] = entitlementsRequest{canonical, digest}
+			missing[rel] = false
+			return false, nil
+		})
 		if err != nil {
-			return false, fmt.Errorf("open entitlements %s: %w", strconv.Quote(rel), err)
+			return err
 		}
-		file := os.NewFile(uintptr(fd), name)
-		defer file.Close()
-		decoded, err := readCheckoutPlist(ctx, file, rel, device, uint64(stat.Ino), "entitlements", decode)
-		if err != nil {
-			return false, err
-		}
-		canonical, digest, err := canonicalEntitlements(decoded)
-		if err != nil {
-			return false, fmt.Errorf("entitlements %s: %w", strconv.Quote(rel), err)
-		}
-		if previous, ok := found[bundle]; ok && previous.digest != digest {
-			return false, archiveRefusal("conflicting entitlements for %s", strconv.Quote(bundle))
-		}
-		found[bundle] = entitlementsRequest{canonical, digest}
-		return false, nil
+		return recheckDirs(ctx, dir, device, dirs)
 	})
 	if err != nil {
 		return nil, err
+	}
+	complete := true
+	for bundle, unique := range names {
+		_, ok := found[bundle]
+		complete = complete && (ok || !unique)
+	}
+	for rel, lost := range missing {
+		if lost && (requested(rel) || !complete) {
+			return nil, archiveRefusal("%s vanished, which held or may have held requested entitlements", strconv.Quote(rel))
+		}
 	}
 	return found, nil
 }
@@ -265,7 +298,7 @@ func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, i
 	if mode != unix.S_IFREG || ino != 0 && uint64(opened.Ino) != ino || uint64(opened.Dev) != device || uint64(opened.Nlink) != 1 {
 		switch {
 		case ino != 0:
-			return nil, archiveRefusal("%s %s changed while reading", kind, strconv.Quote(rel))
+			return nil, archiveChanged(rel)
 		case mode == unix.S_IFREG:
 			return nil, archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))
 		}
