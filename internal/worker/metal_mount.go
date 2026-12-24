@@ -101,7 +101,7 @@ func (e *Engine) metalToolchainCheck(jobID string) nestedMountCheck {
 // unmount it, so it can do nothing the job could not. Every other mount is
 // left to the cleanup pass, which refuses it as contamination. An unmount
 // that fails leaves the workspace in place for recovery to retry, without
-// contamination.
+// contamination. An entry deleted meanwhile is skipped (see walkWorkspace).
 func (e *Engine) unmountMetalToolchain(ctx context.Context, m *manifest) error {
 	dir, err := e.workspaces.OpenFile(m.JobID, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if os.IsNotExist(err) {
@@ -120,24 +120,30 @@ func (e *Engine) unmountMetalToolchain(ctx context.Context, m *manifest) error {
 	var workspaces, workspace unix.Stat_t
 	err = errors.Join(fstatFD(int(parent.Fd()), &workspaces), fstatFD(int(dir.Fd()), &workspace))
 	parent.Close()
-	if err != nil || workspace.Dev != workspaces.Dev {
+	if err != nil {
 		dir.Close()
-		return err
+		return fmt.Errorf("stat workspace of job %s: %w", strconv.Quote(m.JobID), err)
 	}
+	if workspace.Dev != workspaces.Dev {
+		dir.Close()
+		return nil
+	}
+	rel := ""
 	for _, name := range strings.Split(metalToolchainMounts, "/") {
+		rel = path.Join(rel, name)
 		fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		dir.Close()
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 			return nil
 		}
 		if err != nil {
-			return err
+			return workspaceError("open", rel, err)
 		}
 		dir = os.NewFile(uintptr(fd), name)
 		var opened unix.Stat_t
 		if err := fstatFD(fd, &opened); err != nil {
 			dir.Close()
-			return err
+			return workspaceError("stat opened", rel, err)
 		}
 		if opened.Dev != workspace.Dev {
 			dir.Close()
@@ -151,7 +157,7 @@ func (e *Engine) unmountMetalToolchain(ctx context.Context, m *manifest) error {
 	}
 	var found []mounted
 	for count := 0; ; {
-		names, readErr := dir.Readdirnames(128)
+		names, readErr := readWorkspaceNames(dir, rel, true)
 		if readErr != nil && readErr != io.EOF {
 			return readErr
 		}
@@ -161,7 +167,10 @@ func (e *Engine) unmountMetalToolchain(ctx context.Context, m *manifest) error {
 			}
 			var st unix.Stat_t
 			if err := lstatAt(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				return err
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return workspaceError("stat", path.Join(rel, name), err)
 			}
 			if st.Dev != workspace.Dev && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 				found = append(found, mounted{name, uint64(st.Dev)})
@@ -194,8 +203,14 @@ func (e *Engine) unmountMetalToolchain(ctx context.Context, m *manifest) error {
 			return fmt.Errorf("unmount Xcode Metal toolchain image %s: %w", strconv.Quote(point), errors.Join(err, output.err, stderr.err, fmt.Errorf("exit %d signal %s: %s %s", result.ExitCode, result.Signal, output.String(), stderr.String())))
 		}
 		var after unix.Stat_t
-		if err := lstatAt(int(dir.Fd()), f.name, &after, unix.AT_SYMLINK_NOFOLLOW); err != nil || after.Dev != workspace.Dev {
-			return errors.Join(err, fmt.Errorf("unmount Xcode Metal toolchain image %s: still mounted", strconv.Quote(point)))
+		if err := lstatAt(int(dir.Fd()), f.name, &after, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return workspaceError("stat unmounted", path.Join(rel, f.name), err)
+		}
+		if after.Dev != workspace.Dev {
+			return fmt.Errorf("unmount Xcode Metal toolchain image %s: still mounted", strconv.Quote(point))
 		}
 	}
 	return nil

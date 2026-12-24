@@ -4,33 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
-)
 
-// attachImage mounts a fresh 4 MB HFS+ image at mountPoint, as any user can
-// at a directory it owns, and detaches it when the test ends.
-func attachImage(t *testing.T, mountPoint string) {
-	t.Helper()
-	image := filepath.Join(t.TempDir(), "device.dmg")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "create", "-quiet", "-megabytes", "4", "-fs", "HFS+", "-volname", "device", image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil create unavailable: %v %s", err, out)
-	}
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", mountPoint, image).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil attach unavailable: %v %s", err, out)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", "-quiet", "-force", mountPoint).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach: %v %s", err, out)
-		}
-	})
-}
+	"github.com/jerryfane/macserve/internal/mounttest"
+)
 
 // Jobs run with HOME at <workspace>/home, so CoreDevice could mount its devicefs
 // there. Cleanup must refuse, never delete inside a mounted filesystem.
@@ -40,7 +19,7 @@ func TestWorkspaceCleanupNeverEntersNestedMount(t *testing.T) {
 	if err := os.MkdirAll(mountPoint, 0700); err != nil {
 		t.Fatal(err)
 	}
-	attachImage(t, mountPoint)
+	mounttest.Attach(t, mountPoint)
 	device := filepath.Join(mountPoint, "device-node-stand-in")
 	if err := os.WriteFile(device, []byte("mounted"), 0600); err != nil {
 		t.Fatal(err)
@@ -73,7 +52,7 @@ func TestWorkspaceBudgetAndLockfilesRefuseRealMount(t *testing.T) {
 	if err := os.MkdirAll(mountPoint, 0700); err != nil {
 		t.Fatal(err)
 	}
-	attachImage(t, mountPoint)
+	mounttest.Attach(t, mountPoint)
 	if err := os.WriteFile(filepath.Join(mountPoint, "Package.resolved"), []byte("{}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +77,7 @@ func TestWorkspaceCleanupRefusesRealMountAtJobRoot(t *testing.T) {
 	if err := os.Mkdir(jobDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	attachImage(t, jobDir)
+	mounttest.Attach(t, jobDir)
 	kept := filepath.Join(jobDir, "kept")
 	if err := os.WriteFile(kept, []byte("mounted"), 0600); err != nil {
 		t.Fatal(err)

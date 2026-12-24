@@ -84,16 +84,16 @@ func (e *Engine) lanes() int { return max(e.options.Lanes, 1) }
 // laneMode reports whether jobs may overlap.
 func (e *Engine) laneMode() bool { return e.lanes() > 1 }
 
-// changedLocked wakes every enter and Recover waiting for the account; mu is
-// held.
+// changedLocked wakes every enter waiting for the account; mu is held.
 func (e *Engine) changedLocked() {
 	close(e.changed)
 	e.changed = make(chan struct{})
 }
 
 // enter admits job into a lane. solo reports that no other job runs, so the
-// job holds the whole account until releaseAccount. It waits while Recover
-// works or another job holds the account for a full-account step.
+// job holds the whole account until releaseAccount. It waits while a Recover
+// works or waits for its turn, or another job holds the account for a
+// full-account step.
 func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error) {
 	for {
 		e.mu.Lock()
@@ -111,8 +111,8 @@ func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error
 				return false, ErrBusy
 			}
 		} else {
-			// A Recover in progress may end the drain.
-			if e.drain != "" && !e.recovering {
+			// A Recover in progress or waiting may end the drain.
+			if e.drain != "" && e.recovering == 0 {
 				reason := e.drain
 				e.mu.Unlock()
 				return false, fmt.Errorf("%w: %s", ErrDrain, reason)
@@ -129,7 +129,7 @@ func (e *Engine) enter(ctx context.Context, job model.Job) (solo bool, err error
 				return false, ErrBusy
 			}
 		}
-		if e.accountHeld == "" && !e.recovering {
+		if e.accountHeld == "" && e.recovering == 0 {
 			solo = len(e.running) == 0
 			e.running[job.ID] = &laneEntry{start: e.options.Now(), exclusive: job.Exclusive(), script: job.Profile.Concurrent()}
 			if solo && e.laneMode() {

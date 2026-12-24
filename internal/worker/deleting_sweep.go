@@ -155,7 +155,7 @@ func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, o
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			failures.add(fmt.Errorf("%s: %w", strconv.Quote(name), err))
+			failures.add(fmt.Errorf("%s: stat: %w", strconv.Quote(name), err))
 			continue
 		}
 		kind := entry.Mode & unix.S_IFMT
@@ -176,7 +176,7 @@ func sweepDeletingDir(ctx context.Context, dir *os.File, baseStat unix.Stat_t, o
 				flags = unix.AT_REMOVEDIR
 			}
 			if err := unix.Unlinkat(int(dir.Fd()), name, flags); err != nil && !errors.Is(err, unix.ENOENT) {
-				failures.add(fmt.Errorf("%s: %w", strconv.Quote(name), err))
+				failures.add(fmt.Errorf("%s: remove: %w", strconv.Quote(name), err))
 			}
 			continue
 		}
@@ -209,14 +209,14 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("open: %w", err)
 	}
 	child := os.NewFile(uintptr(fd), name)
 
 	var opened unix.Stat_t
 	if err := fstatFD(fd, &opened); err != nil {
 		child.Close()
-		return err
+		return fmt.Errorf("stat opened: %w", err)
 	}
 	if opened.Dev != listed.Dev {
 		child.Close()
@@ -228,7 +228,7 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 	}
 
 	names, readErr := child.Readdirnames(-1)
-	if readErr != nil {
+	if readErr != nil && !errors.Is(readErr, unix.ENOENT) {
 		child.Close()
 		return readErr
 	}
@@ -244,7 +244,7 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			failures.add(fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
+			failures.add(fmt.Errorf("%s: stat: %w", strconv.Quote(entryName), err))
 			continue
 		}
 		if st.Dev != listed.Dev {
@@ -263,7 +263,7 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 			continue
 		}
 		if err := unix.Unlinkat(fd, entryName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			failures.add(fmt.Errorf("%s: %w", strconv.Quote(entryName), err))
+			failures.add(fmt.Errorf("%s: remove: %w", strconv.Quote(entryName), err))
 		}
 	}
 
@@ -280,7 +280,7 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 		return err
 	}
 	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
-		return err
+		return fmt.Errorf("remove: %w", err)
 	}
 	return nil
 }

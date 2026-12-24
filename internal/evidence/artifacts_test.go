@@ -302,6 +302,142 @@ func TestCollectRollbackLeavesPreexistingExportsUntouched(t *testing.T) {
 	}
 }
 
+// errHook calls hook at every context check of a collection.
+type errHook struct {
+	context.Context
+	hook func()
+}
+
+func (c errHook) Err() error {
+	c.hook()
+	return c.Context.Err()
+}
+
+// A system service can still delete job files while they are collected
+// (#309). A vanished entry is skipped; a required rule left without a match
+// still fails, and so does a directory that gained an entry.
+func TestCollectWhileEntriesChange(t *testing.T) {
+	remove := func(t *testing.T, name string) {
+		if err := os.RemoveAll(name); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		rules []model.ArtifactRule
+		// change runs at the at'th context check after the first export began;
+		// a directory's third comes after it was listed.
+		at     int
+		change func(t *testing.T, root string)
+		want   []string
+		err    string
+	}{
+		"selected file": {
+			rules: []model.ArtifactRule{{Path: "*.log", Required: true}}, at: 1,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "b.log")) },
+			want:   []string{"a.log"},
+		},
+		"required file": {
+			rules: []model.ArtifactRule{{Path: "a.log"}, {Path: "b.log", Required: true}}, at: 1,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "b.log")) },
+			err:    `required pattern "b.log" did not match`,
+		},
+		"file being copied": {
+			rules: []model.ArtifactRule{{Path: "a.log", Required: true}}, at: 2,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "a.log")) },
+			want:   []string{"a.log"},
+		},
+		"archived child": {
+			rules: []model.ArtifactRule{{Path: "dir", Required: true}}, at: 3,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "dir", "y")) },
+			want:   []string{"dir.tar.gz"},
+		},
+		"selected directory loses an entry": {
+			rules: []model.ArtifactRule{{Path: "a.log"}, {Path: "dir", Required: true}}, at: 1,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "dir", "y")) },
+			want:   []string{"a.log", "dir.tar.gz"},
+		},
+		"required directory": {
+			rules: []model.ArtifactRule{{Path: "dir", Required: true}}, at: 3,
+			change: func(t *testing.T, root string) { remove(t, filepath.Join(root, "dir")) },
+			err:    `required pattern "dir" did not match`,
+		},
+		"added child": {
+			rules: []model.ArtifactRule{{Path: "dir"}}, at: 3,
+			change: func(t *testing.T, root string) { artifactFile(t, root, "dir/z", "new") },
+			err:    "directory changed during collection",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, dest := t.TempDir(), artifactExportDir(t)
+			for _, file := range []string{"a.log", "b.log", "dir/x", "dir/y"} {
+				artifactFile(t, root, file, file)
+			}
+			// A change within one clock tick would not show in the mtime.
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(filepath.Join(root, "dir"), old, old); err != nil {
+				t.Fatal(err)
+			}
+			checks := 0
+			ctx := errHook{context.Background(), func() {
+				if partial, _ := filepath.Glob(filepath.Join(dest, ".partial-*")); len(partial) == 0 && checks == 0 {
+					return
+				}
+				if checks++; checks == tc.at {
+					tc.change(t, root)
+				}
+			}}
+			artifacts, err := Collect(ctx, root, tc.rules, dest, Limits{}, time.Now())
+			if checks < tc.at {
+				t.Fatalf("only %d context checks", checks)
+			}
+			if tc.err != "" {
+				if !errors.Is(err, ErrArtifact) || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("err = %v, want %q", err, tc.err)
+				}
+				assertNoExports(t, dest)
+				return
+			}
+			var got []string
+			for _, a := range artifacts {
+				got = append(got, a.Name)
+			}
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("collected %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// Everything listed before the first directory is matched can be gone by the
+// time it is opened.
+func TestCollectSkipsMatchDeletedBeforeItsOpen(t *testing.T) {
+	root, dest := t.TempDir(), artifactExportDir(t)
+	artifactFile(t, root, "a/build.log", "a")
+	artifactFile(t, root, "b/build.log", "b")
+	dir, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Checks: Collect, the root's listing, the first directory's listing.
+	checks := 0
+	ctx := errHook{context.Background(), func() {
+		if checks++; checks == 3 {
+			if err := os.RemoveAll(filepath.Join(root, listed[1])); err != nil {
+				t.Error(err)
+			}
+		}
+	}}
+	artifacts, err := Collect(ctx, root, []model.ArtifactRule{{Path: "*/build.log", Required: true}}, dest, Limits{}, time.Now())
+	if err != nil || len(artifacts) != 1 || artifacts[0].Name != listed[0]+"/build.log" {
+		t.Fatalf("collected %+v, %v", artifacts, err)
+	}
+}
+
 type mutateArtifactWriter struct {
 	mutate func()
 	data   bytes.Buffer

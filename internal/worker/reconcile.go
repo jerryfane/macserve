@@ -246,19 +246,20 @@ func resetLaunchAgents(ctx context.Context, home string) error {
 // walkWorkspace, any nested filesystem (one the job attached under
 // LaunchAgents, or a mount on Library or LaunchAgents itself) is contamination:
 // a dry pass refuses before anything is removed, and the removal pass re-checks
-// every directory it opens, so a mount that appears later is refused too.
+// every directory it opens, so a mount that appears later is refused too. An
+// entry deleted meanwhile needs no removal.
 func resetLaunchAgentsWithStat(ctx context.Context, home string, statat func(int, string, *unix.Stat_t, int) error) error {
 	if err := inspectLaunchAgents(home); !errors.Is(err, ErrContamination) {
 		return err
 	}
 	homeFD, err := unix.Open(home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("open job home: %w", err)
 	}
 	defer unix.Close(homeFD)
 	var st unix.Stat_t
 	if err := unix.Fstat(homeFD, &st); err != nil {
-		return err
+		return fmt.Errorf("stat job home: %w", err)
 	}
 	device := uint64(st.Dev)
 	fd := homeFD
@@ -266,6 +267,9 @@ func resetLaunchAgentsWithStat(ctx context.Context, home string, statat func(int
 		next, err := openSameDevice(fd, name, device, statat)
 		if fd != homeFD {
 			unix.Close(fd)
+		}
+		if errors.Is(err, unix.ENOENT) {
+			return nil
 		}
 		if err != nil {
 			return err
@@ -278,7 +282,10 @@ func resetLaunchAgentsWithStat(ctx context.Context, home string, statat func(int
 			return err
 		}
 	}
-	return unix.Fsync(fd)
+	if err := unix.Fsync(fd); err != nil {
+		return fmt.Errorf("sync LaunchAgents: %w", err)
+	}
+	return nil
 }
 
 // openSameDevice opens a child directory without following links and refuses
@@ -286,21 +293,22 @@ func resetLaunchAgentsWithStat(ctx context.Context, home string, statat func(int
 func openSameDevice(parent int, name string, device uint64, statat func(int, string, *unix.Stat_t, int) error) (int, error) {
 	var st unix.Stat_t
 	if err := statat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return -1, err
+		return -1, fmt.Errorf("stat LaunchAgents path %q: %w", name, err)
 	}
 	if uint64(st.Dev) != device {
 		return -1, fmt.Errorf("%w: nested mount at LaunchAgents path %q", ErrContamination, name)
 	}
 	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("open LaunchAgents path %q: %w", name, err)
 	}
-	if err := unix.Fstat(fd, &st); err != nil || uint64(st.Dev) != device {
+	if err := unix.Fstat(fd, &st); err != nil {
 		unix.Close(fd)
-		if err == nil {
-			err = fmt.Errorf("%w: nested mount at LaunchAgents path %q", ErrContamination, name)
-		}
-		return -1, err
+		return -1, fmt.Errorf("stat opened LaunchAgents path %q: %w", name, err)
+	}
+	if uint64(st.Dev) != device {
+		unix.Close(fd)
+		return -1, fmt.Errorf("%w: nested mount at LaunchAgents path %q", ErrContamination, name)
 	}
 	return fd, nil
 }
@@ -315,13 +323,16 @@ func clearSameDevice(ctx context.Context, fd int, device uint64, remove bool, st
 	}
 	// A fresh open file description reads from the start on every pass.
 	listFD, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("open LaunchAgents directory: %w", err)
 	}
 	dir := os.NewFile(uintptr(listFD), "LaunchAgents")
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
-	if err != nil {
+	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
 	for _, name := range names {
@@ -333,13 +344,16 @@ func clearSameDevice(ctx context.Context, fd int, device uint64, remove bool, st
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			return err
+			return fmt.Errorf("stat LaunchAgents entry %q: %w", name, err)
 		}
 		if uint64(st.Dev) != device {
 			return fmt.Errorf("%w: nested mount at LaunchAgents entry %q", ErrContamination, name)
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			child, err := openSameDevice(fd, name, device, statat)
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -350,14 +364,14 @@ func clearSameDevice(ctx context.Context, fd int, device uint64, remove bool, st
 			}
 			if remove {
 				if err := unix.Unlinkat(fd, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
-					return err
+					return fmt.Errorf("remove LaunchAgents entry %q: %w", name, err)
 				}
 			}
 			continue
 		}
 		if remove {
 			if err := unix.Unlinkat(fd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return err
+				return fmt.Errorf("remove LaunchAgents entry %q: %w", name, err)
 			}
 		}
 	}

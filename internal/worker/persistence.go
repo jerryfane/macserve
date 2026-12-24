@@ -371,6 +371,9 @@ func inspectLaunchAgents(home string) error {
 		}
 	}
 	dir, err := root.Open("Library/LaunchAgents")
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -379,7 +382,7 @@ func inspectLaunchAgents(home string) error {
 	if len(names) != 0 {
 		return fmt.Errorf("%w: job-user LaunchAgents present", ErrContamination)
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !errors.Is(err, io.EOF) && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

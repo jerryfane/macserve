@@ -93,16 +93,20 @@ func validArchiveName(name string) bool {
 // byte order, with its lstat facts and slash path. It works on directory
 // descriptors: it never follows a symlink, and it refuses any entry or opened
 // directory on a device other than device. visit decides whether to descend
-// a directory. Nothing may still write the tree (the job UID has been
-// stopped), so a vanished entry is refused, not skipped; maxEntries bounds
-// the walk.
-func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntries int, statat statAt, visit func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error)) error {
+// a directory. The job UID has been stopped, but system services can still
+// be deleting job files: a vanished entry is skipped, unless required (nil
+// requires every entry) reports that the caller needs it, and then it is
+// refused. maxEntries bounds the walk.
+func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntries int, statat statAt, required func(rel string) bool, visit func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error)) error {
 	var top unix.Stat_t
 	if err := fstatFD(int(dir.Fd()), &top); err != nil {
-		return err
+		return fmt.Errorf("stat archive tree root: %w", err)
 	}
 	if uint64(top.Dev) != device {
 		return archiveRefusal("tree root is on another device")
+	}
+	gone := func(rel string, err error) bool {
+		return errors.Is(err, unix.ENOENT) && required != nil && !required(rel)
 	}
 	entries := 0
 	var walk func(*os.File, string) error
@@ -110,8 +114,8 @@ func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntrie
 		var names []string
 		for {
 			batch, readErr := dir.Readdirnames(256)
-			if readErr != nil && readErr != io.EOF {
-				return readErr
+			if readErr != nil && readErr != io.EOF && (prefix == "" || !gone(prefix, readErr)) {
+				return fmt.Errorf("list archive entry %s: %w", strconv.Quote(prefix), readErr)
 			}
 			if entries += len(batch); entries > maxEntries {
 				return archiveRefusal("more than %d entries", maxEntries)
@@ -129,7 +133,10 @@ func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntrie
 			rel := path.Join(prefix, name)
 			var stat unix.Stat_t
 			if err := statat(int(dir.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				return fmt.Errorf("archive entry %s: %w", strconv.Quote(rel), err)
+				if gone(rel, err) {
+					continue
+				}
+				return fmt.Errorf("stat archive entry %s: %w", strconv.Quote(rel), err)
 			}
 			if uint64(stat.Dev) != device {
 				return archiveRefusal("mount point at %s", strconv.Quote(rel))
@@ -143,7 +150,10 @@ func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntrie
 			}
 			child, err := openDirAt(dir, name, device)
 			if err != nil {
-				return fmt.Errorf("archive entry %s: %w", strconv.Quote(rel), err)
+				if gone(rel, err) {
+					continue
+				}
+				return fmt.Errorf("open archive entry %s: %w", strconv.Quote(rel), err)
 			}
 			var opened unix.Stat_t
 			if err = fstatFD(int(child.Fd()), &opened); err == nil && (uint64(opened.Ino) != uint64(stat.Ino) || uint64(opened.Dev) != uint64(stat.Dev)) {
@@ -219,7 +229,8 @@ func scanArchive(ctx context.Context, root *os.File, device uint64, limits archi
 
 // scanTree is scanArchive of the entries keep accepts by slash path: an
 // entry it refuses is neither listed, descended nor checked. A nil keep
-// accepts every entry.
+// accepts every entry. The tree is a required artifact, so an accepted entry
+// that vanishes refuses it: it must never be sealed with a file missing.
 func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveLimits, statat statAt, keep func(rel string) bool) (*archiveTree, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(root.Fd()), &top); err != nil {
@@ -228,7 +239,7 @@ func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveL
 	tree := &archiveTree{root: root, device: device, nodes: []archiveNode{{rel: "", dir: true, perm: uint32(top.Mode) & 0o7777, dev: uint64(top.Dev), ino: uint64(top.Ino)}}}
 	folded := map[string]string{}
 	var total int64
-	err := walkDescriptors(ctx, root, device, limits.entries-1, statat, func(_ *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
+	err := walkDescriptors(ctx, root, device, limits.entries-1, statat, keep, func(_ *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
 		if keep != nil && !keep(rel) {
 			return false, nil
 		}
@@ -282,12 +293,12 @@ func (t *archiveTree) open(n archiveNode) (*os.File, error) {
 	}
 	file, err := openPathAt(t.root, n.rel, t.device)
 	if err != nil {
-		return nil, fmt.Errorf("archive entry %s: %w", strconv.Quote(n.rel), err)
+		return nil, fmt.Errorf("open archive entry %s: %w", strconv.Quote(n.rel), err)
 	}
 	var stat unix.Stat_t
 	if err := fstatFD(int(file.Fd()), &stat); err != nil {
 		file.Close()
-		return nil, err
+		return nil, fmt.Errorf("stat archive entry %s: %w", strconv.Quote(n.rel), err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || uint64(stat.Dev) != n.dev || uint64(stat.Ino) != n.ino || stat.Size != n.size || uint32(stat.Mode)&0o7777 != n.perm || uint64(stat.Nlink) != 1 {
 		file.Close()

@@ -56,7 +56,7 @@ func openJobTempDir(base, canonicalPath string, jobUID uint32) (*os.File, unix.S
 	var st unix.Stat_t
 	if err := fstatFD(fd, &st); err != nil {
 		file.Close()
-		return nil, unix.Stat_t{}, err
+		return nil, unix.Stat_t{}, fmt.Errorf("stat job temp dir %s: %w", canonicalPath, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		file.Close()

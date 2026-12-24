@@ -41,6 +41,9 @@ func repairEntryFlags(dir *os.File, name string, before, base *unix.Stat_t, owne
 	if err := unix.Fstat(fd, &current); err != nil {
 		return err
 	}
+	if current.Nlink == 0 {
+		return unix.ENOENT // deleted since it was opened
+	}
 	if current.Dev != before.Dev || current.Ino != before.Ino || current.Uid != before.Uid || current.Nlink != 1 || current.Mode&unix.S_IFMT != before.Mode&unix.S_IFMT {
 		return errors.New("immutable workspace entry changed before repair")
 	}
