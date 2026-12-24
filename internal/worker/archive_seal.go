@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -75,7 +74,8 @@ type sealedTar struct {
 // owner names, mtime the Unix epoch and no access or change times;
 // directories are 0755, regular files 0755 when any execute bit is set and
 // 0644 otherwise. Each file is re-opened and must be the scanned inode,
-// unchanged. The same tree always yields the same bytes.
+// unchanged, as must every scanned directory at the end. The same tree always
+// yields the same bytes.
 func sealTree(ctx context.Context, tree *archiveTree, out io.Writer, maxBytes int64, tarName func(archiveNode) string) (sealedTar, error) {
 	type entry struct {
 		name string
@@ -118,7 +118,7 @@ func sealTree(ctx context.Context, tree *archiveTree, out io.Writer, maxBytes in
 			return sealedTar{}, err
 		}
 	}
-	if err := errors.Join(tw.Close(), buffered.Flush()); err != nil {
+	if err := errors.Join(tw.Close(), buffered.Flush(), recheckDirs(ctx, tree.root, tree.device, tree.dirs)); err != nil {
 		return sealedTar{}, err
 	}
 	slices.Sort(executables)
@@ -140,7 +140,7 @@ func sealFile(ctx context.Context, tree *archiveTree, tw *tar.Writer, header *ta
 	}
 	var extra [1]byte
 	if count, readErr := file.Read(extra[:]); written != n.size || count != 0 || readErr != io.EOF {
-		return archiveRefusal("%s changed while sealing", strconv.Quote(n.rel))
+		return archiveChanged(n.rel)
 	}
 	return nil
 }

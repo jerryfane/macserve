@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"golang.org/x/sys/unix"
@@ -413,7 +414,7 @@ func TestSealArchiveRefusesOverBudgetAndChangedFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, fixtureApp, "Assets.car"), []byte("changed after scanning"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := sealArchive(context.Background(), tree, io.Discard, fixtureLimits.bytes); err == nil || !strings.Contains(err.Error(), "changed after scanning") {
+	if _, _, err := sealArchive(context.Background(), tree, io.Discard, fixtureLimits.bytes); err == nil || !errors.Is(err, evidence.ErrChanged) {
 		t.Fatalf("changed file: %v", err)
 	}
 }

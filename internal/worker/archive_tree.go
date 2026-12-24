@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/jerryfane/macserve/internal/evidence"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,6 +28,7 @@ type archiveNode struct {
 	size int64
 	dev  uint64
 	ino  uint64
+	ctim unix.Timespec
 }
 
 // archiveTree is an opened .xcarchive directory and its scanned entries,
@@ -34,6 +36,7 @@ type archiveNode struct {
 type archiveTree struct {
 	root   *os.File
 	device uint64
+	dirs   evidence.Listing
 	nodes  []archiveNode
 	index  map[string]int
 }
@@ -75,6 +78,17 @@ func archiveRefusal(format string, args ...any) error {
 	return fmt.Errorf("archive refused: "+format, args...)
 }
 
+// archiveChanged is an inconsistent read of the entry rel, which
+// evidence.Reread repeats.
+func archiveChanged(rel string) error {
+	return archiveRefusal("%s %w", strconv.Quote(rel), evidence.ErrChanged)
+}
+
+// recheckDirs ends a read of the listed directories below root.
+func recheckDirs(ctx context.Context, root *os.File, device uint64, listed evidence.Listing) error {
+	return listed.Recheck(ctx, func(name string) (*os.File, error) { return openPathAt(root, name, device) })
+}
+
 // validArchiveName reports whether a directory entry name may appear in a
 // sealed archive: valid UTF-8 without control characters or backslashes.
 func validArchiveName(name string) bool {
@@ -92,50 +106,50 @@ func validArchiveName(name string) bool {
 // walkDescriptors visits every entry beneath dir, each directory's names in
 // byte order, with its lstat facts and slash path. It works on directory
 // descriptors: it never follows a symlink, and it refuses any entry or opened
-// directory on a device other than device. visit decides whether to descend
-// a directory. The job UID has been stopped, but system services can still
-// be deleting job files: a vanished entry is skipped, unless required (nil
-// requires every entry) reports that the caller needs it, and then it is
-// refused. maxEntries bounds the walk.
-func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntries int, statat statAt, required func(rel string) bool, visit func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error)) error {
+// directory on a device other than device. listed, unless nil, gets
+// every directory's entries, and visit decides whether to descend a directory. maxEntries bounds the walk. The caller runs it in an
+// evidence.Reread and, once done reading, rechecks the returned directories.
+func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntries int, listed func(rel string, entries []os.DirEntry), visit func(parent *os.File, name, rel string, stat *unix.Stat_t) (bool, error)) (evidence.Listing, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(dir.Fd()), &top); err != nil {
-		return fmt.Errorf("stat archive tree root: %w", err)
+		return nil, fmt.Errorf("stat archive tree root: %w", err)
 	}
 	if uint64(top.Dev) != device {
-		return archiveRefusal("tree root is on another device")
+		return nil, archiveRefusal("tree root is on another device")
 	}
-	gone := func(rel string, err error) bool {
-		return errors.Is(err, unix.ENOENT) && required != nil && !required(rel)
-	}
+	var dirs evidence.Listing
 	entries := 0
 	var walk func(*os.File, string) error
 	walk = func(dir *os.File, prefix string) error {
-		var names []string
+		if err := dirs.Add(dir, path.Join(".", prefix)); err != nil {
+			return err
+		}
+		var found []os.DirEntry
 		for {
-			batch, readErr := dir.Readdirnames(256)
-			if readErr != nil && readErr != io.EOF && (prefix == "" || !gone(prefix, readErr)) {
+			batch, readErr := dir.ReadDir(256)
+			if readErr != nil && readErr != io.EOF {
 				return fmt.Errorf("list archive entry %s: %w", strconv.Quote(prefix), readErr)
 			}
 			if entries += len(batch); entries > maxEntries {
 				return archiveRefusal("more than %d entries", maxEntries)
 			}
-			names = append(names, batch...)
-			if readErr == io.EOF || len(batch) == 0 {
+			found = append(found, batch...)
+			if readErr == io.EOF {
 				break
 			}
 		}
-		slices.Sort(names)
-		for _, name := range names {
+		if listed != nil {
+			listed(prefix, found)
+		}
+		slices.SortFunc(found, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+		for _, entry := range found {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			name := entry.Name()
 			rel := path.Join(prefix, name)
 			var stat unix.Stat_t
-			if err := statat(int(dir.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				if gone(rel, err) {
-					continue
-				}
+			if err := lstatAt(int(dir.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				return fmt.Errorf("stat archive entry %s: %w", strconv.Quote(rel), err)
 			}
 			if uint64(stat.Dev) != device {
@@ -150,14 +164,11 @@ func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntrie
 			}
 			child, err := openDirAt(dir, name, device)
 			if err != nil {
-				if gone(rel, err) {
-					continue
-				}
 				return fmt.Errorf("open archive entry %s: %w", strconv.Quote(rel), err)
 			}
 			var opened unix.Stat_t
 			if err = fstatFD(int(child.Fd()), &opened); err == nil && (uint64(opened.Ino) != uint64(stat.Ino) || uint64(opened.Dev) != uint64(stat.Dev)) {
-				err = archiveRefusal("%s changed while walking", strconv.Quote(rel))
+				err = archiveChanged(rel)
 			}
 			if err == nil {
 				err = walk(child, rel)
@@ -169,7 +180,8 @@ func walkDescriptors(ctx context.Context, dir *os.File, device uint64, maxEntrie
 		}
 		return nil
 	}
-	return walk(dir, "")
+	err := walk(dir, "")
+	return dirs, err
 }
 
 // openDirAt opens the directory name below parent without following a
@@ -218,20 +230,14 @@ func openPathAt(root *os.File, rel string, device uint64) (*os.File, error) {
 	return os.NewFile(uintptr(fd), rel), nil
 }
 
-// scanArchive lists the tree below root, refusing what a sealed archive may
+// scanTree lists the tree below root, refusing what a sealed archive may
 // not hold: symlinks, hard-linked files, special files, mount points, names
 // that are not UTF-8 or hold control characters or backslashes, names that
 // collide case-insensitively within a directory, paths over maxArchivePath,
-// and more entries or regular-file bytes than limits.
-func scanArchive(ctx context.Context, root *os.File, device uint64, limits archiveLimits, statat statAt) (*archiveTree, error) {
-	return scanTree(ctx, root, device, limits, statat, nil)
-}
-
-// scanTree is scanArchive of the entries keep accepts by slash path: an
-// entry it refuses is neither listed, descended nor checked. A nil keep
-// accepts every entry. The tree is a required artifact, so an accepted entry
-// that vanishes refuses it: it must never be sealed with a file missing.
-func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveLimits, statat statAt, keep func(rel string) bool) (*archiveTree, error) {
+// and more entries or regular-file bytes than limits. An entry whose slash path
+// keep refuses is neither listed, descended nor checked; a nil keep accepts
+// every entry.
+func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveLimits, keep func(rel string) bool) (*archiveTree, error) {
 	var top unix.Stat_t
 	if err := fstatFD(int(root.Fd()), &top); err != nil {
 		return nil, err
@@ -239,7 +245,7 @@ func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveL
 	tree := &archiveTree{root: root, device: device, nodes: []archiveNode{{rel: "", dir: true, perm: uint32(top.Mode) & 0o7777, dev: uint64(top.Dev), ino: uint64(top.Ino)}}}
 	folded := map[string]string{}
 	var total int64
-	err := walkDescriptors(ctx, root, device, limits.entries-1, statat, keep, func(_ *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
+	dirs, err := walkDescriptors(ctx, root, device, limits.entries-1, nil, func(_ *os.File, name, rel string, stat *unix.Stat_t) (bool, error) {
 		if keep != nil && !keep(rel) {
 			return false, nil
 		}
@@ -254,7 +260,7 @@ func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveL
 			return false, archiveRefusal("%s and %s collide case-insensitively", strconv.Quote(other), strconv.Quote(rel))
 		}
 		folded[key] = rel
-		node := archiveNode{rel: rel, perm: uint32(stat.Mode) & 0o7777, size: stat.Size, dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
+		node := archiveNode{rel: rel, perm: uint32(stat.Mode) & 0o7777, size: stat.Size, dev: uint64(stat.Dev), ino: uint64(stat.Ino), ctim: stat.Ctim}
 		switch stat.Mode & unix.S_IFMT {
 		case unix.S_IFDIR:
 			node.dir = true
@@ -277,6 +283,7 @@ func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveL
 	if err != nil {
 		return nil, err
 	}
+	tree.dirs = dirs
 	slices.SortFunc(tree.nodes, func(a, b archiveNode) int { return strings.Compare(a.rel, b.rel) })
 	tree.index = make(map[string]int, len(tree.nodes))
 	for i, n := range tree.nodes {
@@ -286,7 +293,7 @@ func scanTree(ctx context.Context, root *os.File, device uint64, limits archiveL
 }
 
 // open opens a scanned regular file and verifies it is the scanned inode,
-// unchanged in size and mode, still singly linked.
+// unchanged and still singly linked.
 func (t *archiveTree) open(n archiveNode) (*os.File, error) {
 	if n.dir || n.rel == "" {
 		return nil, errors.New("not a regular archive file")
@@ -300,9 +307,9 @@ func (t *archiveTree) open(n archiveNode) (*os.File, error) {
 		file.Close()
 		return nil, fmt.Errorf("stat archive entry %s: %w", strconv.Quote(n.rel), err)
 	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || uint64(stat.Dev) != n.dev || uint64(stat.Ino) != n.ino || stat.Size != n.size || uint32(stat.Mode)&0o7777 != n.perm || uint64(stat.Nlink) != 1 {
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || uint64(stat.Dev) != n.dev || uint64(stat.Ino) != n.ino || stat.Size != n.size || stat.Ctim != n.ctim || uint64(stat.Nlink) != 1 {
 		file.Close()
-		return nil, archiveRefusal("%s changed after scanning", strconv.Quote(n.rel))
+		return nil, archiveChanged(n.rel)
 	}
 	return file, nil
 }
@@ -322,7 +329,7 @@ func (t *archiveTree) read(ctx context.Context, n archiveNode, limit int64) ([]b
 		return nil, err
 	}
 	if int64(len(data)) != n.size {
-		return nil, archiveRefusal("%s changed while reading", strconv.Quote(n.rel))
+		return nil, archiveChanged(n.rel)
 	}
 	return data, nil
 }
