@@ -142,5 +142,5 @@ func sealFile(ctx context.Context, tree *archiveTree, tw *tar.Writer, header *ta
 	if count, readErr := file.Read(extra[:]); written != n.size || count != 0 || readErr != io.EOF {
 		return archiveChanged(n.rel)
 	}
-	return nil
+	return n.unchanged(file)
 }

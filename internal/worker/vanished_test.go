@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/jerryfane/macserve/internal/evidence"
 )
 
 // A system service can still delete job files after a job's commands (#309).
@@ -196,5 +199,81 @@ func TestLockfileVanishesAfterOpen(t *testing.T) {
 	digests, err := lockfiles(context.Background(), root, uint32(os.Geteuid()), false)
 	if err != nil || len(digests) != 0 {
 		t.Fatalf("vanished lockfile: %v %v", digests, err)
+	}
+}
+
+// An executable that changes between the scan and its Mach-O check is an
+// inconsistent read, which is read again, not a refused archive.
+func TestArchiveManifestReadsAChangedExecutableAgain(t *testing.T) {
+	dir, workspace := archiveWorkspace(t, archiveFixture())
+	var executable unix.Stat_t
+	if err := unix.Lstat(filepath.Join(dir, fixtureApp, "App"), &executable); err != nil {
+		t.Fatal(err)
+	}
+	saved := fstatFD
+	t.Cleanup(func() { fstatFD = saved })
+	fstatFD = func(fd int, st *unix.Stat_t) error {
+		err := saved(fd, st)
+		if st.Ino == executable.Ino && st.Dev == executable.Dev {
+			st.Ctim.Sec++
+		}
+		return err
+	}
+	_, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, fixtureSettings())
+	if !errors.Is(err, evidence.ErrChanged) {
+		t.Fatalf("changed executable: %v", err)
+	}
+}
+
+// rewriter rewrites file in place, at the same size, while its bytes pass by.
+type rewriter struct {
+	t       *testing.T
+	file    string
+	content []byte
+	done    bool
+}
+
+func (w *rewriter) Write(p []byte) (int, error) {
+	if w.done || !bytes.Contains(p, w.content[:4096]) {
+		return len(p), nil
+	}
+	w.done = true
+	var before, after unix.Stat_t
+	if err := unix.Lstat(w.file, &before); err != nil {
+		w.t.Fatal(err)
+	}
+	// A write within one clock tick of the scan would leave the same ctime.
+	for after = before; after.Ctim == before.Ctim; {
+		file, err := os.OpenFile(w.file, os.O_WRONLY, 0)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		_, err = file.Write(bytes.Repeat([]byte("x"), len(w.content)))
+		if err := errors.Join(err, file.Close(), unix.Lstat(w.file, &after)); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	return len(p), nil
+}
+
+// A file rewritten in place while it is sealed may be a mix of old and new
+// bytes, so the seal is not accepted.
+func TestSealArchiveRefusesAFileRewrittenWhileCopied(t *testing.T) {
+	content := bytes.Repeat([]byte("a"), 3<<20) // more than the seal buffers
+	files := archiveFixture()
+	files[fixtureApp+"/Assets.car"] = archiveFile{string(content), 0644}
+	dir, workspace := archiveWorkspace(t, files)
+	tree, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, fixtureSettings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.root.Close()
+	sink := &rewriter{t: t, file: filepath.Join(dir, fixtureApp, "Assets.car"), content: content}
+	_, _, err = sealArchive(context.Background(), tree, sink, fixtureLimits.bytes)
+	if !sink.done {
+		t.Fatal("the file was never copied")
+	}
+	if !errors.Is(err, evidence.ErrChanged) {
+		t.Fatalf("file rewritten while sealed: %v", err)
 	}
 }

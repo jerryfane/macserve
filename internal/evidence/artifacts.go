@@ -67,7 +67,7 @@ func Reread(ctx context.Context, read func() error) error {
 
 // sameStat reports whether nothing happened to an entry between two stats.
 func sameStat(a, b unix.Stat_t) bool {
-	return a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
+	return a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Nlink == b.Nlink && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
 }
 
 // listedDir is a directory's path below a read's root and its stat before it

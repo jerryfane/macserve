@@ -302,16 +302,24 @@ func (t *archiveTree) open(n archiveNode) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open archive entry %s: %w", strconv.Quote(n.rel), err)
 	}
-	var stat unix.Stat_t
-	if err := fstatFD(int(file.Fd()), &stat); err != nil {
+	if err := n.unchanged(file); err != nil {
 		file.Close()
-		return nil, fmt.Errorf("stat archive entry %s: %w", strconv.Quote(n.rel), err)
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || uint64(stat.Dev) != n.dev || uint64(stat.Ino) != n.ino || stat.Size != n.size || stat.Ctim != n.ctim || uint64(stat.Nlink) != 1 {
-		file.Close()
-		return nil, archiveChanged(n.rel)
+		return nil, err
 	}
 	return file, nil
+}
+
+// unchanged reports whether file is still exactly the scanned entry n. Asked
+// again after reading it, it also proves that no write mixed old and new bytes.
+func (n archiveNode) unchanged(file *os.File) error {
+	var stat unix.Stat_t
+	if err := fstatFD(int(file.Fd()), &stat); err != nil {
+		return fmt.Errorf("stat archive entry %s: %w", strconv.Quote(n.rel), err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || uint64(stat.Dev) != n.dev || uint64(stat.Ino) != n.ino || stat.Size != n.size || stat.Ctim != n.ctim || uint64(stat.Nlink) != 1 {
+		return archiveChanged(n.rel)
+	}
+	return nil
 }
 
 // read returns a scanned regular file's bytes, at most limit of them.
@@ -331,5 +339,5 @@ func (t *archiveTree) read(ctx context.Context, n archiveNode, limit int64) ([]b
 	if int64(len(data)) != n.size {
 		return nil, archiveChanged(n.rel)
 	}
-	return data, nil
+	return data, n.unchanged(file)
 }
