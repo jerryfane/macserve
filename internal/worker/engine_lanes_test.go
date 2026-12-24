@@ -353,6 +353,62 @@ func jobWaitsWhileRecoverSweeps(t *testing.T, draining bool) {
 	}
 }
 
+// heldWait closes waiting when a select first waits on the context and holds
+// that select back until resume is closed.
+type heldWait struct {
+	context.Context
+	once            sync.Once
+	waiting, resume chan struct{}
+}
+
+func (c *heldWait) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	<-c.resume
+	return c.Context.Done()
+}
+
+// With three lanes a job can already wait when a second Recover does: both
+// Recovers finish before the job starts, so neither reports a busy worker.
+func TestWaitingRecoverGoesBeforeWaitingJob(t *testing.T) {
+	runner := newLaneFake()
+	gate := runner.gate("job-a")
+	engine := laneEngine(t, runner, 3)
+	source, data := sourceFixture(t)
+	sweeping, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	engine.jobTempDir = func(context.Context) (string, error) {
+		once.Do(func() { close(sweeping) })
+		<-release
+		return "", errors.New("no temp dir")
+	}
+	engine.sweepLog = func(string, ...any) {}
+	waiting := make(chan struct{})
+	var waited sync.Once
+	engine.enterWaiting = func(string) { waited.Do(func() { close(waiting) }) }
+	recovered := make(chan error, 2)
+	go func() { recovered <- engine.Recover(context.Background()) }()
+	<-sweeping
+	job := runLane(engine, fixtureLaneJob(t, "job-a", model.Build), source, data)
+	<-waiting
+	second := &heldWait{Context: context.Background(), waiting: make(chan struct{}), resume: make(chan struct{})}
+	go func() { recovered <- engine.Recover(second) }()
+	<-second.waiting
+	close(release)
+	if err := <-recovered; err != nil {
+		t.Errorf("first Recover: %v", err)
+	}
+	// The job has every chance to start before the second Recover wakes.
+	time.Sleep(100 * time.Millisecond)
+	close(second.resume)
+	if err := <-recovered; err != nil {
+		t.Errorf("second Recover while a job waits: %v", err)
+	}
+	close(gate)
+	if got := <-job; got.err != nil || got.result.State != model.Succeeded || !got.result.CleanupOK {
+		t.Fatalf("job after both Recovers: %+v %v", got.result, got.err)
+	}
+}
+
 // #214: a job waiting in enter while another job finalizing alone holds the
 // whole account is refused when that job's cleanup fails and drains the
 // worker. Nothing of it ran, so it is refused (cleanup_ok, idle verdict

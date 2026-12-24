@@ -78,10 +78,13 @@ type Engine struct {
 	// enterWaiting, when set (tests only), is called each time enter
 	// waits for Recover or another job's hold on the whole account to end.
 	enterWaiting func(jobID string)
-	recovering   bool
-	drain        string
-	idlePending  bool
-	readyAt      time.Time
+	// recovering counts the Recovers in progress or waiting for their turn;
+	// recoverTurn holds the one in progress.
+	recovering  int
+	recoverTurn chan struct{}
+	drain       string
+	idlePending bool
+	readyAt     time.Time
 	// bootsFrom is when the latest simulator boot or parallel-testing test
 	// run start of any lane happened (spaceSimulatorBoots).
 	bootsFrom time.Time
@@ -315,7 +318,7 @@ func New(options Options) (*Engine, error) {
 		exports.Close()
 		return fail(err)
 	}
-	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), mounts: mounttable.Read, pause: contextPause}
+	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), recoverTurn: make(chan struct{}, 1), mounts: mounttable.Read, pause: contextPause}
 	if lanes, ok := options.Runner.(laneRunner); ok {
 		// Every lane census first has the running parallel-testing and
 		// concurrent script jobs claim their devices (refreshDevices).
@@ -363,7 +366,7 @@ func (e *Engine) Close() error {
 	if e.closed {
 		return nil
 	}
-	if len(e.running) != 0 || e.recovering {
+	if len(e.running) != 0 || e.recovering != 0 {
 		return ErrBusy
 	}
 	e.closed = true
@@ -447,7 +450,8 @@ func (e *Engine) registryNames() ([]string, error) {
 
 // Recover retries recorded resources, then verifies admission before a new
 // claim. It runs only while no job runs, and waits for a Recover already in
-// progress before it does its own. After a job ended beside others,
+// progress before it does its own; no job starts until both are done (enter).
+// After a job ended beside others,
 // or while draining, it first quiesces the whole job account, as a job's
 // final cleanup does with one lane: a survivor is contamination. Otherwise,
 // an admission that refuses as an unverified relaunch runs the runner's
@@ -459,36 +463,32 @@ func (e *Engine) registryNames() ([]string, error) {
 // drain. Before the admission check, and whatever its verdict, it sweeps the
 // job temp dir when that is due (sweepIdle).
 func (e *Engine) Recover(ctx context.Context) error {
-	for {
-		e.mu.Lock()
-		if e.closed {
-			e.mu.Unlock()
-			return ErrClosed
-		}
-		if len(e.running) != 0 {
-			e.mu.Unlock()
-			return ErrBusy
-		}
-		if !e.recovering {
-			break
-		}
-		wait := e.changed
+	e.mu.Lock()
+	if e.closed {
 		e.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-wait:
-		}
+		return ErrClosed
 	}
-	e.recovering = true
-	idle := e.idlePending || e.drain != ""
+	if len(e.running) != 0 {
+		e.mu.Unlock()
+		return ErrBusy
+	}
+	e.recovering++
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
-		e.recovering = false
+		e.recovering--
 		e.changedLocked()
 		e.mu.Unlock()
 	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case e.recoverTurn <- struct{}{}:
+	}
+	defer func() { <-e.recoverTurn }()
+	e.mu.Lock()
+	idle := e.idlePending || e.drain != ""
+	e.mu.Unlock()
 	if err := e.checkQuarantine(); err != nil {
 		return err
 	}
