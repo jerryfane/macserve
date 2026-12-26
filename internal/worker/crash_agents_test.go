@@ -593,14 +593,19 @@ func TestLaneAdmissionBesideExitedAuditedAgentLeavesSharedAgents(t *testing.T) {
 // #324: a 1.5 s old /sbin/mount of a neighbouring lane beside an exited Apple
 // helper refused a job. A process that stays is still refused.
 func TestLaneAdmissionWaitsForShortLivedProcessBesideAnExitedAgent(t *testing.T) {
+	lane := func(h *crashHost, ctx context.Context) error { return h.runner.laneQuiet(ctx) }
 	for _, tc := range []struct {
 		name    string
-		samples int // snapshots that list the process; 0: all
-		wait    time.Duration
+		samples int  // process lists that hold the process, about two per snapshot; 0: all
+		back    bool // the audited agent is accounted for again after the first snapshot (#335)
+		admit   func(*crashHost, context.Context) error
 		want    error
 	}{
-		{name: "exits", samples: 3, wait: time.Minute},
-		{name: "stays", wait: 50 * time.Millisecond, want: errRelaunchUnverified},
+		{name: "exits", samples: 10, admit: lane},
+		{name: "exits after the agent is back", samples: 10, back: true, admit: lane},
+		{name: "stays", want: errRelaunchUnverified, admit: func(h *crashHost, ctx context.Context) error {
+			return h.runner.scope.observeQuietWith(ctx, h.runner.laneCensus, 50*time.Millisecond)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCrashHost()
@@ -608,21 +613,26 @@ func TestLaneAdmissionWaitsForShortLivedProcessBesideAnExitedAgent(t *testing.T)
 			now := time.Now()
 			h.runner.lanes.begin("a", now.Add(-time.Minute))
 			h.mu.Lock()
+			agent := h.live[50]
 			delete(h.live, 50)
 			h.mu.Unlock()
 			h.add(100, 1, now, "/sbin/mount", true)
 			list, calls := h.runner.scope.sample, 0
 			h.runner.scope.sample = func(ctx context.Context) ([]processSample, error) {
-				if calls++; tc.samples != 0 && calls > tc.samples {
-					h.mu.Lock()
+				calls++
+				h.mu.Lock()
+				if tc.samples != 0 && calls > tc.samples {
 					delete(h.live, 100)
-					h.mu.Unlock()
 				}
+				if tc.back && calls > 2 {
+					h.live[50] = agent
+				}
+				h.mu.Unlock()
 				return list(ctx)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := h.runner.scope.observeQuietWith(ctx, h.runner.laneCensus, tc.wait); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+			if err := tc.admit(h, ctx); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
 				t.Fatalf("lane admission census: %v, want %v", err, tc.want)
 			}
 		})

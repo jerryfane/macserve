@@ -884,9 +884,14 @@ func (r *nativeRunner) LaneAdmission(parent context.Context) error {
 		return err
 	}
 	cancel()
-	quietCtx, quietCancel := context.WithTimeout(parent, r.scope.childWait+persistenceAdmissionTimeout)
-	defer quietCancel()
-	err := r.scope.observeQuietWith(quietCtx, r.laneCensus, laneRelaunchWait)
+	return r.laneQuiet(parent)
+}
+
+// laneQuiet is LaneAdmission's process census beside the running jobs.
+func (r *nativeRunner) laneQuiet(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, r.scope.childWait+persistenceAdmissionTimeout)
+	defer cancel()
+	err := r.scope.observeQuietWith(ctx, r.laneCensus, laneRelaunchWait)
 	if errors.Is(err, errRelaunchUnverified) && !hasContamination(err) {
 		// While other jobs run, the relaunch cannot be verified: the full
 		// quiesce at idle decides (see Engine.Recover). The error keeps
