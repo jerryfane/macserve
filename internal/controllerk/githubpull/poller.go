@@ -75,6 +75,26 @@ type Poller struct {
 	discovered map[int64]string
 	configs    map[string]*model.RepoConfig
 	scopes     map[string]matrixScope
+	// When each owner-form repository was last polled without an open pull
+	// request (see quiet).
+	idle map[int64]time.Time
+}
+
+const (
+	// An owner-form repository without an open pull request that nobody
+	// pushed to for quietAfter is polled every quietInterval only: an owner
+	// listing of 300 repositories, listed one by one every pass, made a pass
+	// take minutes (#328).
+	quietAfter    = time.Hour
+	quietInterval = 10 * time.Minute
+)
+
+// quiet reports whether this pass can leave repository out. A pull request
+// opened from a branch pushed longer than quietAfter ago is seen within
+// quietInterval. A listing without push times leaves nothing out.
+func (p *Poller) quiet(repository githubapi.Repository, now time.Time) bool {
+	idle, ok := p.idle[repository.ID]
+	return ok && now.Sub(idle) < quietInterval && !repository.PushedAt.IsZero() && now.Sub(repository.PushedAt) >= quietAfter
 }
 
 // matrixScope is a head's comparison with its base commit, which both the
@@ -97,7 +117,7 @@ func New(options Options) (*Poller, error) {
 	if options.PollInterval == 0 {
 		options.PollInterval = 45 * time.Second
 	}
-	p := &Poller{options: options, policies: make(map[string]githubwire.Policy), owners: make(map[string]githubwire.Policy), pinned: make(map[int64]bool), recipes: make(map[string]model.Profile), tmpls: make(map[string]model.Template), discovered: make(map[int64]string), configs: make(map[string]*model.RepoConfig), scopes: make(map[string]matrixScope)}
+	p := &Poller{options: options, policies: make(map[string]githubwire.Policy), owners: make(map[string]githubwire.Policy), pinned: make(map[int64]bool), recipes: make(map[string]model.Profile), tmpls: make(map[string]model.Template), discovered: make(map[int64]string), configs: make(map[string]*model.RepoConfig), scopes: make(map[string]matrixScope), idle: make(map[int64]time.Time)}
 	for _, profile := range options.Profiles.List() {
 		p.recipes[profile.ID] = profile
 	}
@@ -415,6 +435,9 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 				continue
 			}
 			seen[effective.RepositoryID] = effective.Repository
+			if p.quiet(repository, p.options.Now()) {
+				continue
+			}
 			if err := p.pollOwnerRepository(ctx, effective, observed); err != nil {
 				failures = append(failures, inRepository(effective.Repository, err)...)
 				if rateLimited(err) {
@@ -712,6 +735,7 @@ func (p *Poller) verifyRepository(ctx context.Context, policy githubwire.Policy)
 // repository. Pull mode only: no machine comments are read, and heads that
 // are ineligible or that no template admits get no run and no check.
 func (p *Poller) pollOwnerRepository(ctx context.Context, policy githubwire.Policy, observed map[string]bool) error {
+	delete(p.idle, policy.RepositoryID)
 	cursor, pulls, reconcile, now, err := p.pulls(ctx, policy)
 	if err != nil {
 		return err
@@ -752,6 +776,10 @@ func (p *Poller) pollOwnerRepository(ctx context.Context, policy githubwire.Poli
 	failures = append(failures, more...)
 	if err = p.options.Store.SaveGitHubCursor(ctx, policy.RepositoryID, cursor); err != nil {
 		failures = append(failures, err)
+	}
+	// Jobs of closed pull requests were cancelled above unless that failed.
+	if len(pulls) == 0 && len(failures) == 0 {
+		p.idle[policy.RepositoryID] = now
 	}
 	return errors.Join(failures...)
 }

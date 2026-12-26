@@ -54,6 +54,7 @@ type orgGitHub struct {
 	compares int
 	fileGets int
 	listings int
+	lists    map[string]int // full name → pull request lists read
 }
 
 func (g *orgGitHub) token(_ context.Context, repo string) (githubapi.InstallationToken, error) {
@@ -115,6 +116,7 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case rest == "":
 		encode(map[string]any{"id": repo.ID, "full_name": repo.FullName, "default_branch": repo.DefaultBranch, "owner": map[string]any{"login": repo.Owner.Login, "id": repo.Owner.ID}})
 	case rest == "pulls":
+		g.lists[name]++
 		items := make([]any, 0)
 		for _, p := range g.pulls[name] {
 			items = append(items, pullJSON(p))
@@ -272,7 +274,7 @@ func newOwnerFixture(t *testing.T, policies ...githubwire.Policy) (*ownerFixture
 // newOrgFixture is an org GitHub and a poller over a registry of templates.
 func newOrgFixture(t *testing.T, templates []model.Template, policies ...githubwire.Policy) (*ownerFixture, error) {
 	t.Helper()
-	remote := &orgGitHub{now: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC), repos: make(map[string]githubapi.Repository), listing: make(map[string][]string), pulls: make(map[string][]githubapi.PullRequest), files: make(map[string]string), checks: make(map[int64]githubapi.Check), comments: make(map[string][]githubapi.Comment), changed: make(map[string][]githubapi.ChangedFile)}
+	remote := &orgGitHub{now: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC), repos: make(map[string]githubapi.Repository), listing: make(map[string][]string), pulls: make(map[string][]githubapi.PullRequest), files: make(map[string]string), checks: make(map[int64]githubapi.Check), comments: make(map[string][]githubapi.Comment), changed: make(map[string][]githubapi.ChangedFile), lists: make(map[string]int)}
 	remote.server = httptest.NewServer(http.HandlerFunc(remote.serve))
 	t.Cleanup(remote.server.Close)
 	now := func() time.Time { remote.mu.Lock(); defer remote.mu.Unlock(); return remote.now }
@@ -451,6 +453,68 @@ func TestOwnerPolicyRefusesOwnerIDMismatchAfterLoginRename(t *testing.T) {
 	if err := g.p.checkDispatch(context.Background(), g.job(t, runs[0].JobID)); !errors.Is(err, ErrIneligible) {
 		t.Fatalf("owner ID mismatch dispatched: %v", err)
 	}
+}
+
+// #328: one request for each of 300 repositories made every pass take minutes.
+func TestOwnerPolicyPollsQuietRepositoriesLessOften(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const quiet, open, fresh, unknown = "themartianapp/quiet", "themartianapp/open", "themartianapp/fresh", "themartianapp/unknown"
+	start := f.options.Now()
+	for i, name := range []string{quiet, open, fresh, unknown} {
+		f.remote.install(name, int64(501+i), martianID, "themartianapp")
+	}
+	pushed := func(name string, at time.Time) {
+		f.remote.mu.Lock()
+		defer f.remote.mu.Unlock()
+		r := f.remote.repos[name]
+		r.PushedAt = at
+		f.remote.repos[name] = r
+	}
+	pushed(quiet, start.Add(-2*time.Hour))
+	pushed(open, start.Add(-2*time.Hour))
+	pushed(fresh, start.Add(-10*time.Minute))
+	f.pull(open, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 502, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	want := func(step string, counts map[string]int) {
+		t.Helper()
+		f.poll(t)
+		f.remote.mu.Lock()
+		defer f.remote.mu.Unlock()
+		for name, n := range counts {
+			if f.remote.lists[name] != n {
+				t.Fatalf("%s: %s listed %d times, want %d", step, name, f.remote.lists[name], n)
+			}
+		}
+	}
+	want("first pass", map[string]int{quiet: 1, open: 1, fresh: 1, unknown: 1})
+	f.advance(time.Minute)
+	want("second pass", map[string]int{quiet: 1, open: 2, fresh: 2, unknown: 2})
+
+	// A push makes it polled at once, and so does the open pull request after it.
+	pushed(quiet, f.options.Now())
+	want("pushed", map[string]int{quiet: 2})
+	f.pull(quiet, githubapi.PullRequest{Number: 7, HeadSHA: headSHA('7'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.advance(2 * time.Hour)
+	want("pull request opened", map[string]int{quiet: 3})
+	runs := f.active(t, 501)
+	if len(runs) != 1 {
+		t.Fatalf("runs of the new pull request = %+v, want 1", runs)
+	}
+
+	// Its job done and the pull request closed, the repository is quiet again.
+	if _, err := f.s.Cancel(context.Background(), runs[0].JobID, "client", model.CancelReason{Source: model.CancelGitHub}, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.pulls[quiet] = nil
+	f.remote.mu.Unlock()
+	want("closed", map[string]int{quiet: 4})
+	f.advance(9 * time.Minute)
+	want("quiet again", map[string]int{quiet: 4})
+	f.advance(time.Minute)
+	want("after ten minutes", map[string]int{quiet: 5})
 }
 
 // Runs are keyed by repository ID and owner identity: a transfer to another

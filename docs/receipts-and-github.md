@@ -230,7 +230,9 @@ Each poll cycle the keyholder lists the App installation's repositories for ever
 owner, paginated; a larger installation is refused whole, never truncated) with an installation-wide token that has
 only metadata read permission and never leaves the keyholder. The poller keeps a listed repository only when its
 owner login is the policy `owner` **and** its owner account ID is `owner_id`; repository reads, pull lists and the
-listing itself are conditional (ETag) where GitHub allows, and a rate-limit reply ends the cycle. A repository a
+listing itself are conditional (ETag) where GitHub allows, and a rate-limit reply ends the cycle. A listed
+repository without an open pull request whose last push is over an hour old is polled every 10 minutes instead of
+every cycle, so a pull request opened there from an older branch may wait that long for its first build. A repository a
 repository-form policy pins (by ID or name) is governed by that policy alone. The keyholder mints a token for an
 owner-form owner's repository only when GitHub reports that owner account ID, and still refuses every repository
 outside `receipt.repositories` and `receipt.owners`; release receipts are unchanged and still need an explicit

@@ -109,9 +109,10 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
   completion carries `stalled`, the controller records cancel source `stalled`, and pull mode reruns it once.
 - Runner-launch refusal / SpringBoard crash hint (#237): when a `simulator_ui_test` job's run command exits with an
   ordinary non-zero exit code, no independent worker/finalization/evidence failure occurred, its output contains
-  `Failed to install or launch the test runner` together with either `Launch prevented due to "prevent launch" assertion`
-  or `The system shell (SpringBoard:<pid>) probably crashed`, and either no `results.xcresult` was produced (decided
-  before invoking `xcresulttool`, #240) or every failed test record is attributable solely to one of those two
+  `Failed to install or launch the test runner` together with `Launch prevented due to "prevent launch" assertion`,
+  `The system shell (SpringBoard:<pid>) probably crashed` (also without the PID) or `Application launch for '<bundle ID>'
+  did not return a process handle nor launch error`, and either no `results.xcresult` was produced (decided
+  before invoking `xcresulttool`, #240) or every failed test record is attributable solely to one of those
   runner-launch failure signatures, the job keeps its real `failed` state, exit code, error/reason, logs and test
   evidence untouched and carries `infra_retry: "runner_launch_refused"` beside `Result` in `protocol.Completion`. The
   controller persists `infra_retry` in the same lease-bound completion write as the terminal failure, and pull mode
