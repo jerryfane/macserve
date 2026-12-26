@@ -857,6 +857,14 @@ func settledResidue(ctx context.Context, count func() (map[processInstance]proce
 // as residue while jobs run.
 var residueSettle = time.Second
 
+// laneRelaunchWait is how long a lane admission waits for unattributed
+// processes beside an audited process that exited. launchd's relaunch of it
+// stays; a short-lived process a neighbouring lane started a moment ago, which
+// nothing attributes to its job yet, exits. On 2026-12-24 a 1.5 s old
+// /sbin/mount beside an exited IMTransferAgent refused a job (#324). The idle
+// admission has no neighbours and does not wait.
+const laneRelaunchWait = 3 * time.Second
+
 func (r *nativeRunner) LaneAdmission(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, hotPersistenceAttempts*persistenceAdmissionTimeout)
 	defer cancel()
@@ -878,7 +886,7 @@ func (r *nativeRunner) LaneAdmission(parent context.Context) error {
 	cancel()
 	quietCtx, quietCancel := context.WithTimeout(parent, r.scope.childWait+persistenceAdmissionTimeout)
 	defer quietCancel()
-	err := r.scope.observeQuietWith(quietCtx, r.laneCensus)
+	err := r.scope.observeQuietWith(quietCtx, r.laneCensus, laneRelaunchWait)
 	if errors.Is(err, errRelaunchUnverified) && !hasContamination(err) {
 		// While other jobs run, the relaunch cannot be verified: the full
 		// quiesce at idle decides (see Engine.Recover). The error keeps
