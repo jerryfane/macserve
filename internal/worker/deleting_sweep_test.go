@@ -118,8 +118,7 @@ func TestCleanupSweepsStaleDeletingDirs(t *testing.T) {
 
 	engine := engineFixture(t, &fakeRunner{})
 	engine.options.Now = func() time.Time { return now }
-	engine.sweepBase = base
-	engine.jobTempDir = func(context.Context) (string, error) { return raw, nil }
+	engine.tempDirCache = tempDirCacheFixture(base, raw)
 	var logs []string
 	engine.sweepLog = func(format string, args ...any) {
 		logs = append(logs, fmt.Sprintf(format, args...))
@@ -168,8 +167,7 @@ func idleSweepFixture(t *testing.T, runner Runner, now *time.Time) (*Engine, str
 	base, raw, tempDir := tempDirFixture(t)
 	engine := engineFixture(t, runner)
 	engine.options.Now = func() time.Time { return *now }
-	engine.sweepBase = base
-	engine.jobTempDir = func(context.Context) (string, error) { return raw, nil }
+	engine.tempDirCache = tempDirCacheFixture(base, raw)
 	logs := &[]string{}
 	engine.sweepLog = func(format string, args ...any) { *logs = append(*logs, fmt.Sprintf(format, args...)) }
 	return engine, tempDir, logs
@@ -484,8 +482,10 @@ func TestRecoverKeepsForeignIBToolPipes(t *testing.T) {
 
 func TestCleanupSweepFailureIsNonFatal(t *testing.T) {
 	engine := engineFixture(t, &fakeRunner{})
-	engine.jobTempDir = func(context.Context) (string, error) {
-		return "", errors.New("getconf unavailable")
+	engine.tempDirCache = &jobTempDirCache{
+		resolve: func(context.Context, uint32, uint32) (string, error) {
+			return "", errors.New("getconf unavailable")
+		},
 	}
 	var logs []string
 	engine.sweepLog = func(format string, args ...any) {
@@ -513,8 +513,7 @@ func TestCleanupDoesNotSweepWithUnresolvedSimulator(t *testing.T) {
 
 	engine := engineFixture(t, &fakeRunner{})
 	engine.options.Now = func() time.Time { return now }
-	engine.sweepBase = base
-	engine.jobTempDir = func(context.Context) (string, error) { return raw, nil }
+	engine.tempDirCache = tempDirCacheFixture(base, raw)
 
 	err := engine.cleanup(context.Background(), &manifest{
 		JobID:      "job-unresolved",
@@ -695,7 +694,7 @@ func TestJobTempDirCachesAndReResolvesOnValidationFailure(t *testing.T) {
 		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
 		defaultJobTempDirCache.mu.Unlock()
 	}
-	t.Cleanup(func() { reset("", nil) })
+	t.Cleanup(func() { reset("/", resolveRawJobTempDir) })
 	reset(base, func(context.Context, uint32, uint32) (string, error) {
 		calls++
 		return currentRaw, nil
@@ -763,10 +762,12 @@ func TestSweepDeletingDirsCachesTempDirAndReResolvesOnValidationFailure(t *testi
 	currentRaw := raw
 	engine := engineFixture(t, &fakeRunner{})
 	engine.options.Now = func() time.Time { return now }
-	engine.sweepBase = base
-	engine.jobTempDir = func(context.Context) (string, error) {
-		calls++
-		return currentRaw, nil
+	engine.tempDirCache = &jobTempDirCache{
+		base: base,
+		resolve: func(context.Context, uint32, uint32) (string, error) {
+			calls++
+			return currentRaw, nil
+		},
 	}
 
 	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-cache-1"}); err != nil {
@@ -804,6 +805,78 @@ func TestSweepDeletingDirsCachesTempDirAndReResolvesOnValidationFailure(t *testi
 	if calls != 2 {
 		t.Fatalf("jobTempDir invoked %d times after re-caching, want 2", calls)
 	}
+}
+
+func TestSweepAndJobTempDirShareOneCache(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base, raw, tempDir := tempDirFixture(t)
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+
+	staleDir := filepath.Join(tempDir, "Deleting-11111111-2222-3333-4444-555555555555")
+	agedDir(t, staleDir, now.Add(-2*time.Hour))
+
+	calls := 0
+	reset := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
+		defaultJobTempDirCache.mu.Lock()
+		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
+		defaultJobTempDirCache.mu.Unlock()
+	}
+	t.Cleanup(func() { reset("/", resolveRawJobTempDir) })
+	reset(base, func(context.Context, uint32, uint32) (string, error) {
+		calls++
+		return raw, nil
+	})
+
+	rootsBase := t.TempDir()
+	rootDir := filepath.Join(rootsBase, "worker")
+	exportDir := filepath.Join(rootsBase, "exports")
+	wsDir := filepath.Join(rootsBase, "workspaces")
+	for _, d := range []string{rootDir, exportDir, wsDir} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine, err := New(Options{
+		Root:          rootDir,
+		ExportRoot:    exportDir,
+		WorkspaceRoot: wsDir,
+		Runner:        &nativeRunner{},
+		JobUID:        uid,
+		JobGID:        gid,
+		JobUser:       "jobuser",
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var logs []string
+	engine.sweepLog = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	if _, err := JobTempDir(context.Background(), uid, gid); err != nil {
+		t.Fatalf("JobTempDir: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("resolve called %d times after JobTempDir, want 1", calls)
+	}
+
+	if !engine.sweepStaleDeletingDirs(context.Background(), false) {
+		t.Fatal("sweepStaleDeletingDirs did not finish")
+	}
+	if len(logs) != 0 {
+		t.Fatalf("unexpected sweep logs: %v", logs)
+	}
+	if calls != 1 {
+		t.Fatalf("resolve called %d times after sweep, want 1 (shared cache)", calls)
+	}
+	requireEntry(t, staleDir, false)
 }
 
 func TestSweepDeletingDirsStopsAtDeadlineMidTree(t *testing.T) {

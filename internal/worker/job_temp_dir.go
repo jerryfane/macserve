@@ -77,15 +77,20 @@ type jobTempDirKey struct {
 // jobTempDirCache caches the canonical DARWIN_USER_TEMP_DIR per (uid, gid) so
 // callers do not fork getconf on every probe or job sweep. Every lookup still
 // opens and validates the cached path (no symlink, real dir, owned by jobUID)
-// and re-resolves via getconf only if validation fails.
+// and re-resolves via getconf only if validation fails. base and resolve are
+// configured once before use.
 type jobTempDirCache struct {
-	mu      sync.Mutex
 	base    string
 	resolve func(ctx context.Context, jobUID, jobGID uint32) (string, error)
+
+	mu      sync.Mutex
 	entries map[jobTempDirKey]string
 }
 
-var defaultJobTempDirCache jobTempDirCache
+var defaultJobTempDirCache = jobTempDirCache{
+	base:    "/",
+	resolve: resolveRawJobTempDir,
+}
 
 func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.File, unix.Stat_t, string, error) {
 	base := c.base

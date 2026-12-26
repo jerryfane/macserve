@@ -272,11 +272,11 @@ func TestRecoverWaitsForOverlappingRecover(t *testing.T) {
 	engine := laneEngine(t, runner, 2)
 	sweeping, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	engine.jobTempDir = func(context.Context) (string, error) {
+	engine.tempDirCache = &jobTempDirCache{resolve: func(context.Context, uint32, uint32) (string, error) {
 		once.Do(func() { close(sweeping) })
 		<-release
 		return "", errors.New("no temp dir")
-	}
+	}}
 	engine.sweepLog = func(string, ...any) {}
 	recovered := make(chan error, 2)
 	go func() { recovered <- engine.Recover(context.Background()) }()
@@ -321,11 +321,11 @@ func jobWaitsWhileRecoverSweeps(t *testing.T, draining bool) {
 	source, data := sourceFixture(t)
 	sweeping, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	engine.jobTempDir = func(context.Context) (string, error) {
+	engine.tempDirCache = &jobTempDirCache{resolve: func(context.Context, uint32, uint32) (string, error) {
 		once.Do(func() { close(sweeping) })
 		<-release
 		return "", errors.New("no temp dir")
-	}
+	}}
 	engine.sweepLog = func(string, ...any) {}
 	waiting := make(chan struct{})
 	var waited sync.Once
@@ -376,11 +376,11 @@ func TestWaitingRecoverGoesBeforeWaitingJob(t *testing.T) {
 	source, data := sourceFixture(t)
 	sweeping, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	engine.jobTempDir = func(context.Context) (string, error) {
+	engine.tempDirCache = &jobTempDirCache{resolve: func(context.Context, uint32, uint32) (string, error) {
 		once.Do(func() { close(sweeping) })
 		<-release
 		return "", errors.New("no temp dir")
-	}
+	}}
 	engine.sweepLog = func(string, ...any) {}
 	waiting := make(chan struct{})
 	var waited sync.Once

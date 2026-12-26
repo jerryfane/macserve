@@ -108,17 +108,13 @@ type Engine struct {
 	// nextIdleSweep is when Recover next sweeps the job temp dir (sweepIdle);
 	// only Recover, which never runs twice at once, uses it.
 	nextIdleSweep time.Time
-	// jobTempDir resolves the job account's DARWIN_USER_TEMP_DIR; nil uses
-	// getconf for nativeRunner and skips the sweep for fake test runners.
-	jobTempDir func(context.Context) (string, error)
-	// sweepBase is the filesystem root for job temp dir traversal ("/" when
-	// empty; a temp dir in tests).
-	sweepBase string
 	// sweepLog logs non-fatal sweep failures (log.Printf when nil).
 	sweepLog func(format string, args ...any)
 	// tempDirCache caches the resolved DARWIN_USER_TEMP_DIR path across sweeps
-	// (guarded by sweepMu) and re-validates it on every sweep without forking.
-	tempDirCache jobTempDirCache
+	// and JobTempDir probes; nil skips the sweep for fake test runners. New
+	// points nativeRunner engines at defaultJobTempDirCache; tests install a
+	// cache configured once for a temp root.
+	tempDirCache *jobTempDirCache
 	// workspaceMonitorInterval overrides the 5 s workspace budget monitor
 	// ticker in tests when positive.
 	workspaceMonitorInterval time.Duration
@@ -319,6 +315,9 @@ func New(options Options) (*Engine, error) {
 		return fail(err)
 	}
 	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), recoverTurn: make(chan struct{}, 1), mounts: mounttable.Read, pause: contextPause}
+	if _, native := options.Runner.(*nativeRunner); native {
+		e.tempDirCache = &defaultJobTempDirCache
+	}
 	if lanes, ok := options.Runner.(laneRunner); ok {
 		// Every lane census first has the running parallel-testing and
 		// concurrent script jobs claim their devices (refreshDevices).
