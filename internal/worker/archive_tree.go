@@ -322,6 +322,18 @@ func (n archiveNode) unchanged(file *os.File) error {
 	return nil
 }
 
+// read returns the opened regular file's bytes, unchanged during the read.
+func (n archiveNode) read(ctx context.Context, file *os.File) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, n.size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != n.size {
+		return nil, archiveChanged(n.rel)
+	}
+	return data, n.unchanged(file)
+}
+
 // read returns a scanned regular file's bytes, at most limit of them.
 func (t *archiveTree) read(ctx context.Context, n archiveNode, limit int64) ([]byte, error) {
 	if n.size > limit {
@@ -332,12 +344,5 @@ func (t *archiveTree) read(ctx context.Context, n archiveNode, limit int64) ([]b
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, n.size+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) != n.size {
-		return nil, archiveChanged(n.rel)
-	}
-	return data, n.unchanged(file)
+	return n.read(ctx, file)
 }

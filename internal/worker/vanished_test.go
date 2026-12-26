@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -233,26 +234,32 @@ type rewriter struct {
 	done    bool
 }
 
+// rewriteInPlace overwrites path in place until its ctime advances; a write
+// within one clock tick of the previous stat would leave the same ctime.
+func rewriteInPlace(t *testing.T, path string, data []byte) {
+	t.Helper()
+	var before, after unix.Stat_t
+	if err := unix.Lstat(path, &before); err != nil {
+		t.Fatal(err)
+	}
+	for after = before; after.Ctim == before.Ctim; {
+		file, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = file.Write(data)
+		if err := errors.Join(err, file.Close(), unix.Lstat(path, &after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func (w *rewriter) Write(p []byte) (int, error) {
 	if w.done || !bytes.Contains(p, w.content[:4096]) {
 		return len(p), nil
 	}
 	w.done = true
-	var before, after unix.Stat_t
-	if err := unix.Lstat(w.file, &before); err != nil {
-		w.t.Fatal(err)
-	}
-	// A write within one clock tick of the scan would leave the same ctime.
-	for after = before; after.Ctim == before.Ctim; {
-		file, err := os.OpenFile(w.file, os.O_WRONLY, 0)
-		if err != nil {
-			w.t.Fatal(err)
-		}
-		_, err = file.Write(bytes.Repeat([]byte("x"), len(w.content)))
-		if err := errors.Join(err, file.Close(), unix.Lstat(w.file, &after)); err != nil {
-			w.t.Fatal(err)
-		}
-	}
+	rewriteInPlace(w.t, w.file, bytes.Repeat([]byte("x"), len(w.content)))
 	return len(p), nil
 }
 
@@ -275,5 +282,120 @@ func TestSealArchiveRefusesAFileRewrittenWhileCopied(t *testing.T) {
 	}
 	if !errors.Is(err, evidence.ErrChanged) {
 		t.Fatalf("file rewritten while sealed: %v", err)
+	}
+}
+
+// An .xcent rewritten in place while readCheckoutPlist reads it is an
+// inconsistent read, so archiveEntitlements reads it again instead of
+// accepting a mix of old and new entitlements.
+func TestArchiveEntitlementsReadsRewrittenXcentAgain(t *testing.T) {
+	dir := t.TempDir()
+	xcent := filepath.Join(append(append([]string{dir}, archiveIntermediates...), "Release-iphoneos", "App.app.xcent")...)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(xcent), 0700), os.WriteFile(xcent, []byte(`{"a":"old"}`), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	var want unix.Stat_t
+	if err := unix.Lstat(xcent, &want); err != nil {
+		t.Fatal(err)
+	}
+	workspace := openWorkspace(t, dir)
+	var top unix.Stat_t
+	if err := unix.Fstat(int(workspace.Fd()), &top); err != nil {
+		t.Fatal(err)
+	}
+	passes := 0
+	savedLstat, savedFstat := lstatAt, fstatFD
+	t.Cleanup(func() { lstatAt, fstatFD = savedLstat, savedFstat })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if name == "App.app.xcent" {
+			passes++
+		}
+		return savedLstat(fd, name, st, flags)
+	}
+	rewrote := false
+	fstatFD = func(fd int, st *unix.Stat_t) error {
+		if err := savedFstat(fd, st); err != nil {
+			return err
+		}
+		if !rewrote && st.Ino == want.Ino && st.Dev == want.Dev {
+			rewrote = true
+			rewriteInPlace(t, xcent, []byte(`{"a":"new"}`))
+		}
+		return nil
+	}
+	found, err := archiveEntitlements(context.Background(), workspace, uint64(top.Dev), map[string]bool{"App.app": true}, jsonPlists)
+	if err != nil {
+		t.Fatalf("rewritten xcent: %v", err)
+	}
+	if passes != 2 || string(found["App.app"].canonical) != `{"a":"new"}` {
+		t.Fatalf("rewritten xcent: passes=%d canonical=%s, want 2 passes and new entitlements", passes, found["App.app"].canonical)
+	}
+}
+
+// A file that shrinks or is rewritten between isMachO's open check and its
+// magic read is an inconsistent read (read again); a real read error names
+// the file.
+func TestArchiveManifestReadsChangedMachOAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate  func(t *testing.T, fd int, execPath string, size int64)
+		changed bool
+	}{
+		"truncated": {
+			mutate: func(t *testing.T, _ int, execPath string, _ int64) {
+				if err := os.Truncate(execPath, 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+			changed: true,
+		},
+		"rewritten": {
+			mutate: func(t *testing.T, _ int, execPath string, size int64) {
+				rewriteInPlace(t, execPath, bytes.Repeat([]byte("x"), int(size)))
+			},
+			changed: true,
+		},
+		"read error": {
+			mutate: func(t *testing.T, fd int, _ string, _ int64) {
+				wfd, err := unix.Open("/dev/null", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(unix.Dup2(wfd, fd), unix.Close(wfd)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, workspace := archiveWorkspace(t, archiveFixture())
+			execPath := filepath.Join(dir, fixtureApp, "App")
+			var executable unix.Stat_t
+			if err := unix.Lstat(execPath, &executable); err != nil {
+				t.Fatal(err)
+			}
+			saved := fstatFD
+			t.Cleanup(func() { fstatFD = saved })
+			mutated := false
+			fstatFD = func(fd int, st *unix.Stat_t) error {
+				if err := saved(fd, st); err != nil {
+					return err
+				}
+				if !mutated && st.Ino == executable.Ino && st.Dev == executable.Dev {
+					mutated = true
+					tc.mutate(t, fd, execPath, executable.Size)
+				}
+				return nil
+			}
+			_, _, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, fixtureSettings())
+			if tc.changed {
+				if !errors.Is(err, evidence.ErrChanged) {
+					t.Fatalf("changed executable (%s): %v", name, err)
+				}
+				return
+			}
+			if err == nil || errors.Is(err, evidence.ErrChanged) || !errors.Is(err, unix.EBADF) || !strings.Contains(err.Error(), strconv.Quote("Products/Applications/App.app/App")) {
+				t.Fatalf("mach-o read error: %v", err)
+			}
+		})
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -304,15 +303,16 @@ func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, i
 		}
 		return nil, unprovenf("%s %s are not a singly linked regular file (mode %o)", kind, strconv.Quote(rel), mode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxInfoPlistBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxInfoPlistBytes {
+	if opened.Size > maxInfoPlistBytes {
 		if ino != 0 {
 			return nil, archiveRefusal("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
 		}
 		return nil, unprovenf("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
+	}
+	node := archiveNode{rel: rel, size: opened.Size, dev: uint64(opened.Dev), ino: uint64(opened.Ino), ctim: opened.Ctim}
+	raw, err := node.read(ctx, file)
+	if err != nil {
+		return nil, err
 	}
 	decoded, err := decode(ctx, raw)
 	if err != nil {
