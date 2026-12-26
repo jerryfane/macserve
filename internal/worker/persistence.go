@@ -115,13 +115,16 @@ func (r *nativeRunner) Admission(parent context.Context) error {
 // maxUnsettledSnapshots times, then refused without quarantine
 // (errAdmissionUnsettled). Admission needs two consecutive clean snapshots.
 func (s *processScope) observeQuiet(ctx context.Context) error {
-	return s.observeQuietWith(ctx, s.census)
+	return s.observeQuietWith(ctx, s.census, 0)
 }
 
 // observeQuietWith is observeQuiet classifying each snapshot by census;
-// lane admission passes one that leaves out running jobs' processes.
-func (s *processScope) observeQuietWith(ctx context.Context, census func(context.Context, []processSample) (processCensus, error)) error {
-	var waitUntil time.Time
+// lane admission passes one that leaves out running jobs' processes. A
+// snapshot with residual processes beside an audited process gone without a
+// verified relaunch is sampled again until relaunchWait after the first one,
+// and only then refused (see laneRelaunchWait).
+func (s *processScope) observeQuietWith(ctx context.Context, census func(context.Context, []processSample) (processCensus, error), relaunchWait time.Duration) error {
+	var waitUntil, relaunchUntil time.Time
 	unsettled := 0
 	for clean := 0; ; {
 		if err := ctx.Err(); err != nil {
@@ -147,7 +150,14 @@ func (s *processScope) observeQuietWith(ctx context.Context, census func(context
 			clean = 0
 		default:
 			if c.unresolved {
-				return s.relaunchUnverified(c)
+				if relaunchUntil.IsZero() {
+					relaunchUntil = time.Now().Add(relaunchWait)
+				}
+				if !time.Now().Before(relaunchUntil) {
+					return s.relaunchUnverified(c)
+				}
+				clean = 0
+				break
 			}
 			if !c.toleratedChildren {
 				return s.contaminated("processes outside audited GUI baseline", c)

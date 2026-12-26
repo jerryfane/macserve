@@ -583,7 +583,46 @@ func TestLaneAdmissionBesideExitedAuditedAgentLeavesSharedAgents(t *testing.T) {
 			h.add(100, 1, now, tc.exe, true)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := h.runner.scope.observeQuietWith(ctx, h.runner.laneCensus); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+			if err := h.runner.scope.observeQuietWith(ctx, h.runner.laneCensus, 0); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+				t.Fatalf("lane admission census: %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// #324: a 1.5 s old /sbin/mount of a neighbouring lane beside an exited Apple
+// helper refused a job. A process that stays is still refused.
+func TestLaneAdmissionWaitsForShortLivedProcessBesideAnExitedAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		samples int // snapshots that list the process; 0: all
+		wait    time.Duration
+		want    error
+	}{
+		{name: "exits", samples: 3, wait: time.Minute},
+		{name: "stays", wait: 50 * time.Millisecond, want: errRelaunchUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCrashHost()
+			sealAgents(h)
+			now := time.Now()
+			h.runner.lanes.begin("a", now.Add(-time.Minute))
+			h.mu.Lock()
+			delete(h.live, 50)
+			h.mu.Unlock()
+			h.add(100, 1, now, "/sbin/mount", true)
+			list, calls := h.runner.scope.sample, 0
+			h.runner.scope.sample = func(ctx context.Context) ([]processSample, error) {
+				if calls++; tc.samples != 0 && calls > tc.samples {
+					h.mu.Lock()
+					delete(h.live, 100)
+					h.mu.Unlock()
+				}
+				return list(ctx)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := h.runner.scope.observeQuietWith(ctx, h.runner.laneCensus, tc.wait); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
 				t.Fatalf("lane admission census: %v, want %v", err, tc.want)
 			}
 		})
