@@ -122,7 +122,8 @@ func (s *processScope) observeQuiet(ctx context.Context) error {
 // lane admission passes one that leaves out running jobs' processes. A
 // snapshot with residual processes beside an audited process gone without a
 // verified relaunch is sampled again until relaunchWait after the first one,
-// and only then refused (see laneRelaunchWait).
+// also when the relaunch is verified meanwhile, and only then judged (see
+// laneRelaunchWait).
 func (s *processScope) observeQuietWith(ctx context.Context, census func(context.Context, []processSample) (processCensus, error), relaunchWait time.Duration) error {
 	var waitUntil, relaunchUntil time.Time
 	unsettled := 0
@@ -149,15 +150,15 @@ func (s *processScope) observeQuietWith(ctx context.Context, census func(context
 			}
 			clean = 0
 		default:
-			if c.unresolved {
-				if relaunchUntil.IsZero() {
-					relaunchUntil = time.Now().Add(relaunchWait)
-				}
-				if !time.Now().Before(relaunchUntil) {
-					return s.relaunchUnverified(c)
-				}
+			if c.unresolved && relaunchUntil.IsZero() {
+				relaunchUntil = time.Now().Add(relaunchWait)
+			}
+			if time.Now().Before(relaunchUntil) {
 				clean = 0
 				break
+			}
+			if c.unresolved {
+				return s.relaunchUnverified(c)
 			}
 			if !c.toleratedChildren {
 				return s.contaminated("processes outside audited GUI baseline", c)
