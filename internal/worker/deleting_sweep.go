@@ -58,10 +58,8 @@ func (e *Engine) sweepIdle(ctx context.Context) {
 // Failures are non-fatal and logged to worker stderr. It reports false when
 // its time ran out while entries were being removed.
 func (e *Engine) sweepStaleDeletingDirs(ctx context.Context, idle bool) (finished bool) {
-	if e.jobTempDir == nil {
-		if _, native := e.options.Runner.(*nativeRunner); !native {
-			return true
-		}
+	if e.tempDirCache == nil {
+		return true
 	}
 	if !e.sweepMu.TryLock() {
 		return true
@@ -70,23 +68,11 @@ func (e *Engine) sweepStaleDeletingDirs(ctx context.Context, idle bool) (finishe
 	sweepCtx, cancel := context.WithTimeout(ctx, sweepDeletingTimeout)
 	defer cancel()
 
-	base := e.sweepBase
-	if base == "" {
-		base = "/"
-	}
 	owner := e.options.JobUID
 	gid := e.options.JobGID
 	if _, native := e.options.Runner.(*nativeRunner); !native {
 		owner = uint32(os.Geteuid())
 	}
-	resolve := resolveRawJobTempDir
-	if e.jobTempDir != nil {
-		resolve = func(ctx context.Context, _, _ uint32) (string, error) {
-			return e.jobTempDir(ctx)
-		}
-	}
-	e.tempDirCache.base = base
-	e.tempDirCache.resolve = resolve
 
 	finished = true
 	dir, baseStat, _, err := e.tempDirCache.open(sweepCtx, owner, gid)
