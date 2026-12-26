@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
 	"golang.org/x/sys/unix"
 )
@@ -266,6 +267,9 @@ func unresolved(reason string) entitlementsResolution {
 // expansion past maxEntitlementsBytes, is an error.
 func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	rows, schemeErr := s.producingRows(ctx, workspace, device, s.scheme, bundle, decode)
+	if errors.Is(schemeErr, evidence.ErrChanged) {
+		return entitlementsResolution{}, schemeErr
+	}
 	var allErr error
 	if len(rows) == 0 {
 		rows, allErr = s.producingRows(ctx, workspace, device, s.all, bundle, decode)
@@ -359,7 +363,9 @@ func openFailure(err error, format string, args ...any) error {
 // one. All unnamed rows are checked before deciding: a row's hard failure
 // (an unsafe Info.plist) is returned, alongside any matches, only to be
 // reported when no row proves the bundle, so the outcome never depends on
-// row order.
+// row order. An Info.plist that changed while it was read (evidence.ErrChanged)
+// says nothing about its row yet: it is returned without matches, so that the
+// caller's Reread reads all rows again.
 func (s *archiveBuildSettings) producingRows(ctx context.Context, workspace *os.File, device uint64, rows []map[string]string, bundle SignableBundle, decode PlistDecoder) ([]map[string]string, error) {
 	name := path.Base(bundle.Path)
 	var matches, unnamed []map[string]string
@@ -380,6 +386,9 @@ func (s *archiveBuildSettings) producingRows(ctx context.Context, workspace *os.
 	var failures []error
 	for _, settings := range unnamed {
 		proven, err := s.infoPlistIdentity(ctx, workspace, device, settings, bundle, decode)
+		if errors.Is(err, evidence.ErrChanged) {
+			return nil, err
+		}
 		if err != nil {
 			failures = append(failures, err)
 		}
