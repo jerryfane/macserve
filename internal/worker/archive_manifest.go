@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strconv"
@@ -54,6 +56,12 @@ func (t *archiveTree) isMachO(n archiveNode) (bool, error) {
 	defer file.Close()
 	var magic [4]byte
 	if _, err := file.ReadAt(magic[:], 0); err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, archiveChanged(n.rel)
+		}
+		return false, fmt.Errorf("read archive entry %s: %w", strconv.Quote(n.rel), err)
+	}
+	if err := n.unchanged(file); err != nil {
 		return false, err
 	}
 	return slices.ContainsFunc(machOMagics, func(m []byte) bool { return bytes.Equal(m, magic[:]) }), nil
