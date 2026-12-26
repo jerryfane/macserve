@@ -223,6 +223,31 @@ func TestInfraRetryPublication(t *testing.T) {
 		}
 	})
 
+	t.Run("publish_before_ensure_waits_for_the_rerun", func(t *testing.T) {
+		f, checkName := newUIFixture(t)
+		first := f.runsByCheck(t, headSHA('1'))[checkName]
+		finishWithHint(t, f, "epoch-1")
+		checkAfter := func(d time.Duration) githubapi.Check {
+			t.Helper()
+			f.advance(d)
+			if err := f.p.publish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.remote.mu.Lock()
+			defer f.remote.mu.Unlock()
+			return f.remote.checks[first.CheckID]
+		}
+		// The job ended while a poll was under way: its red waits for the
+		// poll that decides the rerun, which takes minutes on a busy host.
+		if got := checkAfter(8 * time.Minute); got.Status == "completed" {
+			t.Fatalf("red published before the rerun was decided: %+v", got)
+		}
+		// Without a rerun the failure is published after the deferral.
+		if got := checkAfter(2 * time.Minute); got.Status != "completed" || got.Conclusion != "failure" {
+			t.Fatalf("check after the deferral = %+v, want completed/failure", got)
+		}
+	})
+
 	t.Run("superseded_run_publishes_failure", func(t *testing.T) {
 		f, checkName := newUIFixture(t)
 		first := f.runsByCheck(t, headSHA('1'))[checkName]
@@ -637,7 +662,8 @@ func TestIndependent241RetiredPolicyAfterRetryAdmission(t *testing.T) {
 	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
-	// Publish the original failure before admission.
+	// Publish the original failure before admission: no rerun came in time.
+	f.advance(10 * time.Minute)
 	if err := f.p.publish(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -701,6 +727,7 @@ func TestIndependent241DelayedCloseAfterPrune(t *testing.T) {
 	if err := f.s.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
+	f.advance(10 * time.Minute)
 	if err := f.p.publish(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -772,10 +799,12 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 	if err := f.s.Finish(ctx, firstLease.ID, firstLease.LeaseToken, model.Failed, nil, true, "command failed: exit 65", model.InfraRetryRunnerLaunchRefused, 0, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
+	f.advance(10 * time.Minute)
 	f.poll(t)
 
 	// The shard cannot rerun while the producer is failed, so it stays on first
-	// and publishes plain completed/failure (never stuck, never wrongly green).
+	// and publishes plain completed/failure after the deferral (never stuck,
+	// never wrongly green).
 	duringFailure := f.runsByCheck(t, sha)[shardName]
 	if duringFailure.JobID != first.JobID {
 		t.Fatalf("shard reran without producer products: got %s, want %s", duringFailure.JobID, first.JobID)

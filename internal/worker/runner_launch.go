@@ -16,15 +16,31 @@ const (
 	runnerEncounteredErrorSuffix = " encountered an error"
 	springBoardCrashPrefix       = "The system shell (SpringBoard:"
 	springBoardCrashSuffix       = ") probably crashed"
+	systemShellCrashMarker       = "The system shell probably crashed"
+	noProcessPrefix              = "Application launch for '"
+	noProcessMarker              = "' did not return a process handle nor launch error"
 	maxSpringBoardPIDDigits      = 10
 	maxSpringBoardCrashLen       = len(springBoardCrashPrefix) + maxSpringBoardPIDDigits + len(springBoardCrashSuffix)
-	runnerLaunchOverlap          = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker), maxSpringBoardCrashLen)
+	runnerLaunchOverlap          = max(len(runnerLaunchFailedMarker), len(runnerLaunchPreventedMarker), maxSpringBoardCrashLen, len(systemShellCrashMarker), len(noProcessMarker))
 )
 
 var (
 	runnerLaunchFailedBytes    = []byte(runnerLaunchFailedMarker)
 	runnerLaunchPreventedBytes = []byte(runnerLaunchPreventedMarker)
+	systemShellCrashBytes      = []byte(systemShellCrashMarker)
+	noProcessBytes             = []byte(noProcessMarker)
 )
+
+// hasSpecificLaunchMarker reports whether b names a cause that lies in the
+// simulator: a prevent-launch assertion, a crashed SpringBoard (with or without
+// its PID) or a launch that returned neither a process nor an error.
+func hasSpecificLaunchMarker(b []byte) bool {
+	if bytes.Contains(b, runnerLaunchPreventedBytes) || bytes.Contains(b, systemShellCrashBytes) || bytes.Contains(b, noProcessBytes) {
+		return true
+	}
+	_, _, ok := findSpringBoardCrash(b)
+	return ok
+}
 
 // classifyRunnerLaunchRefused reports whether a simulator_ui_test job that
 // ended with an ordinary non-zero exit and a known simulator runner-launch
@@ -165,6 +181,24 @@ func matchSimulatorLaunchFraming(s string) (int, bool) {
 	return end, true
 }
 
+// matchNoProcess matches CoreSimulator's report of a launch that returned
+// neither a process nor an error (herdrup j_a4c49fb8).
+func matchNoProcess(s string) (int, bool) {
+	if !strings.HasPrefix(s, noProcessPrefix) {
+		return 0, false
+	}
+	n, ok := consumeBundleID(s[len(noProcessPrefix):])
+	if !ok {
+		return 0, false
+	}
+	pos := len(noProcessPrefix) + n
+	if !strings.HasPrefix(s[pos:], noProcessMarker) {
+		return 0, false
+	}
+	end := pos + len(noProcessMarker)
+	return end, atClauseBoundary(s, end)
+}
+
 func matchRequestToOpenFraming(s string) (int, bool) {
 	const prefix = "The request to open "
 	if !strings.HasPrefix(s, prefix) {
@@ -209,6 +243,7 @@ var (
 		"The request was denied by service delegate (SBMainWorkspace)",
 		"The request was denied by service delegate",
 		"XPC error received on message reply handler",
+		"No such process",
 		// NSError framing around the specific marker in the Studio's xcresult
 		// messages (j_2b962484, j_5e9143bf; #279). Supporting only: a message
 		// still needs a specific marker and nothing unknown.
@@ -231,8 +266,7 @@ var (
 // inspectRunnerLaunchDiagnostic reports whether msg consists solely of
 // complete, known simulator runner-launch diagnostic clauses (never a compound
 // message or arbitrary underlying error such as a signing or provisioning
-// failure) and whether it carries one of the two specific markers
-// (prevent-launch assertion or SpringBoard crash).
+// failure) and whether it carries a specific marker (hasSpecificLaunchMarker).
 func inspectRunnerLaunchDiagnostic(msg string) (ok bool, hasSpecific bool) {
 	s := msg
 	sawClause := false
@@ -243,6 +277,20 @@ func inspectRunnerLaunchDiagnostic(msg string) (ok bool, hasSpecific bool) {
 			return sawClause && !expectClause, hasSpecific
 		}
 		if n, matched := matchExactClause(s, runnerLaunchPreventedMarker); matched {
+			sawClause = true
+			hasSpecific = true
+			expectClause = false
+			s = s[n:]
+			continue
+		}
+		if n, matched := matchExactClause(s, systemShellCrashMarker); matched {
+			sawClause = true
+			hasSpecific = true
+			expectClause = false
+			s = s[n:]
+			continue
+		}
+		if n, matched := matchNoProcess(s); matched {
 			sawClause = true
 			hasSpecific = true
 			expectClause = false
@@ -348,14 +396,12 @@ func isRunnerLaunchPseudoNode(c evidence.TestCase) bool {
 }
 
 // runnerLaunchScanner tracks whether a simulator_ui_test run command's output
-// contained the runner-launch failure heading together with one of the two
-// specific simulator failure markers (prevent-launch assertion or SpringBoard
-// crash).
+// contained the runner-launch failure heading together with a specific
+// simulator failure marker (hasSpecificLaunchMarker).
 type runnerLaunchScanner struct {
-	mu                   sync.Mutex
-	seenFailed           bool
-	seenPrevented        bool
-	seenSpringBoardCrash bool
+	mu           sync.Mutex
+	seenFailed   bool
+	seenSpecific bool
 }
 
 func (s *runnerLaunchScanner) wrap(w io.Writer) io.Writer {
@@ -365,13 +411,13 @@ func (s *runnerLaunchScanner) wrap(w io.Writer) io.Writer {
 func (s *runnerLaunchScanner) matched() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.seenFailed && (s.seenPrevented || s.seenSpringBoardCrash)
+	return s.seenFailed && s.seenSpecific
 }
 
 func (s *runnerLaunchScanner) observe(stream *runnerLaunchStream, data []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stream.observe(data, &s.seenFailed, &s.seenPrevented, &s.seenSpringBoardCrash)
+	stream.observe(data, &s.seenFailed, &s.seenSpecific)
 }
 
 type runnerLaunchWriter struct {
@@ -396,8 +442,8 @@ type runnerLaunchStream struct {
 	window  [2 * runnerLaunchOverlap]byte
 }
 
-func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented, seenSpringBoardCrash *bool) {
-	if len(data) == 0 || (*seenFailed && (*seenPrevented || *seenSpringBoardCrash)) {
+func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenSpecific *bool) {
+	if len(data) == 0 || (*seenFailed && *seenSpecific) {
 		return
 	}
 	if s.tailLen > 0 {
@@ -408,23 +454,13 @@ func (s *runnerLaunchStream) observe(data []byte, seenFailed, seenPrevented, see
 		if !*seenFailed && bytes.Contains(window, runnerLaunchFailedBytes) {
 			*seenFailed = true
 		}
-		if !*seenPrevented && bytes.Contains(window, runnerLaunchPreventedBytes) {
-			*seenPrevented = true
-		}
-		if !*seenSpringBoardCrash {
-			_, _, *seenSpringBoardCrash = findSpringBoardCrash(window)
-		}
+		*seenSpecific = *seenSpecific || hasSpecificLaunchMarker(window)
 	}
 	if !*seenFailed && bytes.Contains(data, runnerLaunchFailedBytes) {
 		*seenFailed = true
 	}
-	if !*seenPrevented && bytes.Contains(data, runnerLaunchPreventedBytes) {
-		*seenPrevented = true
-	}
-	if !*seenSpringBoardCrash {
-		_, _, *seenSpringBoardCrash = findSpringBoardCrash(data)
-	}
-	if *seenFailed && (*seenPrevented || *seenSpringBoardCrash) {
+	*seenSpecific = *seenSpecific || hasSpecificLaunchMarker(data)
+	if *seenFailed && *seenSpecific {
 		s.tailLen = 0
 		return
 	}
