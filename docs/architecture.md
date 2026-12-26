@@ -498,21 +498,25 @@ A crash agent no running job covers (older than every running job, or started af
 began before it), a shared agent older than the busy period, a copy outside SIP, one the job forked itself, any other
 path (the App cryptex's included), and every other unattributed process still drain and hold as above.
 
-*Idle agents* (same file, #227) are crash and shared agents that launchd starts while no job runs. On 2026-11-30 and
-2026-12-02 a host-wide burst of Apple agents started the five SELF ingestor extensions in the job's GUI session (and the
-owner's) after the last job had ended. No window or busy period covers them, and an idle `Recover` that follows no
-drain only takes the admission, which never signals; beside audited agents that had exited without a relaunch the
-admission refused them as an unverified relaunch, which neither quarantines nor drains, so every poll refused again
-until a person SIGKILLed them (they ignore SIGTERM). An idle agent is an unattributed process with a crash agent's
-kernel facts and a crash or shared agent's path, no start window, whose kernel lineage proves launchd forked it: its
+*Idle agents* (same file, #227, #340) are crash and shared agents, and other Apple helpers, that launchd starts while
+no job runs. On 2026-11-30 and 2026-12-02 a host-wide burst of Apple agents started the five SELF ingestor extensions
+in the job's GUI session (and the owner's) after the last job had ended; on 2026-12-26 a host VM install started
+private-framework helpers (`MobileDeviceUpdater`, `MDRemoteServiceSupport`, `helpd`, `DiskUnmountWatcher`) there too
+(#340). No window or busy period covers them, and an idle `Recover` that follows no drain only takes the admission,
+which never signals; beside audited agents that had exited without a relaunch the admission refused them as an
+unverified relaunch, which neither quarantines nor drains, so every poll refused again until a person SIGKILLed them
+(they ignore SIGTERM). An idle agent is an unattributed process with a crash agent's kernel facts (job UID, PPID 1,
+valid platform binary, SIP-restricted executable), no start window, whose kernel lineage proves launchd forked it: its
 parent's unique ID at fork (`p_puniqueid`) is launchd's, since a job's fork whose parent exited also has PPID 1; without
-lineage (off darwin) there is none. Now an idle `Recover` whose admission refuses as an unverified relaunch runs a
-cleanup of idle agents alone and, once it settles, takes the admission once more. The admission's snapshot authorizes
-nothing: each snapshot of the cleanup is a fresh census, and one that holds any other unattributed process (or no
-audited process gone without a verified relaunch) ends it without signalling that snapshot, and the refusal stands.
-Otherwise it terminates those idle agents alone with the quiesce's escalation (SIGTERM, then SIGKILL), each re-verified
-for its PID and start right before its signal; tolerated launches are never signalled, unlike in the drain's full
-quiesce (#230 review). Idle agents are signalled, never tolerated.
+lineage (off darwin) there is none. Its executable is either a crash or shared agent's exact path, or a lexically clean
+path without `..` inside `/System/Library/PrivateFrameworks/`, `/Library/Apple/System/Library/PrivateFrameworks/` or
+`/System/Library/ExtensionKit/Extensions/` whose base name is not a shell, interpreter or runner. Now an idle `Recover`
+whose admission refuses as an unverified relaunch runs a cleanup of idle agents alone and, once it settles, takes the
+admission once more. The admission's snapshot authorizes nothing: each snapshot of the cleanup is a fresh census, and
+one that holds any other unattributed process (or no audited process gone without a verified relaunch) ends it without
+signalling that snapshot, and the refusal stands. Otherwise it terminates those idle agents alone with the quiesce's
+escalation (SIGTERM, then SIGKILL), each re-verified for its PID and start right before its signal; tolerated launches
+are never signalled, unlike in the drain's full quiesce (#230 review). Idle agents are signalled, never tolerated.
 
 A lane admission that finds an audited GUI process exited beside an unattributed process it cannot verify as its
 launchd relaunch is inconclusive, never contamination (#206). The broker still drains: no job starts beside the running
