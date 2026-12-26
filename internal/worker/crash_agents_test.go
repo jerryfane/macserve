@@ -570,6 +570,7 @@ func TestLaneAdmissionBesideExitedAuditedAgentLeavesSharedAgents(t *testing.T) {
 		{name: "mdworker", exe: mdworker},
 		{name: "GMSSELFIngestor", exe: gmsIngestor},
 		{name: "unknown", exe: "/System/Library/PrivateFrameworks/IMTransferServices.framework/IMTransferAgent.app/Contents/MacOS/IMTransferAgent", want: errRelaunchUnverified},
+		{name: "idle helper while running", exe: "/System/Library/PrivateFrameworks/HelpData.framework/Versions/A/Resources/helpd", want: errRelaunchUnverified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCrashHost()
@@ -729,41 +730,122 @@ func TestIdleRecoverQuiescesSELFIngestorsBesideExitedAuditedAgents(t *testing.T)
 	noQuarantine(t, engine)
 }
 
+// Studio, v0.1.90, 2026-12-26 16:30Z: a host VM install while no job ran
+// started four Apple private-framework helpers (parent 1, launchd-forked,
+// platform binaries, SIP-restricted) in the job's GUI session beside exited
+// audited agents. Idle Recover terminates them and admits (#340).
+func TestIdleRecoverQuiescesAppleHelpersBesideExitedAuditedAgents(t *testing.T) {
+	helpers := []string{
+		"/System/Library/PrivateFrameworks/MobileDevice.framework/Resources/MobileDeviceUpdater.app/Contents/MacOS/MobileDeviceUpdater",
+		"/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/XPCServices/MDRemoteServiceSupport.xpc/Contents/MacOS/MDRemoteServiceSupport",
+		"/System/Library/PrivateFrameworks/HelpData.framework/Versions/A/Resources/helpd",
+		"/System/Library/PrivateFrameworks/KerberosHelper/Helpers/DiskUnmountWatcher",
+	}
+	h, signals := idleBurstHost()
+	now := time.Now()
+	for i, exe := range helpers {
+		h.agents.sip[exe] = true
+		h.add(81960+i, 1, now, exe, true)
+	}
+	engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := engine.Recover(ctx); err != nil {
+		t.Fatalf("idle Recover refused the Apple helpers: %v", err)
+	}
+	for i := range helpers {
+		if pid := 81960 + i; h.running(pid) || !slices.Contains(signals[pid], syscall.SIGKILL) {
+			t.Fatalf("helper %d: running %t, signals %v", pid, h.running(pid), signals[pid])
+		}
+	}
+	if !h.running(50) || len(signals[50]) != 0 {
+		t.Fatalf("audited agent signalled: %v", signals[50])
+	}
+	noQuarantine(t, engine)
+}
+
 // Anything else unattributed beside exited audited agents still refuses the
-// idle admission as an unverified relaunch, and nothing is signalled: an
-// unknown Apple agent, a SELF ingestor copy outside /System, an ingestor
-// outside SIP, one the job forked itself, one the job forked whose parent
-// exited so that its PPID is now 1 (#230 review F2), an ingestor without
-// kernel lineage (off darwin), and an ingestor beside an unknown agent
-// (#227).
+// idle admission as an unverified relaunch, and nothing is signalled: a path
+// outside the allowed directories, a job's own binary, /bin/sh or
+// /usr/bin/python3 submitted to launchd, a denied shell/interpreter/runner
+// inside an allowed directory, an uncleaned path with "..", a SELF ingestor
+// copy outside /System, a non-platform binary or one outside SIP, one the job
+// forked itself, one the job forked whose parent exited so that its PPID is
+// now 1 (#230 review F2), one without kernel lineage (off darwin), and an
+// eligible helper beside an unknown agent (#227, #340).
 func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
-	const imTransfer = "/System/Library/PrivateFrameworks/IMTransferServices.framework/IMTransferAgent.app/Contents/MacOS/IMTransferAgent"
+	const coreServices = "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
 	const libraryGMS = "/Library/ExtensionKit/Extensions/GMSSELFIngestor.appex/Contents/MacOS/GMSSELFIngestor"
+	const helpd = "/System/Library/PrivateFrameworks/HelpData.framework/Versions/A/Resources/helpd"
+	const jobBinary = "/Users/job/bin/helper"
+	const deniedSH = "/System/Library/PrivateFrameworks/Foo.framework/Resources/sh"
+	const deniedPython = "/System/Library/PrivateFrameworks/Foo.framework/Resources/python3.12"
+	const deniedOSAScript = "/Library/Apple/System/Library/PrivateFrameworks/Foo.framework/Resources/osascript"
+	const dotDotPath = "/System/Library/PrivateFrameworks/HelpData.framework/../CoreServices/ControlCenter"
 	for name, add := range map[string]func(h *crashHost, now time.Time){
-		"unknown":    func(h *crashHost, now time.Time) { h.add(100, 1, now, imTransfer, true) },
-		"look-alike": func(h *crashHost, now time.Time) { h.add(100, 1, now, libraryGMS, true) },
+		"outside allowed dirs": func(h *crashHost, now time.Time) { h.add(100, 1, now, coreServices, true) },
+		"look-alike":           func(h *crashHost, now time.Time) { h.add(100, 1, now, libraryGMS, true) },
+		"job binary beside helper": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, jobBinary, false)
+		},
+		"bin sh submitted to launchd": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, "/bin/sh", true)
+		},
+		"usr bin python3 submitted to launchd": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, "/usr/bin/python3", true)
+		},
+		"denied sh inside allowed dir": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, deniedSH, true)
+		},
+		"denied python inside allowed dir": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, deniedPython, true)
+		},
+		"denied osascript inside allowed dir": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.add(101, 1, now, deniedOSAScript, true)
+		},
+		"dotdot path": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, dotDotPath, true)
+		},
+		"non-platform in allowed dir": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, false)
+		},
 		"outside SIP": func(h *crashHost, now time.Time) {
 			h.agents.sip[gmsIngestor] = false
 			h.add(100, 1, now, gmsIngestor, true)
+		},
+		"helper outside SIP": func(h *crashHost, now time.Time) {
+			h.agents.sip[helpd] = false
+			h.add(100, 1, now, helpd, true)
 		},
 		"forked": func(h *crashHost, now time.Time) { h.add(100, 300, now, gmsIngestor, true) },
 		"reparented fork": func(h *crashHost, now time.Time) {
 			h.add(100, 1, now, gmsIngestor, true)
 			h.forkedBy[100] = 300
 		},
+		"helper reparented fork": func(h *crashHost, now time.Time) {
+			h.add(100, 1, now, helpd, true)
+			h.forkedBy[100] = 300
+		},
 		"no kernel lineage": func(h *crashHost, now time.Time) {
 			h.runner.scope.lineage = nil
 			h.add(100, 1, now, gmsIngestor, true)
 		},
-		"beside unknown": func(h *crashHost, now time.Time) {
+		"beside outside allowed dirs": func(h *crashHost, now time.Time) {
 			h.add(100, 1, now, gmsIngestor, true)
-			h.add(101, 1, now, imTransfer, true)
+			h.add(101, 1, now, coreServices, true)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, signals := idleBurstHost()
-			h.agents.sip[imTransfer] = true
-			h.agents.sip[libraryGMS] = true
+			for _, p := range []string{coreServices, libraryGMS, helpd, "/bin/sh", "/usr/bin/python3", deniedSH, deniedPython, deniedOSAScript, dotDotPath} {
+				h.agents.sip[p] = true
+			}
 			add(h, time.Now())
 			engine := engineFixture(t, &scopeRunner{scope: h.runner.scope})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

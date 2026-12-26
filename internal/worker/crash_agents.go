@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -134,32 +136,36 @@ var sharedAgentExecutables = map[string]bool{
 	"/System/Library/ExtensionKit/Extensions/IFTranscriptSELFIngestor.appex/Contents/MacOS/IFTranscriptSELFIngestor":                                           true,
 }
 
-// Idle agents (#227). Crash and shared agents also start while no job runs.
-// On 2026-11-30 (18:16Z) and 2026-12-02 (11:48:20Z, half an hour after the
-// last job ended) a host-wide burst of Apple agents started the five SELF
-// ingestor extensions in the job's GUI session, and in the owner's. No job's
-// window or busy period covers them, and the idle Recover quiesces the
+// Idle agents (#227, #340). Crash and shared agents, and other Apple helpers,
+// also start while no job runs. On 2026-11-30 (18:16Z) and 2026-12-02
+// (11:48:20Z, half an hour after the last job ended) a host-wide burst of
+// Apple agents started the five SELF ingestor extensions in the job's GUI
+// session, and in the owner's; on 2026-12-26 (16:30Z, after the last job
+// ended) a host VM install started MobileDeviceUpdater,
+// MDRemoteServiceSupport, helpd and DiskUnmountWatcher there too (#340). No
+// job's window or busy period covers them, and the idle Recover quiesces the
 // account only after a job ended beside others or while draining; otherwise
 // it takes only the admission, which observes without signalling. Audited
 // GUI processes that an earlier burst ended without a relaunch (most of the
 // baseline since 2026-11-30) left the census unresolved, so the admission
-// refused the extensions as a possible unverified relaunch: inconclusive,
-// with no quarantine and no drain, so nothing ever quiesced them and every
-// poll's Recover refused again until a person SIGKILLed them (they ignore
-// SIGTERM): 11 hours on 2026-11-30, 49 minutes on 2026-12-02.
+// refused the helpers as a possible unverified relaunch: inconclusive, with
+// no quarantine and no drain, so nothing ever quiesced them and every poll's
+// Recover refused again until a person SIGKILLed them (they ignore SIGTERM):
+// 11 hours on 2026-11-30, 49 minutes on 2026-12-02.
 //
 // An idle agent is a census residual process with a crash agent's kernel
-// facts (platformAgent: the job UID, PPID 1, a valid platform binary), an
-// executable that is exactly one of crashAgentExecutables or
-// sharedAgentExecutables and is SIP-restricted, and a kernel lineage that
-// proves launchd forked it: its parent's unique ID at fork (darwin
-// p_puniqueid, processLineage), which survives reparenting, is launchd's
-// (idleAgent). The PPID alone proves nothing here: a process the job forked
-// becomes launchd's child once its parent exits, and the first version of
-// #227 would have SIGKILLed such a copy of a genuine allowlisted binary
-// (#230 review F2). No start window applies, since no job runs. Without
-// kernel lineage (off darwin, or a failed read), kernel facts or a loaded
-// baseline there is none.
+// facts (platformAgent: the job UID, PPID 1, a valid platform binary), a
+// SIP-restricted executable that is either on the exact crashAgentExecutables
+// or sharedAgentExecutables lists or is a lexically clean path without ".."
+// inside idleAgentDirectories whose base name is not a shell, interpreter or
+// runner (idleAgentExecutable), and a kernel lineage that proves launchd
+// forked it: its parent's unique ID at fork (darwin p_puniqueid,
+// processLineage), which survives reparenting, is launchd's (idleAgent). The
+// PPID alone proves nothing here: a process the job forked becomes launchd's
+// child once its parent exits, and the first version of #227 would have
+// SIGKILLed such a copy of a genuine allowlisted binary (#230 review F2). No
+// start window applies, since no job runs. Without kernel lineage (off
+// darwin, or a failed read), kernel facts or a loaded baseline there is none.
 //
 // An idle Recover whose admission refuses as an unverified relaunch runs
 // QuiesceIdleAgents, a quiesce of idle agents alone, and after it settles
@@ -278,17 +284,69 @@ func (s *processScope) launchdUnique() (uint64, error) {
 	return unique, err
 }
 
+// idleAgentDirectories are the Apple private framework and ExtensionKit trees
+// whose SIP-protected platform helpers launchd may start in the job's GUI
+// session while no job runs (#340). Used only by idleAgent; while a job runs
+// the exact crashAgentExecutables and sharedAgentExecutables lists apply.
+var idleAgentDirectories = []string{
+	"/System/Library/PrivateFrameworks/",
+	"/Library/Apple/System/Library/PrivateFrameworks/",
+	"/System/Library/ExtensionKit/Extensions/",
+}
+
+// idleAgentDeniedBaseNames and idleAgentDeniedBasePrefixes exclude shells,
+// interpreters and runners even if one ever lives inside idleAgentDirectories.
+var idleAgentDeniedBaseNames = map[string]bool{
+	"sh":             true,
+	"bash":           true,
+	"zsh":            true,
+	"dash":           true,
+	"ksh":            true,
+	"csh":            true,
+	"tcsh":           true,
+	"osascript":      true,
+	"swift":          true,
+	"swift-frontend": true,
+	"node":           true,
+	"jsc":            true,
+	"java":           true,
+	"launchctl":      true,
+	"env":            true,
+	"xargs":          true,
+	"open":           true,
+	"automator":      true,
+}
+
+var idleAgentDeniedBasePrefixes = []string{"python", "perl", "ruby"}
+
+func idleAgentExecutable(exe string) bool {
+	if crashAgentExecutables[exe] || sharedAgentExecutables[exe] {
+		return true
+	}
+	if exe == "" || path.Clean(exe) != exe || strings.Contains(exe, "..") {
+		return false
+	}
+	if !slices.ContainsFunc(idleAgentDirectories, func(dir string) bool { return strings.HasPrefix(exe, dir) }) {
+		return false
+	}
+	base := strings.ToLower(path.Base(exe))
+	if idleAgentDeniedBaseNames[base] {
+		return false
+	}
+	return !slices.ContainsFunc(idleAgentDeniedBasePrefixes, func(prefix string) bool { return strings.HasPrefix(base, prefix) })
+}
+
 // idleAgent reports whether residual process p is an idle agent (see
 // above): kernel facts for p's instance that prove a platform binary of the
-// job account under launchd (platformAgent) running exactly one of
-// crashAgentExecutables or sharedAgentExecutables, SIP-restricted, and a
-// parent at fork whose unique ID is launchd's.
+// job account under launchd (platformAgent) running an executable accepted by
+// idleAgentExecutable, SIP-restricted, and a parent at fork whose unique ID
+// is launchd's.
 func (s *processScope) idleAgent(p processSample, launchd uint64) bool {
 	if s.lineage == nil {
 		return false
 	}
 	exe, ok := s.platformAgent(p)
-	if !ok || !crashAgentExecutables[exe] && !sharedAgentExecutables[exe] || s.agents.restricted(exe) != nil {
+	if !ok || !idleAgentExecutable(exe) || s.agents.restricted(exe) != nil {
 		return false
 	}
 	_, parent, err := s.lineage(p.pid, p.start)
