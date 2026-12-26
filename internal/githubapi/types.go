@@ -75,6 +75,7 @@ type Repository struct {
 	FullName      string          `json:"full_name"`
 	Owner         RepositoryOwner `json:"owner"`
 	DefaultBranch string          `json:"default_branch"`
+	PushedAt      time.Time       `json:"pushed_at,omitzero"`
 }
 
 type RepositoryOwner struct {
