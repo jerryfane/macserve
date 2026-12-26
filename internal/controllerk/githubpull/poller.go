@@ -82,9 +82,9 @@ type Poller struct {
 
 const (
 	// An owner-form repository without an open pull request that nobody
-	// pushed to for quietAfter is polled every quietInterval only: an owner
-	// listing of 300 repositories, listed one by one every pass, made a pass
-	// take minutes (#328).
+	// pushed to for quietAfter is polled once in every quietInterval only: an
+	// owner listing of 300 repositories, listed one by one every pass, made a
+	// pass take minutes (#328).
 	quietAfter    = time.Hour
 	quietInterval = 10 * time.Minute
 )
@@ -94,7 +94,15 @@ const (
 // quietInterval. A listing without push times leaves nothing out.
 func (p *Poller) quiet(repository githubapi.Repository, now time.Time) bool {
 	idle, ok := p.idle[repository.ID]
-	return ok && now.Sub(idle) < quietInterval && !repository.PushedAt.IsZero() && now.Sub(repository.PushedAt) >= quietAfter
+	return ok && quietTurn(repository.ID, idle) == quietTurn(repository.ID, now) && !repository.PushedAt.IsZero() && now.Sub(repository.PushedAt) >= quietAfter
+}
+
+// quietTurn numbers the quietIntervals of a repository. They begin at a second
+// of its own, so that every pass has a few quiet repositories to poll instead
+// of one pass all of them (#330).
+func quietTurn(repositoryID int64, at time.Time) int64 {
+	const interval = int64(quietInterval / time.Second)
+	return (at.Unix() + repositoryID%interval) / interval
 }
 
 // matrixScope is a head's comparison with its base commit, which both the

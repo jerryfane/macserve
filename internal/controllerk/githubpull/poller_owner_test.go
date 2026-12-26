@@ -511,10 +511,49 @@ func TestOwnerPolicyPollsQuietRepositoriesLessOften(t *testing.T) {
 	f.remote.pulls[quiet] = nil
 	f.remote.mu.Unlock()
 	want("closed", map[string]int{quiet: 4})
-	f.advance(9 * time.Minute)
+	f.advance(30 * time.Second)
 	want("quiet again", map[string]int{quiet: 4})
+	// The turns of repository 501 begin 99 s after every tenth minute.
 	f.advance(time.Minute)
-	want("after ten minutes", map[string]int{quiet: 5})
+	want("next turn", map[string]int{quiet: 5})
+}
+
+// #330: quiet repositories that all come due together make that pass slow.
+func TestOwnerPolicySpreadsQuietRepositoriesOverPasses(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repositories = 60
+	for i := range repositories {
+		name := "themartianapp/quiet-" + strconv.Itoa(i)
+		f.remote.install(name, int64(1000+10*i), martianID, "themartianapp")
+		r := f.remote.repos[name]
+		r.PushedAt = f.options.Now().Add(-48 * time.Hour)
+		f.remote.repos[name] = r
+	}
+	f.poll(t)
+	listed := func() (total int) {
+		for _, n := range f.remote.lists {
+			total += n
+		}
+		return total
+	}
+	before := listed()
+	for pass := range 30 {
+		f.advance(time.Minute)
+		f.poll(t)
+		if n := listed() - before; n > repositories/10 {
+			t.Fatalf("pass %d listed %d of %d quiet repositories", pass+1, n, repositories)
+		}
+		before = listed()
+	}
+	// Each at the start and once in each of the three intervals after it.
+	for name, n := range f.remote.lists {
+		if n != 4 {
+			t.Errorf("%s listed %d times in 30 minutes, want 4", name, n)
+		}
+	}
 }
 
 // Runs are keyed by repository ID and owner identity: a transfer to another
