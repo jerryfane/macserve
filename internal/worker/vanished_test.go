@@ -332,6 +332,56 @@ func TestArchiveEntitlementsReadsRewrittenXcentAgain(t *testing.T) {
 	}
 }
 
+// Of two targets that both prove the app by their Info.plist, one plist is
+// rewritten in place while it is read: the bundle's entitlements are not
+// decided from the other target alone, but read again (#337).
+func TestArchiveSettingsReadsRewrittenInfoPlistAgain(t *testing.T) {
+	dir, workspace := archiveWorkspace(t, settingsFixture(`{}`))
+	const identifier = `{"CFBundleIdentifier":"com.example.app"}`
+	files := map[string]archiveFile{
+		"checkout/A/Info.plist":     {identifier, 0644},
+		"checkout/B/Info.plist":     {identifier, 0644},
+		"checkout/A/a.entitlements": {`{"a":"A"}`, 0644},
+		"checkout/B/b.entitlements": {`{"a":"B"}`, 0644},
+	}
+	writeArchiveFiles(t, dir, files, sortedNames(files), 0755)
+	checkout := dir + "/checkout"
+	rows := []map[string]string{
+		anonymousTarget(checkout, "App.app", "A/Info.plist", map[string]string{"CODE_SIGN_ENTITLEMENTS": "A/a.entitlements"}),
+		anonymousTarget(checkout, "App.app", "B/Info.plist", map[string]string{"CODE_SIGN_ENTITLEMENTS": "B/b.entitlements"}),
+	}
+	plist := checkout + "/B/Info.plist"
+	var top, want unix.Stat_t
+	if err := errors.Join(unix.Fstat(int(workspace.Fd()), &top), unix.Lstat(plist, &want)); err != nil {
+		t.Fatal(err)
+	}
+	saved := fstatFD
+	t.Cleanup(func() { fstatFD = saved })
+	rewrote := false
+	fstatFD = func(fd int, st *unix.Stat_t) error {
+		if err := saved(fd, st); err != nil {
+			return err
+		}
+		if !rewrote && st.Ino == want.Ino && st.Dev == want.Dev {
+			rewrote = true
+			rewriteInPlace(t, plist, []byte(identifier))
+		}
+		return nil
+	}
+	settings := &archiveBuildSettings{workspace: dir, scheme: rows, all: rows}
+	bundle := SignableBundle{Path: fixtureApp, BundleID: "com.example.app"}
+	passes := 0
+	var got entitlementsResolution
+	err := evidence.Reread(context.Background(), func() (err error) {
+		passes++
+		got, err = settings.entitlements(context.Background(), workspace, uint64(top.Dev), bundle, jsonPlists)
+		return err
+	})
+	if err != nil || passes != 2 || got.source != EntitlementsUnresolved {
+		t.Fatalf("passes=%d source=%s entitlements=%s err=%v, want 2 passes and unresolved", passes, got.source, got.request.canonical, err)
+	}
+}
+
 // A file that shrinks or is rewritten between isMachO's open check and its
 // magic read is an inconsistent read (read again); a real read error names
 // the file.
