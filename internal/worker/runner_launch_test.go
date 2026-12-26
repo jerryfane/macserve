@@ -498,32 +498,37 @@ BSErrorCodeDescription = InvalidResponse;
 
 func TestRunnerLaunchStreamSplitWrites(t *testing.T) {
 	var stdout, stderr runnerLaunchStream
-	var seenFailed, seenPrevented, seenSpringBoard bool
+	var seenFailed, seenSpecific bool
 	msg1 := "prefix " + runnerLaunchFailedMarker + " suffix"
 	for i := 0; i < len(msg1); i++ {
-		stdout.observe([]byte{msg1[i]}, &seenFailed, &seenPrevented, &seenSpringBoard)
+		stdout.observe([]byte{msg1[i]}, &seenFailed, &seenSpecific)
 	}
-	if !seenFailed || seenPrevented || seenSpringBoard {
-		t.Fatalf("after first marker: failed=%v prevented=%v springboard=%v", seenFailed, seenPrevented, seenSpringBoard)
+	if !seenFailed || seenSpecific {
+		t.Fatalf("after first marker: failed=%v specific=%v", seenFailed, seenSpecific)
 	}
 	msg2 := "stderr " + runnerLaunchPreventedMarker + " end"
 	for i := 0; i < len(msg2); i += 7 {
 		end := min(i+7, len(msg2))
-		stderr.observe([]byte(msg2[i:end]), &seenFailed, &seenPrevented, &seenSpringBoard)
+		stderr.observe([]byte(msg2[i:end]), &seenFailed, &seenSpecific)
 	}
-	if !seenFailed || !seenPrevented {
-		t.Fatalf("after second marker: failed=%v prevented=%v", seenFailed, seenPrevented)
+	if !seenFailed || !seenSpecific {
+		t.Fatalf("after second marker: failed=%v specific=%v", seenFailed, seenSpecific)
 	}
 
-	var sbStream runnerLaunchStream
-	seenFailed, seenPrevented, seenSpringBoard = true, false, false
-	sbMsg := "Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:98765) probably crashed."
-	for i := 0; i < len(sbMsg); i += 5 {
-		end := min(i+5, len(sbMsg))
-		sbStream.observe([]byte(sbMsg[i:end]), &seenFailed, &seenPrevented, &seenSpringBoard)
-	}
-	if !seenSpringBoard {
-		t.Fatalf("expected split SpringBoard crash marker to match")
+	for _, msg := range []string{
+		"Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell (SpringBoard:98765) probably crashed.",
+		"Simulator device failed to launch com.example.app.uitests.xctrunner. The system shell probably crashed.",
+		"No such process. (Underlying Error: Application launch for 'com.example.app' did not return a process handle nor launch error.",
+	} {
+		var stream runnerLaunchStream
+		seenFailed, seenSpecific = true, false
+		for i := 0; i < len(msg); i += 5 {
+			end := min(i+5, len(msg))
+			stream.observe([]byte(msg[i:end]), &seenFailed, &seenSpecific)
+		}
+		if !seenSpecific {
+			t.Fatalf("split marker not matched: %s", msg)
+		}
 	}
 }
 
@@ -1147,12 +1152,18 @@ BSErrorCodeDescription = InvalidResponse;
 // refused launch is named after the app, without "-Runner" (j_9a0f2554).
 func TestClassifyAppHostEncounteredError(t *testing.T) {
 	const name = "Herdr encountered an error"
+	// herdrup j_a4c49fb8, 2026-12-24.
+	const noProcess = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr. No such process. (Underlying Error: Application launch for 'com.jerryfane.herdr' did not return a process handle nor launch error. No such process))`
 	const crash = `Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr. The system shell (SpringBoard:20974) probably crashed. (Underlying Error: The request to open "com.jerryfane.herdr" failed. The system shell (SpringBoard:20974) probably crashed. (Underlying Error: The operation couldn’t be completed. XPC error received on message reply handler)))`
 	for _, tc := range []struct {
 		label, name, msg string
 		want             bool
 	}{
 		{"SpringBoard crash", name, crash, true},
+		{"SpringBoard crash without a PID", name, strings.ReplaceAll(crash, " (SpringBoard:20974)", ""), true},
+		{"launch without a process", name, noProcess, true},
+		{"launch without a process beside another error", name, noProcess + " Herdr crashed in HerdrFontTests.testGlyphs()", false},
+		{"no such process alone", name, "Failed to install or launch the test runner. (Underlying Error: Simulator device failed to launch com.jerryfane.herdr. No such process)", false},
 		{"app crash", name, "Herdr crashed in HerdrFontTests.testGlyphs()", false},
 		{"launch failure of unknown cause", name, "Failed to install or launch the test runner. (Underlying Error: The code signature is invalid)", false},
 		{"crash beside another error", name, crash + " Herdr crashed in HerdrFontTests.testGlyphs()", false},
