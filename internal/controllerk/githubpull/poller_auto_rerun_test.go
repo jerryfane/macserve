@@ -856,6 +856,13 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 // #344: a pass publishes while it walks the repositories, so also before it
 // has rerun an attempt the service ended in a repository late in the walk.
 func TestServiceEndedAttemptLateInThePassIsNotPublishedBeforeItsRerun(t *testing.T) {
+	// #348: 11 minutes is a stop longer than the publisher's wait for a rerun.
+	for _, stopped := range []time.Duration{0, 11 * time.Minute} {
+		t.Run(stopped.String(), func(t *testing.T) { serviceEndedLateInThePass(t, stopped) })
+	}
+}
+
+func serviceEndedLateInThePass(t *testing.T, stopped time.Duration) {
 	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 	if err != nil {
 		t.Fatal(err)
@@ -877,6 +884,7 @@ func TestServiceEndedAttemptLateInThePassIsNotPublishedBeforeItsRerun(t *testing
 	if _, err := f.s.Cancel(context.Background(), first.JobID, "controller stopped", model.CancelReason{Source: model.CancelShutdown}, f.options.Now()); err != nil {
 		t.Fatal(err)
 	}
+	f.advance(stopped)
 	f.remote.listTook = 2 * time.Second
 	f.poll(t)
 	runs = f.active(t, id)

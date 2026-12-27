@@ -43,12 +43,17 @@ func (p *Poller) heal(ctx context.Context) error {
 }
 
 func (p *Poller) publish(ctx context.Context) error {
+	return p.publishNext(ctx, p.options.Store.NextGitHubPublication)
+}
+
+// publishNext publishes the work next returns, up to publicationBudget.
+func (p *Poller) publishNext(ctx context.Context, next func(context.Context, time.Time) (store.GitHubPublication, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	defer func() { p.published = p.options.Now() }()
 	var failures []error
 	for range publicationBudget {
-		publication, err := p.options.Store.NextGitHubPublication(ctx, p.options.Now().UTC())
+		publication, err := next(ctx, p.options.Now().UTC())
 		if errors.Is(err, store.ErrNotFound) {
 			break
 		}

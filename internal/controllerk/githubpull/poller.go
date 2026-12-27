@@ -471,7 +471,7 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 			}
 		}
 		if p.options.Now().Sub(p.published) >= publishInterval {
-			if err := p.publish(ctx); err != nil {
+			if err := p.publishNext(ctx, p.options.Store.NextGitHubPublicationInPass); err != nil {
 				failures = append(failures, err)
 				if rateLimited(err) {
 					return failures
