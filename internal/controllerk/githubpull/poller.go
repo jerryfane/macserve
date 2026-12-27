@@ -473,9 +473,6 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 		if p.options.Now().Sub(p.published) >= publishInterval {
 			if err := p.publish(ctx); err != nil {
 				failures = append(failures, err)
-				// The client refuses every request until the wait is over. A
-				// plain 403 on a check also ends the pass: it counts as a rate
-				// limit of one minute.
 				if rateLimited(err) {
 					return failures
 				}
@@ -1482,7 +1479,7 @@ func (p *Poller) BeforeDispatch(ctx context.Context, job model.Job) error {
 		delay := p.options.PollInterval
 		var remote *githubapi.Error
 		if errors.As(err, &remote) {
-			if remote.Status < 500 && remote.Status != 429 && remote.RetryAfter <= 0 {
+			if remote.Status < 500 && remote.Status != 403 && remote.Status != 429 && remote.RetryAfter <= 0 {
 				return err
 			}
 			delay = max(delay, remote.RetryAfter)

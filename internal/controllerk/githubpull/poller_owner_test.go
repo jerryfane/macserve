@@ -58,6 +58,7 @@ type orgGitHub struct {
 	listTook time.Duration  // what one pull request list adds to now
 	// published is, for each check created, the pull request lists read by then.
 	published []int
+	noChecks  string // full name whose check creation is refused with 403
 }
 
 func (g *orgGitHub) token(_ context.Context, repo string) (githubapi.InstallationToken, error) {
@@ -176,6 +177,9 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		encode(map[string]any{"total_count": len(runs), "check_runs": runs})
+	case rest == "check-runs" && r.Method == http.MethodPost && name == g.noChecks:
+		w.WriteHeader(http.StatusForbidden)
+		encode(map[string]any{"message": "Resource not accessible by integration"})
 	case rest == "check-runs" && r.Method == http.MethodPost:
 		var input githubapi.CheckInput
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -554,6 +558,30 @@ func TestOwnerPolicyPublishesDuringAPass(t *testing.T) {
 	}
 	if first := f.remote.published[0]; first > 20 {
 		t.Fatalf("the check of repository 5 came after %d of %d repositories", first, repositories)
+	}
+}
+
+// #345: a refused check of one repository ended the pass for all others.
+func TestOwnerPolicyRefusedCheckDoesNotEndThePass(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repositories = 10
+	name := func(i int) string { return "themartianapp/app-" + strconv.Itoa(i) }
+	for i := range repositories {
+		f.remote.install(name(i), int64(1000+i), martianID, "themartianapp")
+	}
+	f.remote.noChecks = name(0)
+	f.pull(name(0), githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 1000, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	var refused *githubapi.Error
+	if err := f.p.Poll(context.Background()); !errors.As(err, &refused) || refused.Status != http.StatusForbidden {
+		t.Fatalf("poll = %v, want the refused check", err)
+	}
+	f.remote.mu.Lock()
+	defer f.remote.mu.Unlock()
+	if len(f.remote.lists) != repositories {
+		t.Fatalf("polled %d of %d repositories", len(f.remote.lists), repositories)
 	}
 }
 

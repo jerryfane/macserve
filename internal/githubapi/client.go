@@ -583,10 +583,22 @@ func (c *Client) retryAfter(resp *http.Response) time.Duration {
 					return delay
 				}
 			}
+			return time.Minute
 		}
-		return time.Minute
+		// A 403 without a rate-limit header is a secondary limit only when its
+		// message says so; else it refuses a permission, which waiting does not
+		// change (#345).
+		if resp.StatusCode == http.StatusTooManyRequests || rateLimitMessage(resp.Body) {
+			return time.Minute
+		}
 	}
 	return 0
+}
+
+// rateLimitMessage reports whether an error reply's body names a rate limit.
+func rateLimitMessage(body io.Reader) bool {
+	data, _ := io.ReadAll(io.LimitReader(body, 64<<10))
+	return bytes.Contains(bytes.ToLower(data), []byte("rate limit"))
 }
 
 func (c *Client) nextPage(header http.Header, current string) (string, error) {
