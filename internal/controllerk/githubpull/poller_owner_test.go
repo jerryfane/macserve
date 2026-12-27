@@ -59,6 +59,7 @@ type orgGitHub struct {
 	// published is, for each check created, the pull request lists read by then.
 	published []int
 	noChecks  string // full name whose check creation is refused with 403
+	listFails string // full name whose next pull request list fails with 502
 }
 
 func (g *orgGitHub) token(_ context.Context, repo string) (githubapi.InstallationToken, error) {
@@ -122,6 +123,11 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case rest == "pulls":
 		g.lists[name]++
 		g.now = g.now.Add(g.listTook)
+		if g.listFails == name {
+			g.listFails = ""
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		items := make([]any, 0)
 		for _, p := range g.pulls[name] {
 			items = append(items, pullJSON(p))

@@ -42,7 +42,14 @@ func (p *Poller) heal(ctx context.Context) error {
 	return err
 }
 
+// publish ends a poll. An attempt from before this process has waited for its
+// automatic rerun only since the first poll, which may have failed to read its
+// repository: until AutomaticRerunDeferral has passed, it stays held back as
+// during the walk (#351).
 func (p *Poller) publish(ctx context.Context) error {
+	if p.options.Now().Sub(p.started) < store.AutomaticRerunDeferral {
+		return p.publishNext(ctx, p.options.Store.NextGitHubPublicationInPass)
+	}
 	return p.publishNext(ctx, p.options.Store.NextGitHubPublication)
 }
 

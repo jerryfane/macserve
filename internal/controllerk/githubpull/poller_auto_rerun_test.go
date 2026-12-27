@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -857,12 +858,15 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 // has rerun an attempt the service ended in a repository late in the walk.
 func TestServiceEndedAttemptLateInThePassIsNotPublishedBeforeItsRerun(t *testing.T) {
 	// #348: 11 minutes is a stop longer than the publisher's wait for a rerun.
+	// #351: the first pass after it cannot read the repository.
 	for _, stopped := range []time.Duration{0, 11 * time.Minute} {
-		t.Run(stopped.String(), func(t *testing.T) { serviceEndedLateInThePass(t, stopped) })
+		for _, fails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v fails=%v", stopped, fails), func(t *testing.T) { serviceEndedLateInThePass(t, stopped, fails) })
+		}
 	}
 }
 
-func serviceEndedLateInThePass(t *testing.T, stopped time.Duration) {
+func serviceEndedLateInThePass(t *testing.T, stopped time.Duration, fails bool) {
 	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 	if err != nil {
 		t.Fatal(err)
@@ -886,6 +890,17 @@ func serviceEndedLateInThePass(t *testing.T, stopped time.Duration) {
 	}
 	f.advance(stopped)
 	f.remote.listTook = 2 * time.Second
+	if stopped > 0 {
+		if f.p, err = New(f.options); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fails {
+		f.remote.listFails = app
+		if err := f.p.Poll(context.Background()); err == nil {
+			t.Fatal("the failed list was not reported")
+		}
+	}
 	f.poll(t)
 	runs = f.active(t, id)
 	if len(runs) != 1 || runs[0].JobID == first.JobID {
