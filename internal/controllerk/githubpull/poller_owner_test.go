@@ -473,10 +473,9 @@ func TestOwnerPolicyPollsQuietRepositoriesLessOften(t *testing.T) {
 		r.PushedAt = at
 		f.remote.repos[name] = r
 	}
-	pushed(quiet, start.Add(-25*time.Hour))
-	pushed(open, start.Add(-25*time.Hour))
-	// Pull requests were opened up to five and a half hours after the last push.
-	pushed(fresh, start.Add(-6*time.Hour))
+	pushed(quiet, start.Add(-2*time.Hour))
+	pushed(open, start.Add(-2*time.Hour))
+	pushed(fresh, start.Add(-10*time.Minute))
 	f.pull(open, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 502, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
 	want := func(step string, counts map[string]int) {
 		t.Helper()
@@ -497,7 +496,7 @@ func TestOwnerPolicyPollsQuietRepositoriesLessOften(t *testing.T) {
 	pushed(quiet, f.options.Now())
 	want("pushed", map[string]int{quiet: 2})
 	f.pull(quiet, githubapi.PullRequest{Number: 7, HeadSHA: headSHA('7'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
-	f.advance(25 * time.Hour)
+	f.advance(2 * time.Hour)
 	want("pull request opened", map[string]int{quiet: 3})
 	runs := f.active(t, 501)
 	if len(runs) != 1 {

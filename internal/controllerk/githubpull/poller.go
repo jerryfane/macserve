@@ -84,9 +84,8 @@ const (
 	// An owner-form repository without an open pull request that nobody
 	// pushed to for quietAfter is polled once in every quietInterval only: an
 	// owner listing of 300 repositories, listed one by one every pass, made a
-	// pass take minutes (#328). A day, because a pull request is often opened
-	// hours after its last push and must not wait for the repository's turn.
-	quietAfter    = 24 * time.Hour
+	// pass take minutes (#328).
+	quietAfter    = time.Hour
 	quietInterval = 10 * time.Minute
 )
 
