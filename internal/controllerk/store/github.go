@@ -913,27 +913,11 @@ func (s *Store) ObserveGitHubHead(ctx context.Context, repoID int64, pr int, sha
 }
 
 // automaticRerunDeferral bounds how long NextGitHubPublication holds back an
-// ended attempt waiting for its automatic rerun: a timeout-only admission
-// cancellation, or a failure whose infra retry is still pending. On the Studio
+// ended attempt waiting for its automatic rerun: one the service ended
+// (serviceEnded), or a failure whose infra retry is still pending. On the Studio
 // the poll that acts on an ended job came up to 496 s after it (137 builds,
 // 2026-12-22..26).
 const automaticRerunDeferral = 10 * time.Minute
-
-// isAdmissionDeadlineCancel reports a job cancelled solely because worker
-// admission ran out of its own deadline without observing a positive finding
-// (#280: 8 occurrences on Studio 2026-12-14..21, e.g. j_95064355 -> j_916ae93f).
-// Positive admission findings (contamination, unverified relaunch, ACL census
-// unavailable, ...) keep current publication behaviour.
-func isAdmissionDeadlineCancel(state model.State, raw []byte) bool {
-	if state != model.Cancelled || len(raw) == 0 {
-		return false
-	}
-	var cause model.CancelReason
-	if json.Unmarshal(raw, &cause) != nil || cause.Source != model.CancelWorkerAdmission {
-		return false
-	}
-	return cause.Detail == "lane admission: context deadline exceeded" || cause.Detail == "admission: context deadline exceeded"
-}
 
 // automaticRerunDueTx reports whether key is an eligible current run with
 // automatic rerun quota left, so the next ensure poll will replace its ended
@@ -961,9 +945,11 @@ func automaticRerunDueTx(ctx context.Context, tx *sql.Tx, key string, now time.T
 // then runs that never got a check first; then the oldest job transition. A
 // run_key order alone let the same repairs win every cycle and starve the
 // rest: waiting runs, new attempts and finished ones never got a check (#159).
-// A timeout-only admission cancellation, or a failure with a pending infra
-// retry, whose automatic rerun is still due is skipped, so its check is not
-// flashed cancelled or failed before the rerun replaces the attempt (#280).
+// An attempt the service ended (serviceEnded), or a failure with a pending
+// infra retry, whose automatic rerun is still due is skipped, so its check is
+// not flashed cancelled or failed before the rerun replaces the attempt (#280).
+// A poll publishes before it has walked every repository (#344), so this must
+// hold for every attempt an ensure admission would replace.
 func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHubPublication, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -976,7 +962,7 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 		failures   int
 		replaced   bool // its attempt ended in a way an automatic rerun replaces
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT o.run_key,o.generation,o.failures,r.blocked,r.skipped,COALESCE(j.state,''),j.cancel_reason,COALESCE(j.updated_at,0),COALESCE(a.infra_retry_decision,'')
+	rows, err := tx.QueryContext(ctx, `SELECT o.run_key,o.generation,o.failures,r.blocked,r.skipped,COALESCE(j.state,''),COALESCE(j.principal,''),j.cancel_reason,COALESCE(j.updated_at,0),COALESCE(a.rerun,0),COALESCE(a.infra_retry_decision,'')
  FROM github_outbox o JOIN github_runs r ON r.run_key=o.run_key LEFT JOIN jobs j ON j.id=r.current_job LEFT JOIN github_attempts a ON a.job_id=r.current_job
  WHERE o.next_at<=? AND o.lease_until<=?
  ORDER BY r.current_job='' AND r.blocked<>'',CASE WHEN j.updated_at>o.next_at THEN 0 ELSE o.next_at END,r.check_id<>0,COALESCE(j.updated_at,0),o.run_key`, now.UnixNano(), now.UnixNano())
@@ -986,18 +972,26 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		var blocked, skipped, state, decision string
+		var blocked, skipped, decision string
+		var job model.Job
 		var cancelReason []byte
 		var updated int64
-		if err = rows.Scan(&c.key, &c.generation, &c.failures, &blocked, &skipped, &state, &cancelReason, &updated, &decision); err != nil {
+		var kind int
+		if err = rows.Scan(&c.key, &c.generation, &c.failures, &blocked, &skipped, &job.State, &job.Principal, &cancelReason, &updated, &kind, &decision); err != nil {
 			rows.Close()
 			return GitHubPublication{}, err
+		}
+		if len(cancelReason) > 0 {
+			if err = json.Unmarshal(cancelReason, &job.CancelReason); err != nil {
+				rows.Close()
+				return GitHubPublication{}, err
+			}
 		}
 		// The deferral is bounded in time: a run the poller holds back
 		// (draft, awaiting products) instead of rerunning still publishes
 		// its result once automaticRerunDeferral has passed.
 		c.replaced = blocked == "" && skipped == "" && now.Sub(time.Unix(0, updated)) < automaticRerunDeferral &&
-			(decision == string(infraRetryDecisionPending) || isAdmissionDeadlineCancel(model.State(state), cancelReason))
+			(decision == string(infraRetryDecisionPending) || serviceEnded(job, kind == attemptAutomatic))
 		candidates = append(candidates, c)
 		if !c.replaced {
 			break

@@ -167,9 +167,10 @@ API cancel of one is an operator's), it starts one new attempt in the same logic
 with confirmed cleanup and `infra_retry: "runner_launch_refused"` (the simulator refused the XCTest runner launch
 with a `"prevent launch"` assertion, crashed SpringBoard or started no process, with no other failure, #237), unless that attempt was
 itself an automatic rerun: the job's `failed` state, exit code, reason, logs and signed receipt are never rewritten.
-The check of such a failure is not published while its rerun is still due, so it goes from `in_progress` to `queued`
-in place without turning red. The wait is bounded: without a rerun after 10 minutes (for example because the queue
-stayed full) the plain `failure` is published, and once a replacement is admitted it updates the check as usual. When no rerun is possible (automatic
+The result of any attempt an automatic rerun replaces is not published while that rerun is still due, so its check
+goes from `in_progress` to `queued` in place without turning red. The wait is bounded: without a rerun after 10
+minutes (for example because the queue stayed full) the plain result is published, and once a replacement is admitted
+it updates the check as usual. When no rerun of a hinted failure is possible (automatic
 attempt already, hourly bound reached, draft holdback, or run closed/superseded), the retry decision is declined
 durably, plain `failure` is published, and no later poll reruns it. It never reruns an attempt cancelled by GitHub
 intake (`github`: supersession or

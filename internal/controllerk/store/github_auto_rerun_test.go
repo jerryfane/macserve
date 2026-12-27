@@ -460,12 +460,11 @@ func TestGitHubRunsByHead(t *testing.T) {
 	}
 }
 
-// #280: a timeout-only admission cancellation (context deadline exceeded, no
-// positive finding) on an eligible run with automatic rerun quota left defers
-// publishing the cancelled attempt so GitHub does not flash a failing check
-// before the automatic rerun replaces it. Positive admission findings, quota
-// exhaustion, and ineligible runs still publish immediately, and deferred runs
-// never starve other due publications.
+// #280, #344: an attempt the service ended, on an eligible run with automatic
+// rerun quota left, is not published, so GitHub does not flash a failing check
+// before the automatic rerun replaces it. Attempts no automatic rerun replaces,
+// quota exhaustion, and ineligible runs still publish immediately, and deferred
+// runs never starve other due publications.
 func TestGitHubAdmissionDeadlineCancelDefersPublicationUntilRerun(t *testing.T) {
 	ctx := context.Background()
 	s, _ := githubStore(t)
@@ -579,10 +578,16 @@ func TestGitHubAdmissionDeadlineCancelDefersPublicationUntilRerun(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Positive admission findings keep publishing immediately.
-	for name, detail := range map[string]string{
-		"acl census unavailable": "lane admission: registered tree ACL census unavailable",
-		"relaunch unverified":    "lane admission: worker draining: audited GUI process exited: relaunch unverified",
+	for name, test := range map[string]struct {
+		cause model.CancelReason
+		held  bool
+	}{
+		"acl census unavailable": {model.CancelReason{Source: model.CancelWorkerAdmission, Detail: "lane admission: registered tree ACL census unavailable"}, true},
+		"readiness":              {model.CancelReason{Source: model.CancelHostReadiness}, true},
+		"shutdown":               {model.CancelReason{Source: model.CancelShutdown}, true},
+		"stalled":                {model.CancelReason{Source: model.CancelStalled}, true},
+		"operator":               {model.CancelReason{Source: model.CancelClient, Principal: "operator"}, true},
+		"superseded":             {model.CancelReason{Source: model.CancelGitHub}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			posIn := githubFixture()
@@ -603,10 +608,17 @@ func TestGitHubAdmissionDeadlineCancelDefersPublicationUntilRerun(t *testing.T) 
 			if err := s.FinishGitHubPublication(ctx, pub, 74, time.Time{}); err != nil {
 				t.Fatal(err)
 			}
-			cancelQueued(t, s, posRun, model.CancelReason{Source: model.CancelWorkerAdmission, Detail: detail}, testNow)
-			pub, err = s.NextGitHubPublication(ctx, testNow)
+			cancelQueued(t, s, posRun, test.cause, testNow)
+			at := testNow
+			if test.held {
+				if pub, err := s.NextGitHubPublication(ctx, at); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("published before its automatic rerun: %+v %v", pub, err)
+				}
+				at = at.Add(automaticRerunDeferral)
+			}
+			pub, err = s.NextGitHubPublication(ctx, at)
 			if err != nil || pub.Run.JobID != posRun.JobID {
-				t.Fatalf("positive finding %q was deferred: %+v %v", name, pub, err)
+				t.Fatalf("not published at %v: %+v %v", at.Sub(testNow), pub, err)
 			}
 			if err := s.FinishGitHubPublication(ctx, pub, 74, time.Time{}); err != nil {
 				t.Fatal(err)
