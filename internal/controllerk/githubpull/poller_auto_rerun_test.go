@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -849,6 +850,45 @@ func TestTransientProducerFailureDoesNotDeclineInfraRetry(t *testing.T) {
 	finalCheck := f.checksOf(sha)[shardName]
 	if finalCheck.Status != "completed" || finalCheck.Conclusion != "failure" {
 		t.Fatalf("final check after failed rerun = %+v, want completed/failure", finalCheck)
+	}
+}
+
+// #344: a pass publishes while it walks the repositories, so also before it
+// has rerun an attempt the service ended in a repository late in the walk.
+func TestServiceEndedAttemptLateInThePassIsNotPublishedBeforeItsRerun(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repositories = 40
+	app := ""
+	for i := range repositories {
+		app = "themartianapp/app-" + strconv.Itoa(i)
+		f.remote.install(app, int64(1000+i), martianID, "themartianapp")
+	}
+	const id = int64(1000 + repositories - 1)
+	f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('9'), HeadRepositoryID: id, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.poll(t)
+	runs := f.active(t, id)
+	if len(runs) != 1 || runs[0].CheckID == 0 {
+		t.Fatalf("runs = %+v", runs)
+	}
+	first := runs[0]
+	if _, err := f.s.Cancel(context.Background(), first.JobID, "controller stopped", model.CancelReason{Source: model.CancelShutdown}, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.listTook = 2 * time.Second
+	f.poll(t)
+	runs = f.active(t, id)
+	if len(runs) != 1 || runs[0].JobID == first.JobID {
+		t.Fatalf("automatic rerun = %+v (first %+v)", runs, first)
+	}
+	f.remote.mu.Lock()
+	defer f.remote.mu.Unlock()
+	// GitHub never reopens a completed check: publishing the ended attempt
+	// first leaves it cancelled beside a second one.
+	if check := f.remote.checks[first.CheckID]; len(f.remote.checks) != 1 || check.ExternalID != runs[0].JobID || check.Status != "queued" {
+		t.Fatalf("check after rerun = %+v (%d checks)", check, len(f.remote.checks))
 	}
 }
 
