@@ -398,14 +398,17 @@ func TestRedirectsAndErrorsNeverLeakSecrets(t *testing.T) {
 
 func TestRetryAfterAndSecondaryRateLimit(t *testing.T) {
 	for _, test := range []struct {
-		name, retry, remaining, reset string
-		status                        int
-		delay                         time.Duration
+		name, retry, remaining, reset, message string
+		status                                 int
+		delay                                  time.Duration
 	}{
-		{"seconds", "123", "", "", 429, 123 * time.Second},
-		{"date", testTime.Add(2 * time.Minute).Format(http.TimeFormat), "", "", 503, 2 * time.Minute},
-		{"primary", "", "0", strconv.FormatInt(testTime.Add(4*time.Minute).Unix(), 10), 403, 4 * time.Minute},
-		{"secondary", "", "", "", 403, time.Minute},
+		{"seconds", "123", "", "", "sensitive", 429, 123 * time.Second},
+		{"date", testTime.Add(2 * time.Minute).Format(http.TimeFormat), "", "", "sensitive", 503, 2 * time.Minute},
+		{"primary", "", "0", strconv.FormatInt(testTime.Add(4*time.Minute).Unix(), 10), "sensitive", 403, 4 * time.Minute},
+		{"primary without reset", "", "0", "", "sensitive", 403, time.Minute},
+		{"secondary", "", "", "", "You have exceeded a secondary rate limit.", 403, time.Minute},
+		{"too many requests", "", "", "", "sensitive", 429, time.Minute},
+		{"permission", "", "4999", "", "Resource not accessible by integration", 403, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var calls atomic.Int64
@@ -415,7 +418,7 @@ func TestRetryAfterAndSecondaryRateLimit(t *testing.T) {
 				w.Header().Set("X-RateLimit-Remaining", test.remaining)
 				w.Header().Set("X-RateLimit-Reset", test.reset)
 				w.WriteHeader(test.status)
-				fmt.Fprint(w, `{"message":"sensitive secondary rate limit"}`)
+				fmt.Fprintf(w, `{"message":%q}`, test.message)
 			})
 			for range 2 {
 				_, err := c.Repository(context.Background(), testRepo)
@@ -424,8 +427,13 @@ func TestRetryAfterAndSecondaryRateLimit(t *testing.T) {
 					t.Fatalf("rate limit = %+v, %v", apiError, err)
 				}
 			}
-			if calls.Load() != 1 {
-				t.Fatalf("backoff sent %d requests", calls.Load())
+			// A rate limit holds back every later request, a refusal none.
+			want := int64(1)
+			if test.delay == 0 {
+				want = 2
+			}
+			if calls.Load() != want {
+				t.Fatalf("sent %d requests, want %d", calls.Load(), want)
 			}
 		})
 	}
