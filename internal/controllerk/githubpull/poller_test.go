@@ -732,6 +732,31 @@ func TestHTTPCommentBootstrapAndLargeScanProgressSurviveRestart(t *testing.T) {
 	}
 }
 
+// #350: a 403 that names no rate limit has no wait of its own; giving up on it
+// would cancel the queued job.
+func TestHTTPDispatchRetriesPlainForbidden(t *testing.T) {
+	f := newFixture(t)
+	f.poll(t)
+	job, err := f.s.Get(context.Background(), f.run(t).JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.p.options.PollInterval = time.Millisecond
+	f.remote.mu.Lock()
+	f.remote.pullFailures, f.remote.pullStatus = 2, http.StatusForbidden
+	f.remote.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err = f.p.BeforeDispatch(ctx, job); err != nil {
+		t.Fatalf("plain 403 became permanent: %v", err)
+	}
+	f.remote.mu.Lock()
+	defer f.remote.mu.Unlock()
+	if f.remote.pullFailures != 0 {
+		t.Fatalf("%d refusals left", f.remote.pullFailures)
+	}
+}
+
 func TestHTTPDispatchTransientRetryAndOneShotPolling(t *testing.T) {
 	f := newFixture(t)
 	f.poll(t)

@@ -948,9 +948,20 @@ func automaticRerunDueTx(ctx context.Context, tx *sql.Tx, key string, now time.T
 // An attempt the service ended (serviceEnded), or a failure with a pending
 // infra retry, whose automatic rerun is still due is skipped, so its check is
 // not flashed cancelled or failed before the rerun replaces the attempt (#280).
-// A poll publishes before it has walked every repository (#344), so this must
-// hold for every attempt an ensure admission would replace.
+// The wait ends automaticRerunDeferral after the attempt.
 func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHubPublication, error) {
+	return s.nextGitHubPublication(ctx, now, false)
+}
+
+// NextGitHubPublicationInPass is NextGitHubPublication for a poll that has not
+// walked every repository yet (#344). An attempt whose automatic rerun is due
+// is skipped however long ago it ended: after a stop of the controller it can
+// be older than automaticRerunDeferral before any poll could rerun it (#348).
+func (s *Store) NextGitHubPublicationInPass(ctx context.Context, now time.Time) (GitHubPublication, error) {
+	return s.nextGitHubPublication(ctx, now, true)
+}
+
+func (s *Store) nextGitHubPublication(ctx context.Context, now time.Time, inPass bool) (GitHubPublication, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return GitHubPublication{}, err
@@ -990,7 +1001,7 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 		// The deferral is bounded in time: a run the poller holds back
 		// (draft, awaiting products) instead of rerunning still publishes
 		// its result once automaticRerunDeferral has passed.
-		c.replaced = blocked == "" && skipped == "" && now.Sub(time.Unix(0, updated)) < automaticRerunDeferral &&
+		c.replaced = blocked == "" && skipped == "" && (inPass || now.Sub(time.Unix(0, updated)) < automaticRerunDeferral) &&
 			(decision == string(infraRetryDecisionPending) || serviceEnded(job, kind == attemptAutomatic))
 		candidates = append(candidates, c)
 		if !c.replaced {
