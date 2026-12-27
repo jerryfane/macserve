@@ -233,7 +233,8 @@ owner login is the policy `owner` **and** its owner account ID is `owner_id`; re
 listing itself are conditional (ETag) where GitHub allows, and a rate-limit reply ends the cycle. A listed
 repository without an open pull request whose last push is over an hour old is polled once every 10 minutes instead
 of every cycle, each at a time of its own, so a pull request opened there from an older branch may wait that long for
-its first build. A repository a repository-form policy pins (by ID or name) is governed by that policy alone. The
+its first build. Checks are published about every 30 seconds while the repositories are polled and once at the end of
+the cycle. A repository a repository-form policy pins (by ID or name) is governed by that policy alone. The
 keyholder mints a token for an owner-form owner's repository only when GitHub reports that owner account ID, and still
 refuses every repository outside `receipt.repositories` and `receipt.owners`; release receipts are unchanged and still
 need an explicit release scope entry.

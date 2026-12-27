@@ -78,6 +78,8 @@ type Poller struct {
 	// When each owner-form repository was last polled without an open pull
 	// request (see quiet).
 	idle map[int64]time.Time
+	// When publish last ended (see publishInterval).
+	published time.Time
 }
 
 const (
@@ -422,6 +424,11 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 	}
 	var failures []error
 	seen := make(map[int64]string)
+	type target struct {
+		repository githubapi.Repository
+		policy     githubwire.Policy
+	}
+	var targets []target
 	complete := true
 	for _, owner := range slices.Sorted(maps.Keys(p.owners)) {
 		policy := p.owners[owner]
@@ -443,11 +450,29 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 				continue
 			}
 			seen[effective.RepositoryID] = effective.Repository
-			if p.quiet(repository, p.options.Now()) {
-				continue
+			targets = append(targets, target{repository, effective})
+		}
+	}
+	// Before any publication of this cycle: the publisher drops the check of
+	// a repository that discovered does not have under the run's name.
+	if complete {
+		p.discovered = seen
+	} else {
+		maps.Copy(p.discovered, seen)
+	}
+	for _, t := range targets {
+		if p.quiet(t.repository, p.options.Now()) {
+			continue
+		}
+		if err := p.pollOwnerRepository(ctx, t.policy, observed); err != nil {
+			failures = append(failures, inRepository(t.policy.Repository, err)...)
+			if rateLimited(err) {
+				return failures
 			}
-			if err := p.pollOwnerRepository(ctx, effective, observed); err != nil {
-				failures = append(failures, inRepository(effective.Repository, err)...)
+		}
+		if p.options.Now().Sub(p.published) >= publishInterval {
+			if err := p.publish(ctx); err != nil {
+				failures = append(failures, err)
 				if rateLimited(err) {
 					return failures
 				}
@@ -455,7 +480,6 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 		}
 	}
 	if !complete {
-		maps.Copy(p.discovered, seen)
 		return failures
 	}
 	p.pruneConfigs(observed)
@@ -474,7 +498,6 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 			failures = append(failures, err)
 		}
 	}
-	p.discovered = seen
 	return failures
 }
 

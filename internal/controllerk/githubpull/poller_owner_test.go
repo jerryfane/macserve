@@ -55,6 +55,9 @@ type orgGitHub struct {
 	fileGets int
 	listings int
 	lists    map[string]int // full name → pull request lists read
+	listTook time.Duration  // what one pull request list adds to now
+	// published is, for each check created, the pull request lists read by then.
+	published []int
 }
 
 func (g *orgGitHub) token(_ context.Context, repo string) (githubapi.InstallationToken, error) {
@@ -117,6 +120,7 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		encode(map[string]any{"id": repo.ID, "full_name": repo.FullName, "default_branch": repo.DefaultBranch, "owner": map[string]any{"login": repo.Owner.Login, "id": repo.Owner.ID}})
 	case rest == "pulls":
 		g.lists[name]++
+		g.now = g.now.Add(g.listTook)
 		items := make([]any, 0)
 		for _, p := range g.pulls[name] {
 			items = append(items, pullJSON(p))
@@ -180,6 +184,11 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		id := int64(len(g.checks) + 1)
 		g.checks[id] = githubapi.Check{ID: id, Name: input.Name, HeadSHA: input.HeadSHA, ExternalID: input.ExternalID, Status: input.Status, Conclusion: input.Conclusion, AppID: 11, Output: input.Output}
+		lists := 0
+		for _, n := range g.lists {
+			lists += n
+		}
+		g.published = append(g.published, lists)
 		w.WriteHeader(http.StatusCreated)
 		encode(checkJSON(g.checks[id]))
 	case strings.HasPrefix(rest, "check-runs/"):
@@ -516,6 +525,36 @@ func TestOwnerPolicyPollsQuietRepositoriesLessOften(t *testing.T) {
 	// The turns of repository 501 begin 99 s after every tenth minute.
 	f.advance(time.Minute)
 	want("next turn", map[string]int{quiet: 5})
+}
+
+// #328: a pass over many repositories takes minutes; a check must not wait for
+// its end. Also in a process's first pass, whose publisher would drop, for
+// good, the check of a repository it does not know yet.
+func TestOwnerPolicyPublishesDuringAPass(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repositories = 60
+	name := func(i int) string { return "themartianapp/app-" + strconv.Itoa(i) }
+	for i := range repositories {
+		f.remote.install(name(i), int64(1000+i), martianID, "themartianapp")
+	}
+	// The first publish comes after repository 0, so an early check needs the
+	// second one.
+	for repo, c := range map[int]byte{5: '1', repositories - 1: '2'} {
+		f.pull(name(repo), githubapi.PullRequest{Number: 1, HeadSHA: headSHA(c), HeadRepositoryID: int64(1000 + repo), AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	}
+	f.remote.listTook = 2 * time.Second
+	f.poll(t)
+	f.remote.mu.Lock()
+	defer f.remote.mu.Unlock()
+	if len(f.remote.published) != 2 {
+		t.Fatalf("published after %v lists, want both checks", f.remote.published)
+	}
+	if first := f.remote.published[0]; first > 20 {
+		t.Fatalf("the check of repository 5 came after %d of %d repositories", first, repositories)
+	}
 }
 
 // #330: quiet repositories that all come due together make that pass slow.
