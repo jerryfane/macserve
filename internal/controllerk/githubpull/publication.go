@@ -17,10 +17,15 @@ import (
 	"github.com/jerryfane/macserve/internal/receipt"
 )
 
-// publicationBudget bounds both the publications one pass makes and the runs
-// one poll heals (HealGitHubPublications): each a check list and a create or
-// update on GitHub.
+// publicationBudget bounds both the publications one publish call makes and
+// the runs one poll heals (HealGitHubPublications): each a check list and a
+// create or update on GitHub.
 const publicationBudget = 10
+
+// publishInterval spaces the publish calls while a poll walks an owner's
+// repositories: the walk takes minutes, and a finished check shown only after
+// it was minutes late (#328). Every poll also ends with one.
+const publishInterval = 30 * time.Second
 
 // heal makes publication work of runs that should have a check but never got
 // one, logging each run it marks. A run the publisher would refuse (refusal)
@@ -40,6 +45,7 @@ func (p *Poller) heal(ctx context.Context) error {
 func (p *Poller) publish(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	defer func() { p.published = p.options.Now() }()
 	var failures []error
 	for range publicationBudget {
 		publication, err := p.options.Store.NextGitHubPublication(ctx, p.options.Now().UTC())
