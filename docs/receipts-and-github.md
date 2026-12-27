@@ -231,7 +231,7 @@ owner, paginated; a larger installation is refused whole, never truncated) with 
 only metadata read permission and never leaves the keyholder. The poller keeps a listed repository only when its
 owner login is the policy `owner` **and** its owner account ID is `owner_id`; repository reads, pull lists and the
 listing itself are conditional (ETag) where GitHub allows, and a rate-limit reply ends the cycle. A listed
-repository without an open pull request whose last push is over an hour old is polled once every 10 minutes instead
+repository without an open pull request whose last push is over a day old is polled once every 10 minutes instead
 of every cycle, each at a time of its own, so a pull request opened there from an older branch may wait that long for
 its first build. A repository a repository-form policy pins (by ID or name) is governed by that policy alone. The
 keyholder mints a token for an owner-form owner's repository only when GitHub reports that owner account ID, and still
