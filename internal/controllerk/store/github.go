@@ -110,6 +110,14 @@ func serviceEnded(job model.Job, automatic bool) bool {
 	return false
 }
 
+// rerunsAutomatically reports whether an ensure admission replaces a run's
+// ended current attempt: job, its attempt kind and its infra retry decision.
+// The publisher holds back the same attempts, so that GitHub never shows a
+// result the rerun then replaces.
+func rerunsAutomatically(job model.Job, kind int, decision string) bool {
+	return serviceEnded(job, kind == attemptAutomatic) || decision == string(infraRetryDecisionPending)
+}
+
 // infraRetryDecision is the durable, single-decision disposition of a failed
 // GitHub attempt that carried an infrastructure retry hint.
 type infraRetryDecision string
@@ -425,7 +433,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			create, kind = true, attemptRerun
 		} else if input.Mode == "rebuild" && job.State.Terminal() {
 			create, kind = true, attemptRebuild
-		} else if input.Mode == "ensure" && (serviceEnded(job, current == attemptAutomatic) || pendingInfraRetry) {
+		} else if input.Mode == "ensure" && rerunsAutomatically(job, current, decision) {
 			create, kind = true, attemptAutomatic
 		}
 	}
@@ -912,12 +920,12 @@ func (s *Store) ObserveGitHubHead(ctx context.Context, repoID int64, pr int, sha
 	return err
 }
 
-// automaticRerunDeferral bounds how long NextGitHubPublication holds back an
+// AutomaticRerunDeferral bounds how long NextGitHubPublication holds back an
 // ended attempt waiting for its automatic rerun: one the service ended
 // (serviceEnded), or a failure whose infra retry is still pending. On the Studio
 // the poll that acts on an ended job came up to 496 s after it (137 builds,
 // 2026-12-22..26).
-const automaticRerunDeferral = 10 * time.Minute
+const AutomaticRerunDeferral = 10 * time.Minute
 
 // automaticRerunDueTx reports whether key is an eligible current run with
 // automatic rerun quota left, so the next ensure poll will replace its ended
@@ -948,7 +956,7 @@ func automaticRerunDueTx(ctx context.Context, tx *sql.Tx, key string, now time.T
 // An attempt the service ended (serviceEnded), or a failure with a pending
 // infra retry, whose automatic rerun is still due is skipped, so its check is
 // not flashed cancelled or failed before the rerun replaces the attempt (#280).
-// The wait ends automaticRerunDeferral after the attempt.
+// The wait ends AutomaticRerunDeferral after the attempt.
 func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHubPublication, error) {
 	return s.nextGitHubPublication(ctx, now, false)
 }
@@ -956,7 +964,7 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 // NextGitHubPublicationInPass is NextGitHubPublication for a poll that has not
 // walked every repository yet (#344). An attempt whose automatic rerun is due
 // is skipped however long ago it ended: after a stop of the controller it can
-// be older than automaticRerunDeferral before any poll could rerun it (#348).
+// be older than AutomaticRerunDeferral before any poll could rerun it (#348).
 func (s *Store) NextGitHubPublicationInPass(ctx context.Context, now time.Time) (GitHubPublication, error) {
 	return s.nextGitHubPublication(ctx, now, true)
 }
@@ -998,11 +1006,11 @@ func (s *Store) nextGitHubPublication(ctx context.Context, now time.Time, inPass
 				return GitHubPublication{}, err
 			}
 		}
-		// The deferral is bounded in time: a run the poller holds back
+		// Outside a pass the deferral is bounded: a run the poller holds back
 		// (draft, awaiting products) instead of rerunning still publishes
-		// its result once automaticRerunDeferral has passed.
-		c.replaced = blocked == "" && skipped == "" && (inPass || now.Sub(time.Unix(0, updated)) < automaticRerunDeferral) &&
-			(decision == string(infraRetryDecisionPending) || serviceEnded(job, kind == attemptAutomatic))
+		// its result once AutomaticRerunDeferral has passed.
+		c.replaced = blocked == "" && skipped == "" && (inPass || now.Sub(time.Unix(0, updated)) < AutomaticRerunDeferral) &&
+			rerunsAutomatically(job, kind, decision)
 		candidates = append(candidates, c)
 		if !c.replaced {
 			break

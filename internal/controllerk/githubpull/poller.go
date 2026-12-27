@@ -80,6 +80,8 @@ type Poller struct {
 	idle map[int64]time.Time
 	// When publish last ended (see publishInterval).
 	published time.Time
+	// When the first Poll began (see publish).
+	started time.Time
 }
 
 const (
@@ -384,6 +386,9 @@ func atHead(pull githubapi.PullRequest, entry githubwire.MatrixEntry, err error)
 func (p *Poller) Poll(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.started.IsZero() {
+		p.started = p.options.Now()
+	}
 	var failures []error
 	// Heads whose parsed .macserve.json this cycle used (key: repository ID,
 	// SHA); pollOwners drops the others from the cache.
