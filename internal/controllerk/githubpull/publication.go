@@ -316,7 +316,8 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 	}
 	// GitHub shows the newest check of a name, so only that one is reused: a
 	// run that is skipped, blocked and skipped again needs a new check, not an
-	// update of its first one behind the block.
+	// update of its first one behind the block. The run's recorded check may be
+	// older than the newest one: the reply to creating that one can be lost.
 	id := int64(0)
 	var current, newest githubapi.Check // current: the check id names, as GitHub has it
 	for _, check := range checks {
@@ -327,7 +328,7 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 	if newest.ID != 0 && newest.ExternalID == input.ExternalID {
 		id, current = newest.ID, newest
 	}
-	if id == 0 && run.CheckID > 0 {
+	if id == 0 && run.CheckID > 0 && run.CheckID >= newest.ID {
 		check, err := p.options.Client.Check(ctx, run.Repository, run.CheckID)
 		if err != nil {
 			var remote *githubapi.Error
