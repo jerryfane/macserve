@@ -198,6 +198,93 @@ func TestDraftSkipEndsWhenTheBaseChanges(t *testing.T) {
 	}
 }
 
+// A comparison that fails after a restart leaves a draft's neutral checks
+// alone, and a draft whose base changes to one with code and back shows
+// neutral checks again.
+func TestDraftSkipSurvivesFailedComparisonAndReturningBase(t *testing.T) {
+	f := skipDraftFixture(t)
+	sha, docsBase, codeBase := headSHA('1'), headSHA('b'), headSHA('c')
+	docsKey := matrixRepo + "@" + docsBase + "..." + sha
+	pull := matrixPull(1, sha)
+	pull.Draft, pull.BaseSHA = true, docsBase
+	f.pull(matrixRepo, pull, tieredConfig)
+	f.remote.changed[docsKey] = modified("README.md")
+	f.remote.changed[matrixRepo+"@"+codeBase+"..."+sha] = modified("App/Main.swift")
+	expect := func(when, conclusion string) {
+		t.Helper()
+		for _, name := range fullChecks {
+			if got := f.checksOf(sha)[name].Conclusion; got != conclusion {
+				t.Fatalf("%s: %s is %q, want %q", when, name, got, conclusion)
+			}
+		}
+	}
+	f.poll(t)
+	f.poll(t)
+	expect("skipped", "neutral")
+
+	clear(f.p.scopes) // as after a restart
+	f.remote.mu.Lock()
+	delete(f.remote.changed, docsKey) // GitHub answers 502
+	f.remote.mu.Unlock()
+	f.poll(t)
+	f.poll(t)
+	expect("comparison failed", "neutral")
+	f.remote.mu.Lock()
+	f.remote.changed[docsKey] = modified("README.md")
+	f.remote.mu.Unlock()
+	f.poll(t)
+	expect("comparison answered", "neutral")
+
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseSHA = codeBase })
+	f.poll(t)
+	f.poll(t)
+	expect("base with code", "action_required")
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseSHA = docsBase })
+	f.poll(t)
+	f.poll(t)
+	expect("first base again", "neutral")
+	f.remote.mu.Lock()
+	checks := len(f.remote.checks)
+	f.remote.mu.Unlock()
+	f.advance(16 * time.Minute) // due for a full list, which repairs every check
+	f.poll(t)
+	f.poll(t)
+	expect("repaired", "neutral")
+	if got := len(f.remote.checks); got != checks {
+		t.Fatalf("repair created %d checks", got-checks)
+	}
+}
+
+// Pull requests sharing a head but not a base are compared once each.
+func TestSharedHeadComparesOncePerBase(t *testing.T) {
+	sha := headSHA('1')
+	for name, tc := range map[string]struct {
+		firstDraft bool
+		want       int
+	}{"ready and draft": {false, 1}, "two drafts": {true, 2}} {
+		t.Run(name, func(t *testing.T) {
+			policy := matrixPolicy() // untiered: every entry of a draft is held back
+			policy.BaseBranches = []string{"main", "release"}
+			policy.MatrixSkipDrafts = true
+			policy.MatrixSkipPaths = herdrupSkipPaths()
+			f := newMatrixFixture(t, policy)
+			first, second := matrixPull(1, sha), matrixPull(2, sha)
+			first.BaseSHA, first.Draft = headSHA('b'), tc.firstDraft
+			second.BaseSHA, second.BaseRef, second.Draft = headSHA('c'), "release", true
+			for _, pull := range []githubapi.PullRequest{first, second} {
+				f.pull(matrixRepo, pull, matrixConfig)
+				f.remote.changed[matrixRepo+"@"+pull.BaseSHA+"..."+sha] = modified("README.md")
+			}
+			for range 4 {
+				f.poll(t)
+			}
+			if f.remote.compares != tc.want {
+				t.Fatalf("%d comparisons in four polls, want %d", f.remote.compares, tc.want)
+			}
+		})
+	}
+}
+
 // One failed comparison does not decide a held-back draft: the next poll asks
 // again, once per head.
 func TestDraftRetriesAFailedComparison(t *testing.T) {

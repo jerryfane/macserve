@@ -314,12 +314,18 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 	if err != nil {
 		return 0, err
 	}
+	// GitHub shows the newest check of a name, so only that one is reused: a
+	// run that is skipped, blocked and skipped again needs a new check, not an
+	// update of its first one behind the block.
 	id := int64(0)
-	var current githubapi.Check // the check id names, as GitHub has it
+	var current, newest githubapi.Check // current: the check id names, as GitHub has it
 	for _, check := range checks {
-		if check.Name == input.Name && check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID && check.ID > id {
-			id, current = check.ID, check
+		if check.Name == input.Name && check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ID > newest.ID {
+			newest = check
 		}
+	}
+	if newest.ID != 0 && newest.ExternalID == input.ExternalID {
+		id, current = newest.ID, newest
 	}
 	if id == 0 && run.CheckID > 0 {
 		check, err := p.options.Client.Check(ctx, run.Repository, run.CheckID)
