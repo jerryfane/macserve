@@ -465,8 +465,10 @@ The dependency lives in the poller, not the job queue: no consumer job exists un
 
 - Until then a consumer run is recorded **waiting**: no job, the producer's run key in `github_runs.awaits`, and a
   `queued` check titled "Waiting for build `<job>`", which is not evidence. A new producer attempt republishes it.
-- The poll after the producer succeeds admits each waiting consumer whose entry is admitted at that head (tiers and
-  `matrix_skip_drafts` apply as above) with the request's `products`: the producer's job ID, the SHA-256 of its
+- Within seconds of the producer's success, without waiting for the running or next poll, a handoff admits each waiting
+  consumer whose entry is still admitted at that head (it reads the repository and the pull request again; tiers and
+  `matrix_skip_drafts` apply as above). It tries once per consumer and producer job; whatever it could not admit, the
+  next poll does. The request's `products` name the producer's job ID, the SHA-256 of its
   `test-products.tar` and its `.xctestrun`. The run is the same run (key and check) it waited as, whichever
   producer attempt's products its job names; its key binds the entry's `build` and the producer's run key (so its
   recipe digest and pins, never an attempt or its products), and a producer's key binds `build_for_testing`: adding

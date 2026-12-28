@@ -560,7 +560,7 @@ func (c *Client) request(ctx context.Context, method, path, token, etag string, 
 			}
 			c.rateMu.Unlock()
 		}
-		return nil, false, &Error{Status: resp.StatusCode, RetryAfter: retry, NoCommonAncestor: noCommonAncestor(resp)}
+		return nil, false, &Error{Status: resp.StatusCode, RetryAfter: retry, noCommonAncestor: noCommonAncestor(resp)}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {

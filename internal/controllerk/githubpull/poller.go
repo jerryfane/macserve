@@ -325,6 +325,12 @@ func (p *Poller) runPolicy(run store.GitHubRun) (githubwire.Policy, bool) {
 // each: the poller retries on the next cycle, so the log is the only record
 // of a head the cycle left unadmitted (a full queue, a failed GitHub read).
 func (p *Poller) Run(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.runHandoffs(ctx)
+	}()
+	defer func() { <-done }()
 	for {
 		delay := p.cycle(ctx)
 		if ctx.Err() != nil {
@@ -1375,7 +1381,13 @@ func (p *Poller) admitConsumer(ctx context.Context, policy githubwire.Policy, pu
 	if s.blocked != "" {
 		return errors.Join(failure, p.options.Store.BlockGitHub(ctx, input.Run, s.blocked, now)), nil
 	}
-	return errors.Join(failure, p.options.Store.AwaitGitHub(ctx, input.Run, s.producer.Run.Key, pull.Number, now)), nil
+	err = p.options.Store.AwaitGitHub(ctx, input.Run, s.producer.Run.Key, pull.Number, now)
+	if errors.Is(err, store.ErrConflict) {
+		// The build ended after supply read it, and a handoff admitted the
+		// run meanwhile.
+		err = nil
+	}
+	return errors.Join(failure, err), nil
 }
 
 // skipRun skips entry's run at pull's head when skipSummary selects every
@@ -1561,28 +1573,14 @@ func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha,
 			if err != nil {
 				return store.GitHubRun{}, false, err
 			}
-			if !eligible(policy, pull) || pull.Number != number || pull.HeadSHA != run.SHA || run.Shard != "" && policy.HoldsBack(policy.Tier(run.Profile, run.Shard), pull.Draft, pull.Labels) {
+			if pull.Number != number {
 				continue
 			}
-			var products *model.ProductsRef
-			if build := policy.Build(run.Profile, run.Shard); build != "" {
-				s, err := p.supply(ctx, policy, pull, build)
-				if err != nil {
-					return store.GitHubRun{}, false, err
-				}
-				if s.products == nil {
-					return store.GitHubRun{}, false, ErrNoProducts
-				}
-				products = s.products
-			}
-			input, err := p.admission(policy, pull, run.Profile, run.Shard, products)
+			input, err := p.runAdmission(ctx, policy, pull, run)
 			if errors.Is(err, ErrIneligible) {
 				continue
 			} else if err != nil {
 				return store.GitHubRun{}, false, err
-			}
-			if input.Run.Key != run.Key {
-				continue
 			}
 			input.Mode = "rerun"
 			admitted, err := p.options.Store.AdmitGitHub(ctx, input, now)
@@ -1593,6 +1591,35 @@ func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha,
 		}
 	}
 	return store.GitHubRun{}, false, ErrIneligible
+}
+
+// runAdmission is the "ensure" admission of the recorded run at pull, whose
+// verified policy is policy, from its producer's test products when its entry
+// has a build. ErrIneligible: pull no longer admits this run (another head, a
+// held-back draft, another key); ErrNoProducts: the build has none.
+func (p *Poller) runAdmission(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, run store.GitHubRun) (store.GitHubAdmission, error) {
+	if !eligible(policy, pull) || pull.HeadSHA != run.SHA || run.Shard != "" && policy.HoldsBack(policy.Tier(run.Profile, run.Shard), pull.Draft, pull.Labels) {
+		return store.GitHubAdmission{}, ErrIneligible
+	}
+	var products *model.ProductsRef
+	if build := policy.Build(run.Profile, run.Shard); build != "" {
+		s, err := p.supply(ctx, policy, pull, build)
+		if err != nil {
+			return store.GitHubAdmission{}, err
+		}
+		if s.products == nil {
+			return store.GitHubAdmission{}, ErrNoProducts
+		}
+		products = s.products
+	}
+	input, err := p.admission(policy, pull, run.Profile, run.Shard, products)
+	if err != nil {
+		return store.GitHubAdmission{}, err
+	}
+	if input.Run.Key != run.Key {
+		return store.GitHubAdmission{}, ErrIneligible
+	}
+	return input, nil
 }
 
 func (p *Poller) BeforeDispatch(ctx context.Context, job model.Job) error {
