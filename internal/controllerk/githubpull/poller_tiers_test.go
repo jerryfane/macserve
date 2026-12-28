@@ -110,6 +110,49 @@ func TestTiersDraftRunsFastAndLabelAddsFull(t *testing.T) {
 	}
 }
 
+// A skipped entry needs no job, so a draft that only touches skipped paths gets
+// every matrix check at once, and marking it ready changes none. Any other
+// draft still has its full entries held back.
+func TestDraftPublishesSkippedFullTier(t *testing.T) {
+	base := headSHA('b')
+	policy := tieredPolicy()
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	f := newMatrixFixture(t, policy)
+	docs, code := matrixPull(1, headSHA('1')), matrixPull(2, headSHA('2'))
+	for _, pull := range []*githubapi.PullRequest{&docs, &code} {
+		pull.Draft, pull.BaseSHA = true, base
+	}
+	f.pull(matrixRepo, docs, tieredConfig)
+	f.pull(matrixRepo, code, tieredConfig)
+	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('1')] = modified("README.md")
+	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('2')] = modified("App/Main.swift")
+	f.poll(t)
+	f.poll(t)
+	draft := f.checksOf(headSHA('1'))
+	for _, entry := range policy.Matrix {
+		name := githubwire.CheckName(entry.Profile, entry.Tier, entry.Shard)
+		if draft[name].Conclusion != "neutral" {
+			t.Errorf("docs draft: %s is %+v", name, draft[name])
+		}
+		if _, ok := f.checksOf(headSHA('2'))[name]; ok != (entry.Tier == "fast") {
+			t.Errorf("code draft: %s published=%v", name, ok)
+		}
+	}
+	f.remote.mu.Lock()
+	for i := range f.remote.pulls[matrixRepo] {
+		f.remote.pulls[matrixRepo][i].Draft = false
+	}
+	f.remote.mu.Unlock()
+	f.poll(t)
+	f.poll(t)
+	ready := f.checksOf(headSHA('1'))
+	for name, check := range draft {
+		if ready[name].ID != check.ID || ready[name].Conclusion != check.Conclusion {
+			t.Errorf("ready changed %s: %+v to %+v", name, check, ready[name])
+		}
+	}
+}
+
 // An untiered policy with matrix_skip_drafts still holds its whole matrix
 // back on a draft, whatever labels it has.
 func TestUntieredDraftIgnoresLabels(t *testing.T) {

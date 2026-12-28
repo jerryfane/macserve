@@ -1065,12 +1065,13 @@ func policyRuns(policy githubwire.Policy) []githubwire.MatrixEntry {
 // admitMatrix admits one matrix entry's run at an eligible head.
 // When matrix_skip_drafts holds a draft head back from the entry
 // (Policy.HoldsBack: an untiered or full entry, unless the head carries the
-// full-tier label) it admits nothing, but keeps a run it already has current
-// without starting anything. A head the policy's matrix_skip_paths or the
-// entry's skip_paths skips gets the run skipped, a neutral check and no job,
-// unless the run already has a job (admitted before, or by an owner rerun),
-// which it keeps. The skip comes first: a skipped run starts no job, so it
-// needs no shard, and a skip-only head stays mergeable when the policy gains
+// full-tier label) it admits no job, but keeps a run it already has current
+// without starting anything. A head, held back or not, that the policy's
+// matrix_skip_paths or the entry's skip_paths skips gets the run skipped, a
+// neutral check and no job, unless the run already has a job (admitted before,
+// or by an owner rerun), which it keeps. The skip comes first: a skipped run
+// starts no job, so it needs no shard, no draft holds it back, and a skip-only
+// head stays mergeable when the policy gains
 // an entry its .macserve.json predates. Otherwise a head whose .macserve.json
 // does not declare the entry's shard for the template's kind, or from which
 // the worker could not derive the entry's recipe, gets the run blocked: an
@@ -1099,6 +1100,9 @@ func recordHoldback(outcomes map[string]holdbackOutcome, key string, outcome hol
 func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, input store.GitHubAdmission, observed map[string]bool, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failure, err error) {
 	key := input.Run.Key
 	if policy.HoldsBack(entry.Tier, pull.Draft, pull.Labels) {
+		if skipped, failure, err := p.skipRun(ctx, policy, pull, entry, input, observed, currentKeys, now); skipped || err != nil {
+			return failure, err
+		}
 		existing, err := p.options.Store.GitHubRun(ctx, key)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, nil
