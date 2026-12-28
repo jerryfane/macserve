@@ -156,6 +156,12 @@ func (x *execution) createDevice(ctx context.Context, pin *model.Simulator) (str
 // plain boot failure: simctl failed with its processes cleaned up, nothing was
 // contaminated and the job itself is still live.
 func (x *execution) bootDevice(ctx context.Context, id string) (retryable bool, err error) {
+	trimmed := x.job.Profile.TrimmedSimulator()
+	if trimmed {
+		if err := x.disableServices(ctx, id); err != nil {
+			return false, err
+		}
+	}
 	x.engine.noteSimulatorBoot()
 	for _, args := range [][]string{{"simctl", "boot", id}, {"simctl", "bootstatus", id, "-b"}} {
 		result, err := x.invoke(ctx, x.command("/usr/bin/xcrun", args), x.stdout, x.stderr)
@@ -163,7 +169,70 @@ func (x *execution) bootDevice(ctx context.Context, id string) (retryable bool, 
 			return result.CleanupOK && ctx.Err() == nil && !errors.Is(err, ErrContamination) && !errors.Is(err, ErrRecovery), err
 		}
 	}
+	if trimmed {
+		return false, x.reportTrimmedServices(ctx, id)
+	}
 	return false, nil
+}
+
+// trimmedServices are the launchd labels a trimmed simulator
+// (model.Template.TrimSimulator) boots without: widgets and wallpaper,
+// Spotlight, Screen Time and Family, photo analysis, contact posters and Siri.
+// Measured on iOS 27.0 with herdrup's smoke tests: 41 to 43 % less simulator
+// CPU, every test passed (#176). gamed, sleepd and nanoregistryd must stay.
+var trimmedServices = []string{
+	"com.apple.PosterBoard", "com.apple.chronod", "com.apple.liveactivitiesd",
+	"com.apple.searchd", "com.apple.corespotlightservice", "com.apple.spotlightknowledged",
+	"com.apple.spotlightknowledged.updater", "com.apple.hybridsearchd",
+	"com.apple.ScreenTimeAgent", "com.apple.UsageTrackingAgent", "com.apple.FamilyControlsAgent",
+	"com.apple.familycircled", "com.apple.familynotification",
+	"com.apple.photoanalysisd", "com.apple.cloudphotod", "com.apple.contacts.postersyncd",
+	"com.apple.assistantd", "com.apple.assistant_cdmd", "com.apple.siriknowledged",
+	"com.apple.siriinferenced", "com.apple.siriactionsd",
+}
+
+// disableServices writes, as the job, the disabled-service list the device's
+// launchd reads at boot. The device must never have booted: CoreSimulator
+// uses this directory, named after the device, from the first boot on.
+func (x *execution) disableServices(ctx context.Context, id string) error {
+	dir := "/private/var/tmp/com.apple.CoreSimulator.SimDevice." + id
+	if _, err := x.capture(ctx, "/bin/mkdir", "-m", "700", dir); err != nil {
+		return fmt.Errorf("trim simulator: %w", err)
+	}
+	var args []string
+	for _, label := range trimmedServices {
+		args = append(args, "-c", "Add :"+label+" bool true")
+	}
+	if _, err := x.capture(ctx, "/usr/libexec/PlistBuddy", append(args, dir+"/disabled.plist")...); err != nil {
+		return fmt.Errorf("trim simulator: %w", err)
+	}
+	return nil
+}
+
+// trimProbeTimeout bounds the service listing of a booted trimmed simulator.
+const trimProbeTimeout = time.Minute
+
+// reportTrimmedServices logs which of trimmedServices the booted device
+// loaded anyway, as a runtime that ignores the list would. The tests are
+// valid either way, so neither that nor a failed listing fails the job.
+func (x *execution) reportTrimmedServices(ctx context.Context, id string) error {
+	output, failure, err := x.observationProbe(ctx, trimProbeTimeout, "/usr/bin/xcrun", "simctl", "spawn", id, "launchctl", "list")
+	if err != nil {
+		return err
+	}
+	if failure != "" {
+		_, err = fmt.Fprintf(x.stderr, "macserve: trimmed simulator: services not checked: %s\n", failure)
+		return err
+	}
+	var loaded []string
+	for line := range strings.Lines(string(output)) {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && slices.Contains(trimmedServices, fields[2]) {
+			loaded = append(loaded, fields[2])
+		}
+	}
+	_, err = fmt.Fprintf(x.stderr, "macserve: trimmed simulator: %d of %d services off; still loaded: %q\n", len(trimmedServices)-len(loaded), len(trimmedServices), loaded)
+	return err
 }
 
 // simulatorBootGap spaces a parallel-testing test run, which boots its

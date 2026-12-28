@@ -314,6 +314,13 @@ func (p Profile) RetryIterations() int {
 	return p.Template.RetryFailedTests.Iterations
 }
 
+// TrimmedSimulator reports whether p is the snapshot of a simulator_ui_test
+// template job whose template opts in to a trimmed simulator
+// (Template.TrimSimulator).
+func (p Profile) TrimmedSimulator() bool {
+	return p.Kind == SimulatorUITest && p.Template != nil && p.Template.TrimSimulator
+}
+
 // DefaultStallSeconds is a simulator_script template's stall limit when it
 // sets none (Template.StallSeconds): ten minutes without job output.
 const DefaultStallSeconds = 600
@@ -365,6 +372,12 @@ type Template struct {
 	// xcodebuild retrying a failed test. It is omitted when absent, so a
 	// template without it keeps its digest.
 	RetryFailedTests *RetryFailedTests `json:"retry_failed_tests,omitempty"`
+	// TrimSimulator lets a simulator_ui_test template's jobs boot their
+	// simulator without the background services UI tests do not need (the
+	// worker's trimmedServices). It excludes ParallelTesting, whose clones
+	// would boot with every service. It is omitted when false, so a
+	// template without it keeps its digest.
+	TrimSimulator bool `json:"trim_simulator,omitempty"`
 	// StallSeconds is how long the run command of a job of this template
 	// may go without a byte of output before the worker ends the job as
 	// stalled (Profile.StallTimeout). A simulator_script template defaults to

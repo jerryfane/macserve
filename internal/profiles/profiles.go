@@ -391,6 +391,9 @@ func normalizeTemplate(t *model.Template) error {
 	if err := normalizeRetryFailedTests(*t); err != nil {
 		return err
 	}
+	if err := normalizeTrimSimulator(*t); err != nil {
+		return err
+	}
 	if err := normalizeStallSeconds(*t); err != nil {
 		return err
 	}
@@ -461,6 +464,22 @@ func normalizeParallelTesting(t *model.Template) error {
 	}
 	if floor := ParallelTestingBaseFloorMiB + p.Workers*ParallelTestingCloneMiB; t.MemoryLimitMiB < floor {
 		return fmt.Errorf("%w: a parallel_testing template's memory_limit_mib must be at least %d for %d workers", ErrInvalid, floor, p.Workers)
+	}
+	return nil
+}
+
+// normalizeTrimSimulator admits trim_simulator only on a simulator_ui_test
+// template without parallel_testing: xcodebuild boots that option's clones
+// itself, with every service.
+func normalizeTrimSimulator(t model.Template) error {
+	if !t.TrimSimulator {
+		return nil
+	}
+	if t.Kind != model.SimulatorUITest {
+		return fmt.Errorf("%w: only simulator_ui_test templates may set trim_simulator", ErrInvalid)
+	}
+	if t.ParallelTesting != nil {
+		return fmt.Errorf("%w: trim_simulator does not work with parallel_testing", ErrInvalid)
 	}
 	return nil
 }

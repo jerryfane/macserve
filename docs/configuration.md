@@ -246,6 +246,12 @@ at once. The worker cannot see a script act on another job's simulator or on Cor
 shows up only as the other job's failure, and the residue rules of *Concurrent jobs in one job account* in
 [architecture.md](architecture.md) still apply to anything it leaves.
 
+A `simulator_ui_test` template may set `"trim_simulator": true` (any other kind, and a template with
+`parallel_testing`, refuses to load). Its jobs boot their simulator without 21 background services that UI tests rarely
+need: widgets, wallpaper and Live Activities, Spotlight, Screen Time and Family, photo analysis, contact posters and
+Siri. Do not set it for tests that use one of these. The job log says how many of them stayed off. Like
+`retry_failed_tests`, it is part of the template digest only when set.
+
 A `simulator_ui_test` template may set `"retry_failed_tests": {"iterations": 2}` (2 is the only count; any other kind,
 member or count refuses to load). Like `parallel_testing`, it is part of the template digest only when set, so adding
 it requires requalification and a template without it keeps its digest. Its jobs' test runs add
