@@ -344,8 +344,9 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 	}
 	if input.Status == "completed" && input.CompletedAt == nil {
 		// No job says when it finished (a skipped or blocked run): it completed
-		// when this result was first published, which a repair must not move.
-		if current.Status == "completed" && current.ExternalID == input.ExternalID && current.Conclusion == input.Conclusion {
+		// when this result was first published, which a repair must not move. A
+		// new reason (the summary) is a new result under the same external ID.
+		if current.Status == "completed" && current.ExternalID == input.ExternalID && current.Conclusion == input.Conclusion && current.Output.Summary == input.Output.Summary {
 			input.CompletedAt = current.CompletedAt
 		}
 		if input.CompletedAt == nil {

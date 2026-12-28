@@ -120,7 +120,7 @@ This does not implement merge-queue `merge_group` evidence.
 Periodic repair considers only current eligible heads, including their terminal results, not historical or
 currently ineligible fork heads: every full pull request list (every 15 minutes) makes each current eligible run's
 check publication work again. A repaired result without a job (skipped or blocked) keeps the check's
-`completed_at`, the time it was first published. Each publication pass handles at most ten entries under one minute of network
+`completed_at`, the time it was first published with that reason. Each publication pass handles at most ten entries under one minute of network
 deadline. Fresh work goes first: a new run (including a run waiting for queue space), a new attempt (a poll's
 admission, an owner rerun) and a job that changed state since its run's pending work was due. Repairs and
 retries follow, oldest first, and among equals a run that never got a check precedes one that has. Jobless

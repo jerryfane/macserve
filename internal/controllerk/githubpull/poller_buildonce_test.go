@@ -187,6 +187,46 @@ func TestBuildOnceProducerFailureBlocksShardsUntilARerunSucceeds(t *testing.T) {
 	}
 }
 
+// A repair keeps a blocked shard's completion time; a second failed build is a
+// new result with its own time, though it shares the first one's external ID
+// and conclusion.
+func TestBlockedShardCompletionTimeFollowsItsReason(t *testing.T) {
+	f := newMatrixFixture(t, buildOncePolicy())
+	sha := headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	blockedBy := func(job string, at time.Time) {
+		t.Helper()
+		for _, name := range shardChecks {
+			check := f.checksOf(sha)[name]
+			if check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, "Build job "+job+" failed") {
+				t.Fatalf("%s not blocked by %s: %+v", name, job, check)
+			}
+			if check.CompletedAt == nil || !check.CompletedAt.Equal(at) {
+				t.Fatalf("%s completed at %v, want %v", name, check.CompletedAt, at)
+			}
+		}
+	}
+	producer := f.runsByCheck(t, sha)[buildCheck]
+	f.finishJob(t, producer.JobID, model.Failed, json.RawMessage(`{}`))
+	f.poll(t)
+	first := f.options.Now()
+	blockedBy(producer.JobID, first)
+	f.advance(16 * time.Minute) // due for a full list, which repairs every check
+	f.poll(t)
+	f.poll(t)
+	blockedBy(producer.JobID, first)
+
+	rerun, started, err := f.p.Rerun(context.Background(), matrixRepoID, matrixRepo, sha, nativeBuild, "", f.options.Now())
+	if err != nil || !started {
+		t.Fatalf("build rerun: %+v %v %v", rerun, started, err)
+	}
+	f.finishJob(t, rerun.JobID, model.Failed, json.RawMessage(`{}`))
+	f.advance(time.Minute)
+	f.poll(t)
+	blockedBy(rerun.JobID, f.options.Now())
+}
+
 // Products evicted while a head waited (a draft held its full shards back
 // past the pool's retention) start a producer rebuild, and the shards wait
 // for it; rebuilds are bounded at two per run in any hour, at which the
