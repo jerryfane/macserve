@@ -59,6 +59,7 @@ type orgGitHub struct {
 	// published is, for each check created, the pull request lists read by then.
 	published []int
 	noChecks  string // full name whose check creation is refused with 403
+	loseReply bool   // check creations are stored but answered with 502
 	listFails string // full name whose next pull request list fails with 502
 }
 
@@ -199,6 +200,10 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			lists += n
 		}
 		g.published = append(g.published, lists)
+		if g.loseReply {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		encode(checkJSON(g.checks[id]))
 	case strings.HasPrefix(rest, "check-runs/"):

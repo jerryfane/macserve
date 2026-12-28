@@ -255,6 +255,49 @@ func TestDraftSkipSurvivesFailedComparisonAndReturningBase(t *testing.T) {
 	}
 }
 
+// When the reply to creating a blocked check is lost, the run still records
+// its older neutral check; skipped again, it must not update that one behind
+// the newer blocked check.
+func TestLostCreateReplyDoesNotReviveAnOlderCheck(t *testing.T) {
+	f := skipDraftFixture(t)
+	sha, docsBase, codeBase := headSHA('1'), headSHA('b'), headSHA('c')
+	pull := matrixPull(1, sha)
+	pull.Draft, pull.BaseSHA = true, docsBase
+	f.pull(matrixRepo, pull, tieredConfig)
+	f.remote.changed[matrixRepo+"@"+docsBase+"..."+sha] = modified("README.md")
+	f.remote.changed[matrixRepo+"@"+codeBase+"..."+sha] = modified("App/Main.swift")
+	expect := func(when, conclusion string) {
+		t.Helper()
+		for _, name := range fullChecks {
+			if got := f.checksOf(sha)[name].Conclusion; got != conclusion {
+				t.Fatalf("%s: %s is %q, want %q", when, name, got, conclusion)
+			}
+		}
+	}
+	lose := func(on bool) {
+		f.remote.mu.Lock()
+		f.remote.loseReply = on
+		f.remote.mu.Unlock()
+	}
+	f.poll(t)
+	f.poll(t)
+	expect("skipped", "neutral")
+
+	lose(true)
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseSHA = codeBase })
+	if err := f.p.Poll(context.Background()); err == nil {
+		t.Fatal("lost replies reported no error")
+	}
+	expect("base with code", "action_required")
+	lose(false)
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseSHA = docsBase })
+	for range 3 {
+		f.advance(time.Minute) // past the retry delay
+		f.poll(t)
+	}
+	expect("first base again", "neutral")
+}
+
 // Pull requests sharing a head but not a base are compared once each.
 func TestSharedHeadComparesOncePerBase(t *testing.T) {
 	sha := headSHA('1')
