@@ -130,19 +130,22 @@ func TestIsAncestor(t *testing.T) {
 		return map[string]any{"base_commit": map[string]any{"sha": base}, "merge_base_commit": map[string]any{"sha": merge}}
 	}
 	for name, tc := range map[string]struct {
+		status     int
 		body       any
 		want, fail bool
 	}{
-		"contained":           {compare(sha, sha), true, false},
-		"diverged":            {compare(sha, fork), false, false},
-		"another base commit": {compare(fork, sha), false, true},
-		"no merge base":       {compare(sha, ""), false, true},
+		"contained":           {200, compare(sha, sha), true, false},
+		"diverged":            {200, compare(sha, fork), false, false},
+		"another base commit": {200, compare(fork, sha), false, true},
+		"no merge base":       {200, compare(sha, ""), false, true},
+		"unrelated history":   {404, map[string]any{"message": "No common ancestor"}, false, false},
+		"GitHub unavailable":  {503, map[string]any{"message": "Unavailable"}, false, true},
 	} {
 		client, _ := branchClient(t, "main", func(path string) (int, any) {
 			if path != "/repos/"+testRepo+"/compare/"+sha+"..."+head {
 				t.Errorf("%s: path %s", name, path)
 			}
-			return 200, tc.body
+			return tc.status, tc.body
 		})
 		got, err := client.IsAncestor(context.Background(), testRepo, sha, head)
 		if got != tc.want || (err != nil) != tc.fail {

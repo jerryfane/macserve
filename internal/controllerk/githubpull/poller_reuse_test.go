@@ -2,6 +2,7 @@ package githubpull
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -288,6 +289,36 @@ func TestAPIBuildIsNotReused(t *testing.T) {
 	f.poll(t)
 	run := f.current(t, sha, nativeBuild, "")
 	if run.JobID == api.ID || f.job(t, run.JobID).State != model.Queued {
+		t.Fatalf("run %+v, want its own queued build", run)
+	}
+}
+
+// The code of #367 recorded an API build it took over as an attempt of the
+// repository's run. Such a record does not make the build reusable.
+func TestAPIBuildRecordedAsAnAttemptIsNotReused(t *testing.T) {
+	f := newReuseFixture(t)
+	sha := headSHA('1')
+	api, _, err := f.s.Enqueue(context.Background(), "api-client", "key-1", f.input(t, sha, nativeBuild, "").Admission, f.options.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.endProducer(t, api.ID, "api products", signedReceipt(t, api.ID, api.ID, "trusted"))
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	old := f.current(t, sha, nativeBuild, "")
+	f.cancelActive(t) // its own build, which would count before the older API one
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("INSERT INTO github_attempts(job_id,run_key,attempt_id,created_at,rerun) VALUES(?,?,?,?,0)", api.ID, old.Key, api.ID, f.options.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	f.bumpPolicy(t)
+	f.poll(t)
+	run := f.current(t, sha, nativeBuild, "")
+	if run.Key == old.Key || run.JobID == api.ID || f.job(t, run.JobID).State != model.Queued {
 		t.Fatalf("run %+v, want its own queued build", run)
 	}
 }

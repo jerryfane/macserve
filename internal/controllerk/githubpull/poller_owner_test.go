@@ -266,6 +266,7 @@ func (g *orgGitHub) install(name string, id int64, ownerID int64, listedBy strin
 type ownerFixture struct {
 	p       *Poller
 	s       *store.Store
+	path    string // of s
 	remote  *orgGitHub
 	options Options
 }
@@ -313,7 +314,8 @@ func newOrgFixture(t *testing.T, templates []model.Template, policies ...githubw
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := store.Open(filepath.Join(t.TempDir(), "private", "queue.sqlite"), store.Options{})
+	path := filepath.Join(t.TempDir(), "private", "queue.sqlite")
+	s, err := store.Open(path, store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +327,7 @@ func newOrgFixture(t *testing.T, templates []model.Template, policies ...githubw
 	if err != nil {
 		return nil, err
 	}
-	return &ownerFixture{p: p, s: s, remote: remote, options: options}, nil
+	return &ownerFixture{p: p, s: s, path: path, remote: remote, options: options}, nil
 }
 
 func (f *ownerFixture) pull(repo string, pr githubapi.PullRequest, config string) {
