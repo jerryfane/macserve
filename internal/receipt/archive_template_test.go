@@ -201,13 +201,24 @@ func TestArchiveReceiptIncompleteFields(t *testing.T) {
 		mutate func(*Payload)
 		want   string
 	}{
-		"release missing":                {p, func(p *Payload) { p.Release = nil }, "release"},
-		"release without dart define":    {p, func(p *Payload) { p.Release = other }, "release"},
-		"invalid release":                {p, func(p *Payload) { p.Release.BuildNumber, p.Request.Release.BuildNumber = "042", "042" }, "release"},
-		"provenance missing":             {p, func(p *Payload) { p.ReleaseProvenance = nil }, "release provenance"},
-		"qualification provenance":       {p, func(p *Payload) { p.ReleaseProvenance.Source = model.ProvenanceQualification }, "release provenance"},
-		"provenance repository id":       {p, func(p *Payload) { p.ReleaseProvenance.RepositoryID = 124 }, "release provenance"},
-		"provenance head":                {p, func(p *Payload) { p.ReleaseProvenance.HeadSHA = strings.Repeat("e", 40) }, "release provenance"},
+		"release missing":             {p, func(p *Payload) { p.Release = nil }, "release"},
+		"release without dart define": {p, func(p *Payload) { p.Release = other }, "release"},
+		"invalid release":             {p, func(p *Payload) { p.Release.BuildNumber, p.Request.Release.BuildNumber = "042", "042" }, "release"},
+		"provenance missing":          {p, func(p *Payload) { p.ReleaseProvenance = nil }, "release provenance"},
+		"qualification provenance":    {p, func(p *Payload) { p.ReleaseProvenance.Source = model.ProvenanceQualification }, "release provenance"},
+		"provenance repository id":    {p, func(p *Payload) { p.ReleaseProvenance.RepositoryID = 124 }, "release provenance"},
+		"provenance head":             {p, func(p *Payload) { p.ReleaseProvenance.HeadSHA = strings.Repeat("e", 40) }, "release provenance"},
+		"superseded by nothing":       {p, func(p *Payload) { p.ReleaseProvenance.SupersededAt = p.ReleaseProvenance.ResolvedAt }, "release provenance"},
+		"superseded at no time":       {p, func(p *Payload) { p.ReleaseProvenance.SupersededBy = strings.Repeat("e", 40) }, "release provenance"},
+		"superseded by itself": {p, func(p *Payload) {
+			p.ReleaseProvenance.SupersededBy, p.ReleaseProvenance.SupersededAt = p.ReleaseProvenance.HeadSHA, p.ReleaseProvenance.ResolvedAt
+		}, "release provenance"},
+		"superseded after the check": {p, func(p *Payload) {
+			p.ReleaseProvenance.SupersededBy, p.ReleaseProvenance.SupersededAt = strings.Repeat("e", 40), p.ReleaseProvenance.ResolvedAt.Add(time.Second)
+		}, "release provenance"},
+		"superseded too long ago": {p, func(p *Payload) {
+			p.ReleaseProvenance.SupersededBy, p.ReleaseProvenance.SupersededAt = strings.Repeat("e", 40), p.ReleaseProvenance.ResolvedAt.Add(-model.ReleaseHeadGrace-time.Second)
+		}, "release provenance"},
 		"manifest digest missing":        {p, func(p *Payload) { p.SigningManifestSHA256 = "" }, "signing manifest digest"},
 		"manifest digest malformed":      {p, func(p *Payload) { p.SigningManifestSHA256 = strings.Repeat("A", 64) }, "signing manifest digest"},
 		"manifest digest not artifact's": {full, func(p *Payload) { p.SigningManifestSHA256 = hashBytes([]byte("other manifest")) }, "archive artifacts"},
@@ -309,6 +320,19 @@ func TestInputDigestUnchangedWithoutReleaseProvenance(t *testing.T) {
 	_, _, second := sealFixture(t, options, archiveJob, archiveResult)
 	if first.InputDigest == second.InputDigest {
 		t.Fatal("release provenance does not change the input digest")
+	}
+}
+
+// A receipt whose commit was replaced as the head shortly before the check
+// validates and names the head that replaced it.
+func TestArchiveReceiptAcceptsSupersededHead(t *testing.T) {
+	options, job, result, expected := archiveTemplateFixture(t, true)
+	head := strings.Repeat("e", 40)
+	job.ReleaseProvenance.ResolvedAt = result.FinishedAt
+	job.ReleaseProvenance.SupersededBy, job.ReleaseProvenance.SupersededAt = head, result.FinishedAt.Add(-model.ReleaseHeadGrace)
+	_, _, p := sealFixture(t, options, job, result)
+	if err := ValidateSuccess(p, expected); err != nil || p.ReleaseProvenance.HeadSHA != job.Request.SHA || p.ReleaseProvenance.SupersededBy != head {
+		t.Fatalf("superseded head: %+v %v", p.ReleaseProvenance, err)
 	}
 }
 

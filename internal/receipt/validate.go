@@ -58,6 +58,17 @@ func ValidateRelease(p Payload) error {
 	return ValidateSuccess(p, expectedFor(p))
 }
 
+// validSupersession checks a provenance whose commit was replaced as the
+// default-branch head before sealing: it names another commit as the new
+// head and a time within model.ReleaseHeadGrace before the check. A commit
+// that still was the head names neither.
+func validSupersession(v model.ReleaseProvenance) bool {
+	if v.SupersededBy == "" && v.SupersededAt.IsZero() {
+		return true
+	}
+	return validSHA(v.SupersededBy) && v.SupersededBy != v.HeadSHA && !v.SupersededAt.IsZero() && !v.SupersededAt.After(v.ResolvedAt) && v.ResolvedAt.Sub(v.SupersededAt) <= model.ReleaseHeadGrace
+}
+
 func incomplete(p Payload) []string {
 	missing := []string{}
 	require := func(ok bool, field string) {
@@ -105,7 +116,7 @@ func incomplete(p Payload) []string {
 		require(p.Request.Kind != model.SimulatorUITest && p.Request.Kind != model.SimulatorScript, "simulator pin")
 	}
 	// An ios_archive receipt binds its admitted release, the default-branch
-	// head its commit equals (resolved through the GitHub App, never a
+	// head its commit equals or recently was (resolved through the GitHub App, never a
 	// qualification pin; since the keyholder, by the keyholder's own check
 	// before sealing, earlier receipts at admission) and its signing
 	// manifest; no other receipt carries any of them.
@@ -113,7 +124,7 @@ func incomplete(p Payload) []string {
 		require(p.Request.Simulator == nil, "simulator pin")
 		require(p.Release != nil && profiles.SameRelease(p.Release, p.Request.Release) && profiles.ValidateRelease(*p.Release, p.Request.Flutter != nil) == nil, "release")
 		v := p.ReleaseProvenance
-		require(v != nil && v.Source == model.ProvenanceGitHubApp && v.RepositoryID > 0 && v.RepositoryID == p.Repository.ID && v.HeadSHA == p.Request.SHA && v.HeadSHA == p.Source.Commit && model.ValidBranch(v.DefaultBranch) && !v.ResolvedAt.IsZero() && !v.ResolvedAt.After(p.SealedAt), "release provenance")
+		require(v != nil && v.Source == model.ProvenanceGitHubApp && v.RepositoryID > 0 && v.RepositoryID == p.Repository.ID && v.HeadSHA == p.Request.SHA && v.HeadSHA == p.Source.Commit && model.ValidBranch(v.DefaultBranch) && !v.ResolvedAt.IsZero() && !v.ResolvedAt.After(p.SealedAt) && validSupersession(*v), "release provenance")
 		require(validDigest(p.SigningManifestSHA256), "signing manifest digest")
 	} else {
 		require(p.Request.Release == nil && p.Release == nil && p.ReleaseProvenance == nil && p.SigningManifestSHA256 == "", "release evidence")

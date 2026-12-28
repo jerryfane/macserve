@@ -144,6 +144,9 @@ func jobView(job model.Job) map[string]any {
 	view := map[string]any{"id": job.ID, "state": job.State, "stage": job.State, "repo": job.Request.Repo, "sha": job.Request.SHA, "kind": job.Request.Kind, "profile": job.Request.Profile, "requested": job.Request, "created_at": job.CreatedAt, "updated_at": job.UpdatedAt, "started_at": job.StartedAt, "finished_at": job.FinishedAt, "deadline": job.Deadline, "timeout_seconds": job.Request.TimeoutSeconds, "cleanup_ok": job.CleanupOK, "cancel_requested": job.CancelRequested, "blocked_by": []string{}, "links": map[string]string{"status": base, "logs": base + "/logs", "results": base + "/results", "artifacts": base + "/artifacts", "receipt": base + "/receipt"}}
 	if job.State == model.Failed || job.State == model.TimedOut || job.State == model.Interrupted || job.State == model.Expired {
 		view["failure_category"] = job.State
+		if job.Reason != "" {
+			view["failure_reason"] = job.Reason
+		}
 	}
 	// The concurrency lane a claim assigned; none before a claim or lanes.
 	if job.Lane > 0 {

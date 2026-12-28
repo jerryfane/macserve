@@ -192,14 +192,24 @@ type ReleaseRequest struct {
 // branch's head, which the job's commit equals, resolved at admission
 // through the controller's GitHub App (Source ProvenanceGitHubApp). A
 // qualification tool run records its pinned source instead (Source
-// ProvenanceQualification); no receipt carries that.
+// ProvenanceQualification); no receipt carries that. In a receipt the
+// keyholder resolves it anew before sealing: when the branch moved on while
+// the job waited or ran, SupersededBy is the head it saw then and
+// SupersededAt when the job's commit stopped being the head; both are empty
+// otherwise, and always at admission.
 type ReleaseProvenance struct {
 	RepositoryID  int64     `json:"repository_id"`
 	DefaultBranch string    `json:"default_branch"`
 	HeadSHA       string    `json:"head_sha"`
 	ResolvedAt    time.Time `json:"resolved_at"`
 	Source        string    `json:"source"`
+	SupersededBy  string    `json:"superseded_by,omitempty"`
+	SupersededAt  time.Time `json:"superseded_at,omitzero"`
 }
+
+// ReleaseHeadGrace is how long after its commit stopped being the
+// default-branch head an archive may still get a release receipt.
+const ReleaseHeadGrace = 24 * time.Hour
 
 const (
 	ProvenanceGitHubApp     = "github_app"

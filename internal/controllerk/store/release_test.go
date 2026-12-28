@@ -78,8 +78,11 @@ func TestEnqueueRefusesUnboundRelease(t *testing.T) {
 			bad := model.ReleaseRequest{BuildName: "1.2.3", BuildNumber: "042"}
 			a.Request.Release, a.Profile.Release = &bad, &bad
 		},
-		"missing provenance":   func(a *model.Admission) { a.ReleaseProvenance = nil },
-		"head mismatch":        func(a *model.Admission) { a.ReleaseProvenance.HeadSHA = strings.Repeat("c", 40) },
+		"missing provenance": func(a *model.Admission) { a.ReleaseProvenance = nil },
+		"head mismatch":      func(a *model.Admission) { a.ReleaseProvenance.HeadSHA = strings.Repeat("c", 40) },
+		"superseded head": func(a *model.Admission) {
+			a.ReleaseProvenance.SupersededBy, a.ReleaseProvenance.SupersededAt = strings.Repeat("c", 40), testNow
+		},
 		"repository id zero":   func(a *model.Admission) { a.ReleaseProvenance.RepositoryID = 0 },
 		"qualification source": func(a *model.Admission) { a.ReleaseProvenance.Source = model.ProvenanceQualification },
 		"empty branch":         func(a *model.Admission) { a.ReleaseProvenance.DefaultBranch = "" },

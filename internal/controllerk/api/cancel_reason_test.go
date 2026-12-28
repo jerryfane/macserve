@@ -99,6 +99,46 @@ func TestInfraRetryInJobViewAndList(t *testing.T) {
 	}
 }
 
+// A failed job's recorded reason, such as a receipt refusal, appears in the
+// job view and the job list; a job that did not fail has none.
+func TestFailureReasonInJobViewAndList(t *testing.T) {
+	const reason = "receipt refused: commit was removed from default branch main"
+	f := setup(t)
+	ctx := context.Background()
+	f.submit(t, "refused")
+	claimed, err := f.db.Claim(ctx, "api-test", testTime, 1, false, testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Transition(ctx, claimed.ID, claimed.LeaseToken, model.Preparing, model.Finalizing, "", testTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Finish(ctx, claimed.ID, claimed.LeaseToken, model.Failed, nil, true, reason, "", 0, testTime); err != nil {
+		t.Fatal(err)
+	}
+	plain := f.submit(t, "plain")
+
+	want := map[string]any{claimed.ID: reason, plain.ID: nil}
+	for id, reason := range want {
+		w := perform(f.handler, "GET", "/v1/jobs/"+id, testToken, "", "")
+		if got := decodeView(t, w.Body.Bytes())["failure_reason"]; w.Code != 200 || got != reason {
+			t.Fatalf("GET %s %d failure_reason: %v, want %v", id, w.Code, got, reason)
+		}
+	}
+	w := perform(f.handler, "GET", "/v1/jobs", testToken, "", "")
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != 200 || len(list.Items) != len(want) {
+		t.Fatalf("list %d: %s %v", w.Code, w.Body.String(), err)
+	}
+	for _, item := range list.Items {
+		if got := item["failure_reason"]; got != want[item["id"].(string)] {
+			t.Fatalf("listed %s failure_reason: %v", item["id"], got)
+		}
+	}
+}
+
 func TestPeakWorkspaceBytesInJobViewAndList(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()

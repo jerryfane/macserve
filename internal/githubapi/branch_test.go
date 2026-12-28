@@ -86,6 +86,71 @@ func TestDefaultBranchHeadRefusesAnythingButTheBranchCommit(t *testing.T) {
 	}
 }
 
+func TestHeadSupersededAt(t *testing.T) {
+	old, mid, head := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	update := func(before, after string, at time.Time) map[string]any {
+		return map[string]any{"ref": "refs/heads/main", "before": before, "after": after, "timestamp": at, "activity_type": "pr_merge"}
+	}
+	since := testTime.Add(-24 * time.Hour)
+	recent, early := testTime.Add(-time.Hour), testTime.Add(-2*time.Hour)
+	other := update(old, head, recent)
+	other["ref"] = "refs/heads/dev"
+	for name, tc := range map[string]struct {
+		body any
+		want time.Time
+		fail bool
+	}{
+		"replaced":                 {[]any{update(mid, head, recent), update(old, mid, early)}, early, false},
+		"replaced twice":           {[]any{update(old, head, recent), update(mid, old, early), update(old, mid, early)}, recent, false},
+		"exactly at the limit":     {[]any{update(old, head, since)}, since, false},
+		"replaced before since":    {[]any{update(mid, head, recent), update(old, mid, since.Add(-time.Second))}, time.Time{}, false},
+		"never the head":           {[]any{update(mid, head, recent)}, time.Time{}, false},
+		"history behind the head":  {[]any{update(old, mid, early)}, time.Time{}, true},
+		"empty history":            {[]any{}, time.Time{}, true},
+		"another branch":           {[]any{other}, time.Time{}, true},
+		"not newest first":         {[]any{update(mid, head, early), update(old, mid, recent)}, time.Time{}, true},
+		"update without timestamp": {[]any{update(old, head, time.Time{})}, time.Time{}, true},
+	} {
+		client, _ := branchClient(t, "main", func(path string) (int, any) {
+			if path != "/repos/"+testRepo+"/activity" {
+				t.Errorf("%s: path %s", name, path)
+			}
+			return 200, tc.body
+		})
+		got, err := client.HeadSupersededAt(context.Background(), testRepo, "main", old, head, since)
+		if (err != nil) != tc.fail || !got.Equal(tc.want) {
+			t.Errorf("%s: %v, %v; want %v, failure %v", name, got, err, tc.want, tc.fail)
+		}
+	}
+}
+
+func TestIsAncestor(t *testing.T) {
+	sha, head, fork := strings.Repeat("a", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
+	compare := func(base, merge string) map[string]any {
+		return map[string]any{"base_commit": map[string]any{"sha": base}, "merge_base_commit": map[string]any{"sha": merge}}
+	}
+	for name, tc := range map[string]struct {
+		body       any
+		want, fail bool
+	}{
+		"contained":           {compare(sha, sha), true, false},
+		"diverged":            {compare(sha, fork), false, false},
+		"another base commit": {compare(fork, sha), false, true},
+		"no merge base":       {compare(sha, ""), false, true},
+	} {
+		client, _ := branchClient(t, "main", func(path string) (int, any) {
+			if path != "/repos/"+testRepo+"/compare/"+sha+"..."+head {
+				t.Errorf("%s: path %s", name, path)
+			}
+			return 200, tc.body
+		})
+		got, err := client.IsAncestor(context.Background(), testRepo, sha, head)
+		if got != tc.want || (err != nil) != tc.fail {
+			t.Errorf("%s: %v, %v; want %v, failure %v", name, got, err, tc.want, tc.fail)
+		}
+	}
+}
+
 func TestDefaultBranchHeadRequiresApp(t *testing.T) {
 	c, _ := tokenClient(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("token client contacted GitHub: %s", r.URL.Path)

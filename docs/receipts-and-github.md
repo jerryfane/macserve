@@ -45,10 +45,13 @@ admitted `build_name`, `build_number` and `dart_defines`, equal to `request.rele
 GitHub App check before it signs; receipts from before the keyholder carry the admission-time resolution) and
 `signing_manifest_sha256`, the SHA-256 of the `signing-manifest.json` artifact. Success
 requires `source` `github_app`, `repository_id` equal to the receipt's repository, `head_sha` equal to the request
-and source commit, a `resolved_at` not after sealing, both required artifacts `App.xcarchive.tar` and
+and source commit, a `resolved_at` not after sealing, `superseded_by` and `superseded_at` either both absent (the
+commit still was the head) or naming the head that replaced it and when, at most 24 hours before `resolved_at`,
+both required artifacts `App.xcarchive.tar` and
 `signing-manifest.json`, and the manifest digest equal to that artifact's. A receipt of any other kind with one of
 these fields is refused; their absence keeps other receipts' bytes unchanged. The receipt proves an unsigned
-archive of a default-branch head; it does not sign or upload anything.
+archive of a commit that is the default-branch head or was within the last 24 hours; it does not sign or upload
+anything.
 
 Receipts are signed by the keyholder (`org.macserve.keyholder`, account `_macserve_key`), which alone holds the
 receipt key; the controller asks for each one and never reads the key. The keyholder first verifies the root
@@ -57,7 +60,11 @@ success receipt only when the seal matches the repository's entry in the root-ow
 `/Library/macserve/config/release-scope.json` (profile id, version and digest, Xcode and Flutter pins, the exact
 `dart_defines` map; `build_name` `^[0-9]+(\.[0-9]+){0,2}$`, `build_number` `^[0-9]{1,9}$`) and its own GitHub check
 finds the scoped repository ID, the commit at the default-branch head and that commit's tree equal to the tree the
-worker computed from the bytes it built; the controller's admission-time provenance is ignored. Without a release
+worker computed from the bytes it built; the controller's admission-time provenance is ignored. When the branch moved
+on while the archive waited or was built, the keyholder reads GitHub's own record of the branch's newest 100 updates
+(`GET /repos/<repo>/activity`) and still signs if the commit stopped being the head at most 24 hours ago and the
+current head contains it (`GET /repos/<repo>/compare/<sha>...<head>`). A commit that never was the head, one replaced
+earlier and one a force push removed are refused. Without a release
 scope entry no release receipt is signed. A refusal is definitive: the controller records the job as `failed` with
 the refusal as its reason, keeping the worker's cleanup proof, and asks for that failure receipt instead; signed
 receipt and manifest bytes cross the keyholder socket as opaque byte strings, never re-encoded. `service.binary_sha256` is the SHA-256 of the root `macserve` binary

@@ -381,7 +381,8 @@ That rests on B processes, not on the controller:
   `/Library/macserve/config/release-scope.json` entry for the repository to match the seal exactly (profile
   id/version/digest, Xcode and Flutter pins, the exact Dart defines map; BuildName `^[0-9]+(\.[0-9]+){0,2}$`,
   BuildNumber `^[0-9]{1,9}$`), and the keyholder's own GitHub check that the repository ID is the scoped one, the
-  commit is the default-branch head and the commit's tree equals the worker-computed tree. The receipt's
+  commit is the default-branch head, or by GitHub's branch record was until at most 24 hours ago and is still
+  contained in it, and the commit's tree equals the worker-computed tree. The receipt's
   `release_provenance` is the keyholder's check; controller-supplied provenance is ignored. The signer keeps
   accepting only receipts signed with the (keyholder-held) receipt key.
 - **Accepted limit.** The TLS key stays with the controller: K code can impersonate the private API endpoint to
