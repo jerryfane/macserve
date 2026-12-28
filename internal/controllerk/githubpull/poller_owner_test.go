@@ -61,6 +61,9 @@ type orgGitHub struct {
 	noChecks  string // full name whose check creation is refused with 403
 	loseReply bool   // check creations are stored but answered with 502
 	listFails string // full name whose next pull request list fails with 502
+	// onRequest, set before the first poll, sees each request's path before it
+	// is served, without mu held.
+	onRequest func(path string)
 }
 
 func (g *orgGitHub) token(_ context.Context, repo string) (githubapi.InstallationToken, error) {
@@ -85,6 +88,9 @@ func (g *orgGitHub) list(_ context.Context, owner string) ([]githubapi.Repositor
 }
 
 func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
+	if g.onRequest != nil {
+		g.onRequest(r.URL.Path)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
