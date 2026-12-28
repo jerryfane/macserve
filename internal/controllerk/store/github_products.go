@@ -9,42 +9,32 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 )
 
+// GitHubHandoff is a run without a job whose awaited build job succeeded.
+type GitHubHandoff struct {
+	Key          string
+	RepositoryID int64
+	BuildJobID   string
+}
+
 // GitHubHandoffs returns the current, eligible runs that still wait for a
-// build whose job has succeeded, with their pull requests. Each maps to that
-// build job's ID in producers (key: run key).
-func (s *Store) GitHubHandoffs(ctx context.Context) (runs []GitHubRun, producers map[string]string, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT w.run_key,b.current_job FROM github_runs w JOIN github_runs b ON b.run_key=w.awaits JOIN jobs j ON j.id=b.current_job
+// build whose job has succeeded.
+func (s *Store) GitHubHandoffs(ctx context.Context) ([]GitHubHandoff, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT w.run_key,w.repository_id,b.current_job FROM github_runs w JOIN github_runs b ON b.run_key=w.awaits JOIN jobs j ON j.id=b.current_job
  WHERE w.awaits<>'' AND w.current_job='' AND w.blocked='' AND w.skipped='' AND j.state=?
- AND w.run_key IN (SELECT run_key FROM github_current_runs WHERE eligible=1)
- ORDER BY j.sequence,w.run_key`, model.Succeeded)
+ AND w.run_key IN (SELECT run_key FROM github_current_runs WHERE eligible=1)`, model.Succeeded)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var keys []string
-	producers = make(map[string]string)
+	defer rows.Close()
+	var waiting []GitHubHandoff
 	for rows.Next() {
-		var key, job string
-		if err = rows.Scan(&key, &job); err != nil {
-			rows.Close()
-			return nil, nil, err
+		var run GitHubHandoff
+		if err := rows.Scan(&run.Key, &run.RepositoryID, &run.BuildJobID); err != nil {
+			return nil, err
 		}
-		keys = append(keys, key)
-		producers[key] = job
+		waiting = append(waiting, run)
 	}
-	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, nil, err
-	}
-	for _, key := range keys {
-		run, err := s.GitHubRun(ctx, key)
-		if err != nil {
-			return nil, nil, err
-		}
-		if run.PullRequests, err = s.GitHubPulls(ctx, key); err != nil {
-			return nil, nil, err
-		}
-		runs = append(runs, run)
-	}
-	return runs, producers, nil
+	return waiting, rows.Err()
 }
 
 // GitHubRunDue reports whether the run of key needs a new attempt, so a
