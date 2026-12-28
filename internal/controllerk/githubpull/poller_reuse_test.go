@@ -273,46 +273,44 @@ func TestPolicyBumpBuildsWithoutAnEquivalentBuild(t *testing.T) {
 	}
 }
 
-// A build submitted through the API before the pull request opened serves
-// its run only when the API asked for exactly the run's request.
-func TestAPIBuildIsReusedOnlyForTheIdenticalRequest(t *testing.T) {
+// A build submitted through the API never serves a pull request's run, even
+// for the identical request: its receipt names the API principal, which the
+// run's check would publish.
+func TestAPIBuildIsNotReused(t *testing.T) {
+	f := newReuseFixture(t)
+	sha := headSHA('1')
+	api, _, err := f.s.Enqueue(context.Background(), "api-client", "key-1", f.input(t, sha, nativeBuild, "").Admission, f.options.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.endProducer(t, api.ID, "api products", signedReceipt(t, api.ID, api.ID, "trusted"))
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	run := f.current(t, sha, nativeBuild, "")
+	if run.JobID == api.ID || f.job(t, run.JobID).State != model.Queued {
+		t.Fatalf("run %+v, want its own queued build", run)
+	}
+}
+
+// A superseded run that shares a build has no attempt record of its own; it
+// still survives the 24-hour publication drain while the build's job is
+// retained, as every run of a retained job does.
+func TestSupersededRunSharingABuildIsKeptWithItsJob(t *testing.T) {
 	ctx := context.Background()
-	for name, test := range map[string]struct {
-		change func(*model.Request)
-		reused bool
-	}{
-		"identical":            {func(*model.Request) {}, true},
-		"another timeout":      {func(r *model.Request) { r.TimeoutSeconds++ }, false},
-		"another pull request": {func(r *model.Request) { r.Context.PullRequest = 2 }, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newReuseFixture(t)
-			sha := headSHA('1')
-			admission := f.input(t, sha, nativeBuild, "").Admission
-			test.change(&admission.Request)
-			api, _, err := f.s.Enqueue(ctx, "api-client", "key-1", admission, f.options.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			digest := f.endProducer(t, api.ID, "api products", signedReceipt(t, api.ID, api.ID, "trusted"))
-			f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
-			f.poll(t)
-			run := f.current(t, sha, nativeBuild, "")
-			if !test.reused {
-				if run.JobID == api.ID || f.job(t, run.JobID).State != model.Queued {
-					t.Fatalf("run %+v, want its own queued build", run)
-				}
-				return
-			}
-			if run.JobID != api.ID {
-				t.Fatalf("run %+v, want job %s", run, api.ID)
-			}
-			f.requireShardsRunFrom(t, sha, api.ID, digest)
-			if check := f.checksOf(sha)[buildCheck]; check.Conclusion != "success" || check.ExternalID != api.ID {
-				t.Fatalf("build check %+v", check)
-			}
-			f.poll(t) // the run is known now: its attempt must read back
-		})
+	f, sha, _, middle, _ := reusedBuild(t)
+	f.cancelActive(t)
+	f.bumpPolicy(t)
+	f.poll(t)
+	if run := f.current(t, sha, nativeBuild, ""); run.Key == middle.Key || run.JobID != middle.JobID {
+		t.Fatalf("revision 3 run %+v did not take over the build of %+v", run, middle)
+	}
+	f.cancelActive(t)
+	f.advance(25 * time.Hour)
+	for range 2 { // the first poll drains publications, the second retires runs
+		f.poll(t)
+	}
+	if kept, err := f.s.GitHubRun(ctx, middle.Key); err != nil || kept.JobID != middle.JobID {
+		t.Fatalf("superseded run of a retained job: %+v %v", kept, err)
 	}
 }
 
