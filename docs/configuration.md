@@ -13,8 +13,8 @@ refused. Each owner-form owner must also be in `receipt.owners`, and each reposi
 `receipt.repositories` with its numeric ID. A repository-form policy may add a `matrix` of simulator test and
 script template jobs (each entry a `profile`, `shard`, `simulator` and optional `tier` `fast`/`full`,
 `timeout_seconds` and `skip_paths`, checked as `mac-evidence/<profile>/<shard>`, or `mac-evidence/<tier>/<shard>`
-when tiered) and the `matrix_skip_drafts`, `matrix_full_label` and `matrix_skip_paths` options; owner-form
-policies refuse all four. See
+when tiered) and the `matrix_skip_drafts`, `matrix_full_label`, `matrix_skip_paths` and `profile_skip_paths`
+options; owner-form policies refuse all five. See
 [receipts and GitHub](receipts-and-github.md#owner-policies) for the fields, threat model and migration, and
 [policy matrices](receipts-and-github.md#policy-matrices) for the matrix.
 Profiles and the public TLS certificate are root-controlled. The TLS private key is a controller-private file; the

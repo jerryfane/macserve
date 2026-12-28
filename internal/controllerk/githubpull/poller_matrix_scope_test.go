@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/githubwire"
@@ -339,6 +341,50 @@ func TestMatrixOwnerRerunRespectsSkipDrafts(t *testing.T) {
 	run, started, err := f.p.Rerun(ctx, matrixRepoID, "", headSHA('1'), uiTemplate, "ipad", f.options.Now())
 	if err != nil || !started || run.JobID == first.JobID {
 		t.Fatalf("ready rerun: %+v %v %v", run, started, err)
+	}
+}
+
+// A periodic repair republishes a jobless result (here skipped and blocked)
+// without moving its completion time: the check keeps saying when the result
+// was first there.
+func TestRepairKeepsJoblessCompletionTime(t *testing.T) {
+	base := headSHA('b')
+	policy := matrixPolicy()
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	f := newMatrixFixture(t, policy)
+	skipped, blocked := matrixPull(1, headSHA('1')), matrixPull(2, headSHA('2'))
+	skipped.BaseSHA, blocked.BaseSHA = base, base
+	f.pull(matrixRepo, skipped, matrixConfig)
+	f.pull(matrixRepo, blocked, `{"version": 1}`)
+	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('1')] = modified("README.md")
+	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('2')] = modified("App/Main.swift")
+	completed := func() map[int64]time.Time {
+		f.remote.mu.Lock()
+		defer f.remote.mu.Unlock()
+		times := make(map[int64]time.Time)
+		for id, check := range f.remote.checks {
+			if check.Conclusion == "neutral" || check.Conclusion == "action_required" {
+				if check.CompletedAt == nil {
+					t.Fatalf("completed check without a time: %+v", check)
+				}
+				times[id] = *check.CompletedAt
+			}
+		}
+		return times
+	}
+	f.poll(t)
+	f.poll(t)
+	first := completed()
+	if want := 2 * len(policy.Matrix); len(first) != want {
+		t.Fatalf("%d jobless results, want %d", len(first), want)
+	}
+	for range 2 {
+		f.advance(16 * time.Minute) // due for a full list, which repairs every check
+		f.poll(t)
+		f.poll(t)
+	}
+	if after := completed(); !maps.EqualFunc(first, after, time.Time.Equal) {
+		t.Fatalf("repair moved completion times:\nfirst %v\nafter %v", first, after)
 	}
 }
 
