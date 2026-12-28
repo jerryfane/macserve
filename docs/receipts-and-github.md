@@ -311,7 +311,11 @@ the template maximum it is part of the entry's run: setting, changing or removin
 unfinished job and admits the entry afresh, while entries without it keep their runs.
 
 `matrix_skip_drafts: true` (default false; requires a matrix) holds matrix entries back while the pull request is a
-draft: a draft head admits only the policy's other profiles and publishes no matrix check. Marking it ready for
+draft: a draft head admits only the policy's other profiles and publishes no matrix check, except for entries that
+`matrix_skip_paths` or their own `skip_paths` skip: those need no job, so their `neutral` check is published on
+the draft too and is there when the pull request becomes ready. If the draft's base changes so that an entry is no
+longer skipped, its check turns `action_required` until the entry runs. A failed comparison is asked again on the
+next poll, and a draft never changes a run it shares with a pull request that is not held back. Marking it ready for
 review admits the matrix for the current head on the next poll. Converting it back to a draft cancels nothing:
 matrix runs the head already has stay current and finish, and no new matrix attempt starts while it is a draft,
 including through the owner rerun API (409 `not_eligible` for a matrix run of a draft; builds are not gated).
