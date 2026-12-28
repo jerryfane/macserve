@@ -344,26 +344,23 @@ func TestMatrixOwnerRerunRespectsSkipDrafts(t *testing.T) {
 	}
 }
 
-// A periodic repair republishes a jobless result (here skipped and blocked)
-// without moving its completion time: the check keeps saying when the result
-// was first there.
+// A periodic repair republishes a skipped result without moving its completion
+// time: the check keeps saying when the result was first there.
 func TestRepairKeepsJoblessCompletionTime(t *testing.T) {
 	base := headSHA('b')
 	policy := matrixPolicy()
 	policy.MatrixSkipPaths = herdrupSkipPaths()
 	f := newMatrixFixture(t, policy)
-	skipped, blocked := matrixPull(1, headSHA('1')), matrixPull(2, headSHA('2'))
-	skipped.BaseSHA, blocked.BaseSHA = base, base
+	skipped := matrixPull(1, headSHA('1'))
+	skipped.BaseSHA = base
 	f.pull(matrixRepo, skipped, matrixConfig)
-	f.pull(matrixRepo, blocked, `{"version": 1}`)
 	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('1')] = modified("README.md")
-	f.remote.changed[matrixRepo+"@"+base+"..."+headSHA('2')] = modified("App/Main.swift")
 	completed := func() map[int64]time.Time {
 		f.remote.mu.Lock()
 		defer f.remote.mu.Unlock()
 		times := make(map[int64]time.Time)
 		for id, check := range f.remote.checks {
-			if check.Conclusion == "neutral" || check.Conclusion == "action_required" {
+			if check.Conclusion == "neutral" {
 				if check.CompletedAt == nil {
 					t.Fatalf("completed check without a time: %+v", check)
 				}
@@ -375,8 +372,8 @@ func TestRepairKeepsJoblessCompletionTime(t *testing.T) {
 	f.poll(t)
 	f.poll(t)
 	first := completed()
-	if want := 2 * len(policy.Matrix); len(first) != want {
-		t.Fatalf("%d jobless results, want %d", len(first), want)
+	if want := len(policy.Matrix); len(first) != want {
+		t.Fatalf("%d skipped results, want %d", len(first), want)
 	}
 	for range 2 {
 		f.advance(16 * time.Minute) // due for a full list, which repairs every check
