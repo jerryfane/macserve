@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jerryfane/macserve/internal/model"
@@ -92,6 +93,10 @@ func testClientWithHandler(t *testing.T, handler http.Handler, exec Executor) *C
 }
 
 func TestWorkerClientMovableDeadline(t *testing.T) {
+	synctest.Test(t, testMovableDeadline)
+}
+
+func testMovableDeadline(t *testing.T) {
 	ctx, md := newMovableDeadline(context.Background(), time.Now().Add(80*time.Millisecond))
 	defer md.Stop()
 

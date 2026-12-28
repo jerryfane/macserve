@@ -487,6 +487,19 @@ func (c *Client) resolve(path string) (*url.URL, error) {
 	return u, nil
 }
 
+// noCommonAncestor reports whether resp is GitHub's answer to a comparison of
+// commits without shared history: a 404 whose message says so.
+func noCommonAncestor(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusNotFound {
+		return false
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
+	return err == nil && strings.HasPrefix(body.Message, "No common ancestor")
+}
+
 func (c *Client) request(ctx context.Context, method, path, token, etag string, input, output any) (http.Header, bool, error) {
 	u, err := c.resolve(path)
 	if err != nil {
@@ -547,7 +560,7 @@ func (c *Client) request(ctx context.Context, method, path, token, etag string, 
 			}
 			c.rateMu.Unlock()
 		}
-		return nil, false, &Error{Status: resp.StatusCode, RetryAfter: retry}
+		return nil, false, &Error{Status: resp.StatusCode, RetryAfter: retry, NoCommonAncestor: noCommonAncestor(resp)}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {

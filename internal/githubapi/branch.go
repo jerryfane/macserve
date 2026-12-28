@@ -87,9 +87,8 @@ func (c *Client) IsAncestor(ctx context.Context, repo, sha, head string) (bool, 
 	}
 	// The changed files come with the first page only; page 2 leaves them out.
 	_, _, err = c.request(ctx, http.MethodGet, "/repos/"+repo+"/compare/"+sha+"..."+head+"?per_page=1&page=2", token, "", nil, &wire)
-	// GitHub answers 404 when the two commits share no history or sha is gone.
 	var remote *Error
-	if errors.As(err, &remote) && remote.Status == http.StatusNotFound {
+	if errors.As(err, &remote) && remote.NoCommonAncestor {
 		return false, nil
 	}
 	if err != nil {

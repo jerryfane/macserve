@@ -42,6 +42,8 @@ func TestTrimmedSimulatorDisablesServicesBeforeBoot(t *testing.T) {
 		{name: "trimmed", members: `"trim_simulator":true`, listing: "PID\tStatus\tLabel\n-\t0\tcom.apple.gamed\n", want: "21 of 21 services off; still loaded: []"},
 		{name: "list ignored", members: `"trim_simulator":true`, listing: "PID\tStatus\tLabel\n41\t0\tcom.apple.searchd\n-\t0\tcom.apple.searchd.other\n", want: `20 of 21 services off; still loaded: ["com.apple.searchd"]`},
 		{name: "listing fails", members: `"trim_simulator":true`, exit: 1, want: "services not checked"},
+		{name: "listing empty", members: `"trim_simulator":true`, want: "services not checked: the listing names no service"},
+		{name: "listing without services", members: `"trim_simulator":true`, listing: "PID\tStatus\tLabel\ncom.apple.searchd\n", want: "services not checked: the listing names no service"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &fakeRunner{tests: retryReport(t, "herdrup-uitests.json")}

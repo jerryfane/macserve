@@ -138,7 +138,9 @@ func TestIsAncestor(t *testing.T) {
 		"diverged":            {200, compare(sha, fork), false, false},
 		"another base commit": {200, compare(fork, sha), false, true},
 		"no merge base":       {200, compare(sha, ""), false, true},
-		"unrelated history":   {404, map[string]any{"message": "No common ancestor"}, false, false},
+		"unrelated history":   {404, map[string]any{"message": "No common ancestor between " + sha + " and " + head + "."}, false, false},
+		"not found":           {404, map[string]any{"message": "Not Found"}, false, true},
+		"404 without JSON":    {404, "gone", false, true},
 		"GitHub unavailable":  {503, map[string]any{"message": "Unavailable"}, false, true},
 	} {
 		client, _ := branchClient(t, "main", func(path string) (int, any) {

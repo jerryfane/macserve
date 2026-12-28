@@ -220,16 +220,24 @@ func (x *execution) reportTrimmedServices(ctx context.Context, id string) error 
 	if err != nil {
 		return err
 	}
+	var loaded []string
+	listed := false
+	for line := range strings.Lines(string(output)) {
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[2] == "Label" { // the header row
+			continue
+		}
+		listed = true
+		if slices.Contains(trimmedServices, fields[2]) {
+			loaded = append(loaded, fields[2])
+		}
+	}
+	if failure == "" && !listed {
+		failure = "the listing names no service"
+	}
 	if failure != "" {
 		_, err = fmt.Fprintf(x.stderr, "macserve: trimmed simulator: services not checked: %s\n", failure)
 		return err
-	}
-	var loaded []string
-	for line := range strings.Lines(string(output)) {
-		fields := strings.Fields(line)
-		if len(fields) == 3 && slices.Contains(trimmedServices, fields[2]) {
-			loaded = append(loaded, fields[2])
-		}
 	}
 	_, err = fmt.Fprintf(x.stderr, "macserve: trimmed simulator: %d of %d services off; still loaded: %q\n", len(trimmedServices)-len(loaded), len(trimmedServices), loaded)
 	return err

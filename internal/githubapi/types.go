@@ -66,6 +66,9 @@ type BrokeredOptions struct {
 type Error struct {
 	Status     int
 	RetryAfter time.Duration
+	// NoCommonAncestor marks the 404 that answers a comparison of two commits
+	// without shared history; any other 404 may be temporary.
+	NoCommonAncestor bool
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("GitHub HTTP status %d", e.Status) }
