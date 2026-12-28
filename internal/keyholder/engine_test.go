@@ -45,6 +45,10 @@ type fakeGitHub struct {
 	tokens map[string]githubapi.InstallationToken
 	repos  map[string][]githubapi.Repository
 	calls  int
+	// supersededAt is when the job's commit stopped being the head; removed
+	// means the current head no longer contains it.
+	supersededAt time.Time
+	removed      bool
 }
 
 func (g *fakeGitHub) InstallationRepositories(_ context.Context, owner string) ([]githubapi.Repository, error) {
@@ -61,6 +65,21 @@ func (g *fakeGitHub) InstallationToken(_ context.Context, r string) (githubapi.I
 func (g *fakeGitHub) DefaultBranchHead(context.Context, string) (githubapi.BranchHead, error) {
 	g.calls++
 	return g.head, nil
+}
+func (g *fakeGitHub) HeadSupersededAt(_ context.Context, r, branch, sha, head string, since time.Time) (time.Time, error) {
+	if r != repo || branch != g.head.Branch || sha != commit || head != g.head.SHA {
+		return time.Time{}, errors.New("history of another branch or commit")
+	}
+	if g.supersededAt.Before(since) {
+		return time.Time{}, nil
+	}
+	return g.supersededAt, nil
+}
+func (g *fakeGitHub) IsAncestor(_ context.Context, r, sha, head string) (bool, error) {
+	if r != repo || sha != commit || head != g.head.SHA {
+		return false, errors.New("comparison of other commits")
+	}
+	return !g.removed, nil
 }
 func (g *fakeGitHub) CommitTree(_ context.Context, _, sha string) (string, error) {
 	t, ok := g.trees[sha]
@@ -213,12 +232,53 @@ func TestReleaseReceiptSignedWithKeyholderProvenance(t *testing.T) {
 	}
 }
 
+// A merge while the archive waited or was built does not cost its receipt:
+// a commit replaced as the head within the grace, and still contained in the
+// head, is signed with both commits recorded, and a retry reuses the record.
+func TestReleaseReceiptSignedAfterBranchMovedOn(t *testing.T) {
+	head := strings.Repeat("f", 40)
+	for name, age := range map[string]time.Duration{"just now": 0, "at the limit": model.ReleaseHeadGrace} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, scopedRelease)
+			now := f.engine.options.Now()
+			f.github.head.SHA, f.github.supersededAt = head, now.Add(-age)
+			req := f.request(t)
+			for range 2 {
+				if _, err := f.engine.Seal(context.Background(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(f.signer.jobs) != 2 || f.github.calls != 1 {
+				t.Fatalf("signed %d, GitHub checks %d", len(f.signer.jobs), f.github.calls)
+			}
+			for _, job := range f.signer.jobs {
+				if v := job.ReleaseProvenance; v == nil || v.HeadSHA != commit || v.SupersededBy != head || !v.SupersededAt.Equal(now.Add(-age)) || !v.ResolvedAt.Equal(now) {
+					t.Fatalf("provenance %+v", v)
+				}
+			}
+		})
+	}
+}
+
 func TestReleaseReceiptRefusedOutsideScope(t *testing.T) {
 	for name, tc := range map[string]struct {
 		release model.ReleaseRequest
 		mutate  func(*fixture)
 	}{
-		"non-head commit":       {scopedRelease, func(f *fixture) { f.github.head.SHA = strings.Repeat("f", 40) }},
+		"never the head": {scopedRelease, func(f *fixture) { f.github.head.SHA = strings.Repeat("f", 40) }},
+		"head too long ago": {scopedRelease, func(f *fixture) {
+			f.github.head.SHA = strings.Repeat("f", 40)
+			f.github.supersededAt = f.engine.options.Now().Add(-model.ReleaseHeadGrace - time.Second)
+		}},
+		"removed by a force push": {scopedRelease, func(f *fixture) {
+			f.github.head.SHA = strings.Repeat("f", 40)
+			f.github.supersededAt, f.github.removed = f.engine.options.Now(), true
+		}},
+		"moved on, tree mismatch": {scopedRelease, func(f *fixture) {
+			f.github.head.SHA = strings.Repeat("f", 40)
+			f.github.supersededAt = f.engine.options.Now()
+			f.github.trees[commit] = strings.Repeat("6", 40)
+		}},
 		"tree mismatch":         {scopedRelease, func(f *fixture) { f.github.trees[commit] = strings.Repeat("6", 40) }},
 		"wrong repository id":   {scopedRelease, func(f *fixture) { f.github.head.RepositoryID = 456 }},
 		"repository not scoped": {scopedRelease, func(f *fixture) { f.scope.Repositories = map[string]ReleaseEntry{} }},

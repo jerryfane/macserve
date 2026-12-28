@@ -33,7 +33,7 @@ func releaseBytes(admission model.Admission) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	p := *provenance
-	if p.Source != model.ProvenanceGitHubApp || p.RepositoryID <= 0 || p.HeadSHA != request.SHA || !model.ValidBranch(p.DefaultBranch) || p.ResolvedAt.Location() != time.UTC || !validTime(p.ResolvedAt) {
+	if p.Source != model.ProvenanceGitHubApp || p.RepositoryID <= 0 || p.HeadSHA != request.SHA || p.SupersededBy != "" || !p.SupersededAt.IsZero() || !model.ValidBranch(p.DefaultBranch) || p.ResolvedAt.Location() != time.UTC || !validTime(p.ResolvedAt) {
 		return nil, ErrInvalid
 	}
 	return json.Marshal(p)

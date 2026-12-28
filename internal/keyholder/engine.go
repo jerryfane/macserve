@@ -45,6 +45,8 @@ type GitHub interface {
 	InstallationRepositories(ctx context.Context, owner string) ([]githubapi.Repository, error)
 	DefaultBranchHead(ctx context.Context, repo string) (githubapi.BranchHead, error)
 	CommitTree(ctx context.Context, repo, sha string) (string, error)
+	HeadSupersededAt(ctx context.Context, repo, branch, sha, head string, since time.Time) (time.Time, error)
+	IsAncestor(ctx context.Context, repo, sha, head string) (bool, error)
 }
 
 // ReceiptSigner is the receipt signer the keyholder owns (receipt.Signer).
@@ -366,9 +368,10 @@ func artifactDigest(artifacts []evidence.Artifact, name string) string {
 // verifyRelease decides a succeeded ios_archive receipt: the worker's sealed
 // build must match the root-owned release scope exactly (version labels
 // aside), and the keyholder's own GitHub check must find the scoped
-// repository ID, the job's commit at the default-branch head and that
-// commit's tree equal to the tree the worker computed from the bytes it
-// built. The verified provenance is recorded per job and seal.
+// repository ID, the job's commit at the default-branch head (or replaced
+// there only recently, see supersededHead) and that commit's tree equal to
+// the tree the worker computed from the bytes it built. The verified
+// provenance is recorded per job and seal.
 func (e *Engine) verifyRelease(ctx context.Context, job model.Job, seal buildseal.Seal, sealDigest string, result worker.Result) (*model.ReleaseProvenance, error) {
 	if e.options.GitHub == nil {
 		return nil, refusal("release receipts need the keyholder's GitHub App")
@@ -406,8 +409,16 @@ func (e *Engine) verifyRelease(ctx context.Context, job model.Job, seal buildsea
 	if head.RepositoryID != entry.RepositoryID {
 		return nil, refusal("repository %s ID %d is not the release scope's %d", job.Request.Repo, head.RepositoryID, entry.RepositoryID)
 	}
-	if !strings.EqualFold(head.SHA, job.Request.SHA) || !model.ValidBranch(head.Branch) {
-		return nil, refusal("commit %s is not the head %s of default branch %s", job.Request.SHA, head.SHA, head.Branch)
+	if !model.ValidBranch(head.Branch) {
+		return nil, refusal("invalid default branch %q", head.Branch)
+	}
+	provenance := &model.ReleaseProvenance{RepositoryID: head.RepositoryID, DefaultBranch: head.Branch, HeadSHA: job.Request.SHA, ResolvedAt: e.options.Now().UTC(), Source: model.ProvenanceGitHubApp}
+	if head.SHA != job.Request.SHA {
+		provenance.SupersededAt, err = e.supersededHead(ctx, job.Request.Repo, job.Request.SHA, head, provenance.ResolvedAt)
+		if err != nil {
+			return nil, err
+		}
+		provenance.SupersededBy = head.SHA
 	}
 	tree, err := e.options.GitHub.CommitTree(ctx, job.Request.Repo, job.Request.SHA)
 	if err != nil {
@@ -416,11 +427,37 @@ func (e *Engine) verifyRelease(ctx context.Context, job model.Job, seal buildsea
 	if tree != seal.SourceTree {
 		return nil, refusal("commit tree %s is not the tree %s the worker computed from the source it built", tree, seal.SourceTree)
 	}
-	provenance := &model.ReleaseProvenance{RepositoryID: head.RepositoryID, DefaultBranch: head.Branch, HeadSHA: strings.ToLower(head.SHA), ResolvedAt: e.options.Now().UTC(), Source: model.ProvenanceGitHubApp}
 	if err := e.saveRecord(name, provenance); err != nil {
 		return nil, err
 	}
 	return provenance, nil
+}
+
+// supersededHead decides a commit the default branch has moved past while
+// its archive waited or was built: GitHub's own history of the branch must
+// show that it was the head until at most model.ReleaseHeadGrace ago, and it
+// must still be an ancestor of the current head. That refuses a commit that
+// never was the head, an old one (a rollback) and one a force push removed.
+// No time the controller states takes part.
+func (e *Engine) supersededHead(ctx context.Context, repo, sha string, head githubapi.BranchHead, now time.Time) (time.Time, error) {
+	at, err := e.options.GitHub.HeadSupersededAt(ctx, repo, head.Branch, sha, head.SHA, now.Add(-model.ReleaseHeadGrace))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("default-branch history: %w", err)
+	}
+	if at.IsZero() {
+		return time.Time{}, refusal("commit %s is not the head %s of default branch %s and was not its head in the last %s (newest %d updates)", sha, head.SHA, head.Branch, model.ReleaseHeadGrace, githubapi.MaxBranchUpdates)
+	}
+	if at.After(now) {
+		return time.Time{}, fmt.Errorf("default-branch history: commit replaced at %s, after this check at %s", at, now)
+	}
+	ancestor, err := e.options.GitHub.IsAncestor(ctx, repo, sha, head.SHA)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("default-branch ancestry: %w", err)
+	}
+	if !ancestor {
+		return time.Time{}, refusal("commit %s was removed from default branch %s, whose head is %s", sha, head.Branch, head.SHA)
+	}
+	return at, nil
 }
 
 var sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)

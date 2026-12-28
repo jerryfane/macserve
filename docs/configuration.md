@@ -112,6 +112,9 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   recorded and it survives the job's finish, whose
   `reason` says only `cancellation requested` (a `stalled` job's names its cause). Receipts never carry it and are byte-identical with or without it;
   jobs never cancelled, or cancelled before this field existed (store schema version 6), have none.
+- A `failed`, `timed_out`, `interrupted` or `expired` job carries `failure_category` (its state) and, when a reason
+  was recorded, `failure_reason` in `GET /v1/jobs/{id}` and `GET /v1/jobs`, for example the keyholder's reason for
+  refusing a receipt.
 - A failed job whose completion recorded a retryable infrastructure hint carries read-only `infra_retry` in
   `GET /v1/jobs/{id}` and `GET /v1/jobs` (currently `runner_launch_refused`, persisted in the same lease-bound
   completion transaction as the terminal failure; store schema version 10). The job keeps its real `failed` state,
@@ -322,7 +325,9 @@ repository ID, the default branch and that branch's head commit (`GET /repos/<re
 request `sha` must equal that head. A token without `release:archive` gets `403` (also on idempotent replay), a
 controller without a GitHub App `422`, a commit other than the head `409` naming both SHAs and the branch, and a
 failed lookup `503`. The resolved facts are stored with the job and signed in the receipt's `release_provenance`;
-a later push does not affect a job already admitted, and an idempotent replay returns the admitted job without a
+a later push does not affect a job already admitted, except that its receipt is refused once the commit has not been
+the head for more than 24 hours or was removed from the branch ([receipts-and-github.md](receipts-and-github.md)),
+and an idempotent replay returns the admitted job without a
 new lookup. Pull-mode GitHub policies cannot select `ios_archive` templates, `macserve build` never chooses one
 and `macserve wait` refuses the kind.
 

@@ -4,9 +4,96 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/jerryfane/macserve/internal/model"
 )
+
+// MaxBranchUpdates is how many of a branch's newest updates
+// HeadSupersededAt looks at.
+const MaxBranchUpdates = 100
+
+// HeadSupersededAt returns when sha last stopped being the head of branch,
+// from GitHub's own record of the branch's updates (GET
+// /repos/<repo>/activity), or the zero time when none of its newest
+// MaxBranchUpdates updates since since replaced sha. The newest update must
+// have set head, the head the caller resolved: a record that lags the
+// branch, or a branch that moved meanwhile, is an error to retry.
+func (c *Client) HeadSupersededAt(ctx context.Context, repo, branch, sha, head string, since time.Time) (time.Time, error) {
+	if c.appID == 0 {
+		return time.Time{}, errors.New("branch history requires a GitHub App")
+	}
+	if !model.ValidBranch(branch) || !validSHA(sha) || !validSHA(head) {
+		return time.Time{}, errors.New("invalid branch or commit SHA")
+	}
+	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	token, err := c.repositoryToken(ctx, repo)
+	if err != nil {
+		return time.Time{}, err
+	}
+	ref := "refs/heads/" + branch
+	query := url.Values{"ref": {ref}, "direction": {"desc"}, "per_page": {strconv.Itoa(MaxBranchUpdates)}}
+	var updates []struct {
+		Ref       string    `json:"ref"`
+		Before    string    `json:"before"`
+		After     string    `json:"after"`
+		Timestamp time.Time `json:"timestamp"`
+	}
+	if _, _, err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/activity?"+query.Encode(), token, "", nil, &updates); err != nil {
+		return time.Time{}, err
+	}
+	if len(updates) == 0 || updates[0].After != head {
+		return time.Time{}, errors.New("GitHub branch history does not end at the branch head")
+	}
+	for i, u := range updates {
+		if u.Ref != ref || !validSHA(u.Before) || !validSHA(u.After) || u.Timestamp.IsZero() || i > 0 && u.Timestamp.After(updates[i-1].Timestamp) {
+			return time.Time{}, errors.New("invalid GitHub branch history")
+		}
+		if u.Timestamp.Before(since) {
+			break
+		}
+		if u.Before == sha {
+			return u.Timestamp.UTC(), nil
+		}
+	}
+	return time.Time{}, nil
+}
+
+// IsAncestor reports whether head contains sha: their merge base is sha
+// itself (GET /repos/<repo>/compare/<sha>...<head>).
+func (c *Client) IsAncestor(ctx context.Context, repo, sha, head string) (bool, error) {
+	if c.appID == 0 {
+		return false, errors.New("commit comparison requires a GitHub App")
+	}
+	if !validSHA(sha) || !validSHA(head) {
+		return false, errors.New("invalid commit SHA")
+	}
+	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	token, err := c.repositoryToken(ctx, repo)
+	if err != nil {
+		return false, err
+	}
+	var wire struct {
+		BaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		MergeBase struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	// The changed files come with the first page only; page 2 leaves them out.
+	if _, _, err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/compare/"+sha+"..."+head+"?per_page=1&page=2", token, "", nil, &wire); err != nil {
+		return false, err
+	}
+	if wire.BaseCommit.SHA != sha || !validSHA(wire.MergeBase.SHA) {
+		return false, errors.New("invalid GitHub compare response")
+	}
+	return wire.MergeBase.SHA == sha, nil
+}
 
 // BranchHead is a repository's default branch and the commit it names.
 type BranchHead struct {
