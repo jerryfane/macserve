@@ -122,6 +122,7 @@ type Check struct {
 	ID                                                     int64
 	Name, HeadSHA, ExternalID, Status, Conclusion, HTMLURL string
 	AppID                                                  int64
+	CompletedAt                                            *time.Time // nil until completed
 	Output                                                 CheckOutput
 }
 

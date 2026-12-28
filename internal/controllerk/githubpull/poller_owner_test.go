@@ -115,7 +115,7 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		return map[string]any{"number": p.Number, "state": p.State, "draft": p.Draft, "head": map[string]any{"sha": p.HeadSHA, "repo": map[string]any{"id": p.HeadRepositoryID}}, "user": map[string]any{"id": p.AuthorID}, "base": map[string]any{"ref": p.BaseRef, "sha": p.BaseSHA}, "labels": labels, "updated_at": g.now.Format(time.RFC3339)}
 	}
 	checkJSON := func(c githubapi.Check) any {
-		return map[string]any{"id": c.ID, "name": c.Name, "head_sha": c.HeadSHA, "external_id": c.ExternalID, "status": c.Status, "conclusion": c.Conclusion, "app": map[string]any{"id": c.AppID}, "output": c.Output}
+		return map[string]any{"id": c.ID, "name": c.Name, "head_sha": c.HeadSHA, "external_id": c.ExternalID, "status": c.Status, "conclusion": c.Conclusion, "app": map[string]any{"id": c.AppID}, "completed_at": c.CompletedAt, "output": c.Output}
 	}
 	switch {
 	case rest == "":
@@ -193,7 +193,7 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id := int64(len(g.checks) + 1)
-		g.checks[id] = githubapi.Check{ID: id, Name: input.Name, HeadSHA: input.HeadSHA, ExternalID: input.ExternalID, Status: input.Status, Conclusion: input.Conclusion, AppID: 11, Output: input.Output}
+		g.checks[id] = githubapi.Check{ID: id, Name: input.Name, HeadSHA: input.HeadSHA, ExternalID: input.ExternalID, Status: input.Status, Conclusion: input.Conclusion, AppID: 11, CompletedAt: input.CompletedAt, Output: input.Output}
 		lists := 0
 		for _, n := range g.lists {
 			lists += n
@@ -217,6 +217,9 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			// GitHub never moves a completed check back (#198).
 			if c.Status != "completed" {
 				c.Status, c.Conclusion = input.Status, input.Conclusion
+			}
+			if input.CompletedAt != nil {
+				c.CompletedAt = input.CompletedAt
 			}
 			c.ExternalID, c.Output = input.ExternalID, input.Output
 			g.checks[id] = c

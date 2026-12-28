@@ -89,11 +89,12 @@ type checkWire struct {
 	App        struct {
 		ID int64 `json:"id"`
 	} `json:"app"`
-	Output CheckOutput `json:"output"`
+	CompletedAt *time.Time  `json:"completed_at"`
+	Output      CheckOutput `json:"output"`
 }
 
 func (w checkWire) value() Check {
-	return Check{ID: w.ID, Name: w.Name, HeadSHA: w.HeadSHA, ExternalID: w.ExternalID, Status: w.Status, Conclusion: w.Conclusion, HTMLURL: w.HTMLURL, AppID: w.App.ID, Output: w.Output}
+	return Check{ID: w.ID, Name: w.Name, HeadSHA: w.HeadSHA, ExternalID: w.ExternalID, Status: w.Status, Conclusion: w.Conclusion, HTMLURL: w.HTMLURL, AppID: w.App.ID, CompletedAt: w.CompletedAt, Output: w.Output}
 }
 
 // repository reads repo's identity. The read is conditional on the last

@@ -218,10 +218,6 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		input.Output.Title = "Mac evidence " + string(job.State)
 		input.Output.Summary = "Controller execution is in progress; this is unsigned live status, not evidence."
 	}
-	if input.Status == "completed" && input.CompletedAt == nil {
-		now := p.options.Now().UTC()
-		input.CompletedAt = &now
-	}
 	var encoded bytes.Buffer
 	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)
@@ -319,9 +315,10 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 		return 0, err
 	}
 	id := int64(0)
+	var current githubapi.Check // the check id names, as GitHub has it
 	for _, check := range checks {
 		if check.Name == input.Name && check.HeadSHA == run.SHA && check.AppID == p.options.Client.AppID() && check.ExternalID == input.ExternalID && check.ID > id {
-			id = check.ID
+			id, current = check.ID, check
 		}
 	}
 	if id == 0 && run.CheckID > 0 {
@@ -341,8 +338,19 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 			// stays as is. A crash after the create is reconciled above by
 			// the new attempt's external_id, never by creating a second one.
 			if check.Status != "completed" || check.ExternalID == input.ExternalID {
-				id = check.ID
+				id, current = check.ID, check
 			}
+		}
+	}
+	if input.Status == "completed" && input.CompletedAt == nil {
+		// No job says when it finished (a skipped or blocked run): it completed
+		// when this result was first published, which a repair must not move.
+		if current.Status == "completed" && current.ExternalID == input.ExternalID && current.Conclusion == input.Conclusion {
+			input.CompletedAt = current.CompletedAt
+		}
+		if input.CompletedAt == nil {
+			now := p.options.Now().UTC()
+			input.CompletedAt = &now
 		}
 	}
 	var check githubapi.Check

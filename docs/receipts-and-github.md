@@ -87,7 +87,7 @@ numeric receipt repository identities then come from administrator configuration
 Each policy names exactly one repository or one owner; a policy that sets both forms (or neither) is refused at
 configuration load and controller start. A repository-form policy supplies `repository_id`, `repository`,
 `author_ids`, `base_branches`, `profiles`, `policy_revision`, and optional `actions_bot_id`, `actions_app_id`,
-`matrix`, `matrix_skip_drafts` and `matrix_skip_paths` ([policy matrices](#policy-matrices)).
+`matrix`, `matrix_skip_drafts`, `matrix_skip_paths` and `profile_skip_paths` ([policy matrices](#policy-matrices)).
 Numeric author and repository identity, not display names or commit author text, control admission. Repository
 writers must all be trusted: allowlisting a PR author does not authenticate everyone who can push to their branch.
 
@@ -119,7 +119,8 @@ This does not implement merge-queue `merge_group` evidence.
 
 Periodic repair considers only current eligible heads, including their terminal results, not historical or
 currently ineligible fork heads: every full pull request list (every 15 minutes) makes each current eligible run's
-check publication work again. Each publication pass handles at most ten entries under one minute of network
+check publication work again. A repaired result without a job (skipped or blocked) keeps the check's
+`completed_at`, the time it was first published. Each publication pass handles at most ten entries under one minute of network
 deadline. Fresh work goes first: a new run (including a run waiting for queue space), a new attempt (a poll's
 admission, an owner rerun) and a job that changed state since its run's pending work was due. Repairs and
 retries follow, oldest first, and among equals a run that never got a check precedes one that has. Jobless
@@ -283,7 +284,7 @@ Each entry names a `profile` of the policy's `profiles`, a `shard` (`^[a-z0-9][a
 appears once. Every simulator test or script template in `profiles` needs at least one entry and runs only through
 its entries; build profiles in `profiles` keep running exactly as before, one job per head. A policy that breaks
 these rules is refused at configuration load (shape) or controller start (templates and simulators). Owner-form
-policies refuse `matrix`, `matrix_skip_drafts`, `matrix_full_label` and `matrix_skip_paths`.
+policies refuse `matrix`, `matrix_skip_drafts`, `matrix_full_label`, `matrix_skip_paths` and `profile_skip_paths`.
 
 Checks: a matrix entry publishes `mac-evidence/<profile>/<shard>` (for example
 `mac-evidence/org-ios-sim-uitest-v1/chat`); other profiles keep `mac-evidence/<profile>`. Require every one of them
@@ -335,7 +336,9 @@ selected, each matrix entry publishes a completed `neutral` check, "Not run: doc
 summary gives the file count and the include globs that matched, and admits no job; `neutral` satisfies branch
 protection without claiming evidence. An `added`, `modified` or `removed` file is selected by its path; a
 `renamed` file only when both its `previous_filename` and its new `filename` are selected, so a rename into or
-out of a selected path runs the matrix. Build profiles always run. Anything doubtful runs the matrix: a failed
+out of a selected path runs the matrix. Build profiles run too, unless the policy sets `profile_skip_paths: true`
+(default false; requires `matrix_skip_paths`), which skips them by the same decision, with the same check and
+no job. Anything doubtful runs the matrix: a failed
 comparison, a list of 300 or more files (GitHub's compare limit, so possibly truncated), no changed file, no base
 commit, a `renamed` file without a `previous_filename`, or any `copied`, mode-changed (`changed`), `unchanged` or
 unknown-status file. The decision is per head: a later push that touches anything else runs the matrix for the
