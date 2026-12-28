@@ -82,6 +82,9 @@ type Poller struct {
 	published time.Time
 	// When the first Poll began (see publish).
 	started time.Time
+
+	statusMu sync.Mutex // never held during a poll
+	status   PollStatus
 }
 
 const (
@@ -323,17 +326,9 @@ func (p *Poller) runPolicy(run store.GitHubRun) (githubwire.Policy, bool) {
 // of a head the cycle left unadmitted (a full queue, a failed GitHub read).
 func (p *Poller) Run(ctx context.Context) error {
 	for {
-		err := p.Poll(ctx)
+		delay := p.cycle(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		for _, failure := range leaves(err) {
-			log.Printf("GitHub poll: %v", failure)
-		}
-		delay := p.options.PollInterval
-		var remote *githubapi.Error
-		if errors.As(err, &remote) && remote.RetryAfter > delay {
-			delay = remote.RetryAfter
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -343,6 +338,50 @@ func (p *Poller) Run(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// cycle polls once, records the cycle for Status and returns the wait until
+// the next one: the poll interval, or longer when GitHub asked for it.
+func (p *Poller) cycle(ctx context.Context) time.Duration {
+	started := p.options.Now()
+	p.statusMu.Lock()
+	p.status.RunningSince = &started
+	p.statusMu.Unlock()
+	err := p.Poll(ctx)
+	if ctx.Err() != nil {
+		return 0
+	}
+	failures := leaves(err)
+	for _, failure := range failures {
+		log.Printf("GitHub poll: %v", failure)
+	}
+	ended, delay := p.options.Now(), p.options.PollInterval
+	last := &PollCycle{StartedAt: started, EndedAt: ended, Failures: len(failures), WaitReason: WaitPollInterval}
+	limit := longestLimit(failures)
+	if limit != nil && limit.RetryAfter > delay {
+		delay, last.WaitReason = limit.RetryAfter, WaitRateLimit
+	}
+	last.NextAt = ended.Add(delay)
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	p.status.RunningSince, p.status.Last = nil, last
+	if limit != nil {
+		p.status.LastRateLimit = &RateLimit{At: ended, HTTPStatus: limit.Status, RetryAt: ended.Add(limit.RetryAfter)}
+	}
+	return delay
+}
+
+// longestLimit is the failure with the longest wait GitHub asked for; nil
+// when none is a rate limit.
+func longestLimit(failures []error) *githubapi.Error {
+	var longest *githubapi.Error
+	for _, failure := range failures {
+		var remote *githubapi.Error
+		if errors.As(failure, &remote) && remote.RetryAfter > 0 && (longest == nil || remote.RetryAfter > longest.RetryAfter) {
+			longest = remote
+		}
+	}
+	return longest
 }
 
 // leaves is err's individual failures, errors.Join trees flattened; nil for

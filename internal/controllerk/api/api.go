@@ -52,6 +52,9 @@ type Options struct {
 	// (githubpull.Poller.CheckName), which a tiered matrix entry takes from
 	// its policy; required with GitHubRerun.
 	GitHubCheckName func(store.GitHubRun) string
+	// GitHubPoll is the GitHub poller's own state (githubpull.Poller.Status)
+	// for GET /v1/admin/state; nil without GitHub pull mode.
+	GitHubPoll func() githubpull.PollStatus
 	// JobQoS, JobPause and JobResume are the controller's per-job admin
 	// control hooks for POST /v1/admin/jobs/{id}/qos, /pause and /resume;
 	// nil refuses the corresponding route with 422.
@@ -203,7 +206,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, state)
+		view := struct {
+			controller.Status
+			GitHubPoll *githubpull.PollStatus `json:"github_poll,omitempty"`
+		}{Status: state}
+		if h.GitHubPoll != nil {
+			poll := h.GitHubPoll()
+			view.GitHubPoll = &poll
+		}
+		writeJSON(w, 200, view)
 	case path == "/v1/admin/pause" && r.Method == http.MethodPut:
 		var body struct {
 			Reason       string          `json:"reason"`

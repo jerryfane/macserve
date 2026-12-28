@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jerryfane/macserve/internal/controllerk/controller"
+	"github.com/jerryfane/macserve/internal/controllerk/githubpull"
 	"github.com/jerryfane/macserve/internal/health"
 )
 
@@ -41,6 +43,23 @@ func TestLanesReportedByCapabilitiesAdminStateAndJob(t *testing.T) {
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &state); w.Code != 200 || err != nil || !slices.Equal(state.ActiveJobs, []string{job.ID, "j_other"}) || state.MaxConcurrentJobs != 2 {
 		t.Fatalf("admin state: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "github_poll") {
+		t.Fatalf("poll state without pull mode: %s", w.Body.String())
+	}
+	f.options.GitHubPoll = func() githubpull.PollStatus {
+		return githubpull.PollStatus{Last: &githubpull.PollCycle{WaitReason: githubpull.WaitRateLimit}}
+	}
+	if h, err = New(f.options); err != nil {
+		t.Fatal(err)
+	}
+	w = perform(h, "GET", "/v1/admin/state", testToken, "", "")
+	var polled struct {
+		ActiveJobs []string              `json:"active_jobs"`
+		GitHubPoll githubpull.PollStatus `json:"github_poll"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &polled); err != nil || len(polled.ActiveJobs) != 2 || polled.GitHubPoll.Last == nil || polled.GitHubPoll.Last.WaitReason != "rate_limit" {
+		t.Fatalf("poll state: %s", w.Body.String())
 	}
 	w = perform(h, "PUT", "/v1/admin/pause", testToken, "", `{"reason":"benchmark","mode":"drain"}`)
 	state.ActiveJobs = nil
