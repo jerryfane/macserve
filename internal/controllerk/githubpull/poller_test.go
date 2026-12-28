@@ -717,7 +717,7 @@ func TestHTTPCommentBootstrapAndLargeScanProgressSurviveRestart(t *testing.T) {
 	for i := 2; i <= 102; i++ {
 		f.poll(t)
 	}
-	requests, err := f.s.GitHubRequests(context.Background(), f.run(t).JobID)
+	requests, err := f.s.GitHubRequests(context.Background(), f.run(t).Key, f.run(t).JobID)
 	if err != nil || len(requests) != 1 || requests[0].CommentID != 10102 {
 		t.Fatalf("large scan lost recent request or admitted old history: %+v %v", requests, err)
 	}
@@ -842,7 +842,7 @@ func TestHTTPFailedRelevantAdmissionRetainsCommentPage(t *testing.T) {
 	if err != nil || cursor.CommentsPage != 1 || !cursor.CommentsSince.Equal(f.options.Now().Add(-time.Minute)) {
 		t.Fatalf("failed admission advanced cursor: %+v %v", cursor, err)
 	}
-	requests, err := f.s.GitHubRequests(context.Background(), f.run(t).JobID)
+	requests, err := f.s.GitHubRequests(context.Background(), f.run(t).Key, f.run(t).JobID)
 	if err != nil || len(requests) != 0 {
 		t.Fatalf("failed page skipped ahead to later requests: %+v %v", requests, err)
 	}
@@ -851,7 +851,7 @@ func TestHTTPFailedRelevantAdmissionRetainsCommentPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.poll(t)
-	requests, err = f.s.GitHubRequests(context.Background(), f.run(t).JobID)
+	requests, err = f.s.GitHubRequests(context.Background(), f.run(t).Key, f.run(t).JobID)
 	if err != nil || len(requests) != 2 || requests[0].CommentID != 1 || requests[1].CommentID != 2 {
 		t.Fatalf("restart lost failed relevant request: %+v %v", requests, err)
 	}
@@ -885,7 +885,7 @@ func TestHTTPCommentLookupFailureSkipsAndRecordsWithoutPinningPages(t *testing.T
 				t.Fatalf("skipped lookup failure was not recorded: %q", got)
 			}
 			first := f.run(t)
-			requests, err := f.s.GitHubRequests(context.Background(), first.JobID)
+			requests, err := f.s.GitHubRequests(context.Background(), first.Key, first.JobID)
 			if err != nil || len(requests) != 1 || requests[0].CommentID != 2 {
 				t.Fatalf("failed lookup admitted work or stopped later comment: %+v %v", requests, err)
 			}
@@ -895,7 +895,7 @@ func TestHTTPCommentLookupFailureSkipsAndRecordsWithoutPinningPages(t *testing.T
 			}
 			f.reopen(t)
 			f.poll(t)
-			requests, err = f.s.GitHubRequests(context.Background(), first.JobID)
+			requests, err = f.s.GitHubRequests(context.Background(), first.Key, first.JobID)
 			if err != nil || len(requests) != 2 || requests[0].CommentID != 2 || requests[1].CommentID != 101 {
 				t.Fatalf("restart lost next page or admitted failed lookup: %+v %v", requests, err)
 			}

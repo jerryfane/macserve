@@ -55,12 +55,20 @@ func (f *ownerFixture) finishJob(t *testing.T, id string, state model.State, res
 }
 
 // succeedProducer ends producer job id succeeded with sealed test products
-// of content, which the products pool records, and returns their digest.
+// of content and no signed receipt, and returns the products' digest.
 func (f *ownerFixture) succeedProducer(t *testing.T, id, content string) string {
+	t.Helper()
+	return f.endProducer(t, id, content, json.RawMessage("null"))
+}
+
+// endProducer ends producer job id succeeded with receipt and sealed test
+// products of content, which the products pool records, and returns the
+// products' digest.
+func (f *ownerFixture) endProducer(t *testing.T, id, content string, receipt json.RawMessage) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(content))
 	digest := hex.EncodeToString(sum[:])
-	result := fmt.Sprintf(`{"input_digest":"x","result":{"state":"succeeded","artifacts":[{"id":"a1","name":"test-products.tar","media_type":"application/x-tar","size_bytes":%d,"sha256":%q}],"observation":{"xctestrun":%q}}}`, len(content), digest, xctestrun)
+	result := fmt.Sprintf(`{"input_digest":"x","result":{"state":"succeeded","artifacts":[{"id":"a1","name":"test-products.tar","media_type":"application/x-tar","size_bytes":%d,"sha256":%q}],"observation":{"xctestrun":%q}},"receipt":%s}`, len(content), digest, xctestrun, receipt)
 	f.finishJob(t, id, model.Succeeded, json.RawMessage(result))
 	if err := f.s.RecordProduct(context.Background(), digest, int64(len(content)), id, f.options.Now()); err != nil {
 		t.Fatal(err)
