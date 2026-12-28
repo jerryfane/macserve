@@ -139,7 +139,7 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		if errors.Is(err, store.ErrNotFound) {
 			run.Blocked = "Execution evidence is no longer retained"
 		}
-		requests, err := p.options.Store.GitHubRequests(ctx, run.JobID)
+		requests, err := p.options.Store.GitHubRequests(ctx, run.Key, run.JobID)
 		if err != nil {
 			return input, err
 		}
@@ -174,37 +174,19 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		default:
 			input.Conclusion = "failure"
 		}
-		var completion struct {
-			Receipt json.RawMessage `json:"receipt"`
-		}
-		if len(job.Result) > 0 && json.Unmarshal(job.Result, &completion) == nil && len(completion.Receipt) > 0 && len(completion.Receipt) <= 32768 {
-			digest, err := receipt.PublicDigest(completion.Receipt)
-			if err == nil {
-				packet.Receipt = completion.Receipt
-				packet.ReceiptDigest = digest
-			} else {
-				// Never redact or re-sign committed evidence. Legacy full receipts
-				// remain private and need a new execution to publish a compact core.
-				input.Conclusion = "action_required"
-				input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
-			}
+		var err error
+		packet.Receipt, packet.ReceiptDigest, err = publicReceipt(job)
+		if err != nil {
+			// Never redact or re-sign committed evidence. Legacy full receipts
+			// remain private and need a new execution to publish a compact core.
+			input.Conclusion = "action_required"
+			input.Output.Summary = "Receipt is not safe for public publication; rerun execution to produce compact signed evidence."
 		}
 		if job.State == model.Succeeded {
 			input.Conclusion = "action_required"
-			if len(packet.Receipt) > 0 && p.options.VerifyReceipt(job, run.RepositoryID, packet.Receipt) == nil {
-				// The verifier proves the signature/policy; the publisher independently
-				// binds its durable request-to-attempt mapping to those signed identities.
-				var envelope struct {
-					Payload struct {
-						JobID     string               `json:"job_id"`
-						AttemptID string               `json:"attempt_id"`
-						Tests     receipt.TestEvidence `json:"tests"`
-					} `json:"payload"`
-				}
-				if json.Unmarshal(packet.Receipt, &envelope) == nil && envelope.Payload.JobID == job.ID && envelope.Payload.AttemptID == run.AttemptID {
-					input.Conclusion = "success"
-					input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(envelope.Payload.Tests)
-				}
+			if tests, ok := p.signedSuccess(job, run.RepositoryID, run.AttemptID, packet.Receipt); ok {
+				input.Conclusion = "success"
+				input.Output.Summary = "Complete signed execution evidence verified by the controller." + retriedSummary(tests)
 			}
 			if input.Conclusion != "success" {
 				if input.Output.Summary == "Controller execution is terminal. Only verified signed evidence may report success." {
@@ -230,6 +212,44 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 	}
 	input.Output.Text = string(data)
 	return input, nil
+}
+
+// publicReceipt is the signed receipt of job's result with its digest, nil
+// when the result holds none within the publication bound. The error says
+// the receipt is not safe to publish.
+func publicReceipt(job model.Job) (json.RawMessage, string, error) {
+	var completion struct {
+		Receipt json.RawMessage `json:"receipt"`
+	}
+	if len(job.Result) == 0 || json.Unmarshal(job.Result, &completion) != nil || len(completion.Receipt) == 0 || len(completion.Receipt) > 32768 {
+		return nil, "", nil
+	}
+	digest, err := receipt.PublicDigest(completion.Receipt)
+	if err != nil {
+		return nil, "", err
+	}
+	return completion.Receipt, digest, nil
+}
+
+// signedSuccess reports whether raw proves that job succeeded as attemptID
+// for the repository, with the tests it states. The verifier proves the
+// signature and policy; the publisher independently binds its durable
+// request-to-attempt mapping to those signed identities.
+func (p *Poller) signedSuccess(job model.Job, repositoryID int64, attemptID string, raw json.RawMessage) (receipt.TestEvidence, bool) {
+	if len(raw) == 0 || p.options.VerifyReceipt(job, repositoryID, raw) != nil {
+		return receipt.TestEvidence{}, false
+	}
+	var envelope struct {
+		Payload struct {
+			JobID     string               `json:"job_id"`
+			AttemptID string               `json:"attempt_id"`
+			Tests     receipt.TestEvidence `json:"tests"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Payload.JobID != job.ID || envelope.Payload.AttemptID != attemptID {
+		return receipt.TestEvidence{}, false
+	}
+	return envelope.Payload.Tests, true
 }
 
 // retriedSummary is the check summary's note of a verified receipt's tests

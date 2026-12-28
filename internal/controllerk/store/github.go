@@ -38,6 +38,12 @@ type GitHubAdmission struct {
 	PullRequest int
 	Mode        string
 	Request     *GitHubRequest
+	// Reusable lets the first attempt of a build-for-testing producer run
+	// take over an equivalent build that already succeeded: it reports
+	// whether job's result would publish as this repository's success for
+	// attemptID. Nil always queues a build. AdmitGitHub calls it inside its
+	// transaction, so it must not use the store.
+	Reusable func(job model.Job, attemptID string) bool
 }
 
 type GitHubCursor struct {
@@ -355,7 +361,9 @@ func githubDirty(ctx context.Context, tx *sql.Tx, key string) error {
 // transaction as Enqueue. A worker can never see an unlinked GitHub job.
 // An automatic first admission (mode ensure, no comment request) that the
 // queue has no space for records the run waiting, without a job, and returns
-// ErrFull; a later admission of the run starts its first attempt.
+// ErrFull; a later admission of the run starts its first attempt. The first
+// attempt of a producer run may instead be an equivalent build that already
+// succeeded (reusableBuildTx), which needs no queue space.
 func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time.Time) (GitHubRun, error) {
 	r := input.Run
 	if !validOpaque(r.Key, 256) || r.RepositoryID <= 0 || r.PolicyRevision <= 0 || input.PullRequest <= 0 || !validTime(now) || (input.Mode != "ensure" && input.Mode != "rerun" && input.Mode != "rebuild") || input.Mode == "rebuild" && (input.Request != nil || !input.Admission.Request.BuildForTesting) || r.Repository != input.Admission.Request.Repo || r.SHA != input.Admission.Request.SHA || r.Profile != input.Admission.Request.Profile || r.Shard != input.Admission.Request.Shard {
@@ -478,12 +486,19 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 			return GitHubRun{}, err
 		}
 	}
+	if create && kind == attemptInitial && input.Mode == "ensure" && input.Reusable != nil {
+		r.JobID, r.AttemptID, err = reusableBuildTx(ctx, tx, r, input, now)
+		if err != nil {
+			return GitHubRun{}, err
+		}
+		create = r.JobID == ""
+	}
 	if create {
 		attempt, err := randomToken("a_")
 		if err != nil {
 			return GitHubRun{}, err
 		}
-		job, _, err := s.enqueueTx(ctx, tx, fmt.Sprintf("github:%d", r.RepositoryID), attempt, input.Admission, now)
+		job, _, err := s.enqueueTx(ctx, tx, githubPrincipal(r.RepositoryID), attempt, input.Admission, now)
 		if errors.Is(err, ErrFull) && r.JobID == "" && input.Mode == "ensure" && input.Request == nil {
 			return GitHubRun{}, awaitQueueTx(ctx, tx, r, found, input.PullRequest)
 		}
@@ -532,6 +547,11 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 		return GitHubRun{}, err
 	}
 	return r, nil
+}
+
+// githubPrincipal is the principal of every job a repository's runs admit.
+func githubPrincipal(repositoryID int64) string {
+	return fmt.Sprintf("github:%d", repositoryID)
 }
 
 // awaitQueueTx records r, whose first job the queue has no space for, as
@@ -744,8 +764,10 @@ func (s *Store) GitHubTrackedRepositories(ctx context.Context) (map[int64][]stri
 	return tracked, rows.Err()
 }
 
-func (s *Store) GitHubRequests(ctx context.Context, jobID string) ([]GitHubRequest, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT comment_id,request_id,body_sha256 FROM github_requests WHERE job_id=? ORDER BY comment_id", jobID)
+// GitHubRequests is the comment requests that run runKey answered with jobID.
+// Another run may share the job (reusableBuildTx); its requests are its own.
+func (s *Store) GitHubRequests(ctx context.Context, runKey, jobID string) ([]GitHubRequest, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT comment_id,request_id,body_sha256 FROM github_requests WHERE run_key=? AND job_id=? ORDER BY comment_id", runKey, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -1163,6 +1185,8 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 
 // MaintainGitHub replaces the current-head snapshot (key to eligibility) and retires obsolete work.
 // Active jobs, live publisher leases, and provenance for retained jobs survive.
+// So does a run whose attempt another run took over (reusableBuildTx): the
+// attempt's record is the provenance of the other run's current job too.
 // Jobless blocked heads have no audit correlations and are retired immediately;
 // obsolete terminal publications get 24 hours to drain before being retired.
 func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map[string]bool, now time.Time) error {
@@ -1201,14 +1225,13 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 	}
 	retired := `SELECT run_key FROM github_runs WHERE ` + obsolete + `
  AND run_key NOT IN (SELECT run_key FROM github_outbox)
- AND NOT EXISTS(SELECT 1 FROM github_attempts a JOIN jobs j ON j.id=a.job_id WHERE a.run_key=github_runs.run_key)`
-	for _, table := range []string{"github_requests", "github_run_pulls", "github_attempts"} {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE run_key IN ("+retired+")", repositoryID, repositoryID); err != nil {
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=github_runs.current_job)
+ AND NOT EXISTS(SELECT 1 FROM github_attempts a JOIN jobs j ON j.id=a.job_id WHERE a.run_key=github_runs.run_key)
+ AND run_key NOT IN (SELECT a.run_key FROM github_runs o JOIN github_attempts a ON a.job_id=o.current_job WHERE o.repository_id=? AND o.run_key<>a.run_key)`
+	for _, table := range []string{"github_requests", "github_run_pulls", "github_attempts", "github_runs"} {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE run_key IN ("+retired+")", repositoryID, repositoryID, repositoryID); err != nil {
 			return err
 		}
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM github_runs WHERE run_key IN ("+retired+")", repositoryID, repositoryID); err != nil {
-		return err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM github_observed_heads WHERE repository_id=? AND observed_at<?", repositoryID, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err

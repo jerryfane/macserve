@@ -360,7 +360,7 @@ func TestMatrixCommentIntakeSkipsMatrixTemplates(t *testing.T) {
 	if _, ok := runs["mac-evidence/"+uiTemplate]; ok || len(runs) != 5 {
 		t.Fatalf("runs %v", runs)
 	}
-	requests, err := f.s.GitHubRequests(context.Background(), runs["mac-evidence/org-build-v1"].JobID)
+	requests, err := f.s.GitHubRequests(context.Background(), runs["mac-evidence/org-build-v1"].Key, runs["mac-evidence/org-build-v1"].JobID)
 	if err != nil || len(requests) != 1 || requests[0].CommentID != 2 {
 		t.Fatalf("build requests %+v %v", requests, err)
 	}

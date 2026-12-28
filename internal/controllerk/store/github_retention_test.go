@@ -58,7 +58,7 @@ func TestGitHubCurrentReconciliationRetiresHistoryWithoutLosingProvenance(t *tes
 	if err != nil || provenance.AttemptID != current.AttemptID {
 		t.Fatalf("obsolete head lost retained provenance: %+v %v", provenance, err)
 	}
-	requests, err := s.GitHubRequests(ctx, current.JobID)
+	requests, err := s.GitHubRequests(ctx, current.Key, current.JobID)
 	if err != nil || len(requests) != 1 || requests[0].RequestID != "actions:1:1" {
 		t.Fatalf("obsolete head lost immutable correlation: %+v %v", requests, err)
 	}

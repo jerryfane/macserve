@@ -99,7 +99,7 @@ func TestGitHubConcurrentEnsureAndImmutableCommentsSurviveReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened := openStore(t, path, Options{})
-	requests, err := reopened.GitHubRequests(ctx, a.JobID)
+	requests, err := reopened.GitHubRequests(ctx, a.Key, a.JobID)
 	if err != nil || len(requests) != 2 {
 		t.Fatalf("lost request audit trail: %+v %v", requests, err)
 	}
@@ -221,7 +221,7 @@ func TestGitHubCorrelationBoundDoesNotDiscardAcceptedRequests(t *testing.T) {
 	if _, err := s.AdmitGitHub(ctx, input, testNow); !errors.Is(err, ErrCorrelationLimit) {
 		t.Fatalf("excess correlation admitted: %v", err)
 	}
-	requests, err := s.GitHubRequests(ctx, run.JobID)
+	requests, err := s.GitHubRequests(ctx, run.Key, run.JobID)
 	if err != nil || len(requests) != 128 || requests[0].CommentID != 1 || requests[127].CommentID != 128 {
 		t.Fatalf("accepted correlations discarded: %+v %v", requests, err)
 	}

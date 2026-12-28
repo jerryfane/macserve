@@ -474,6 +474,20 @@ The dependency lives in the poller, not the job queue: no consumer job exists un
   consumers keep waiting. So does a producer whose job record retention pruned (a draft held at one head past the
   90-day metadata window), and an owner rerun of such a build starts a new attempt too. Rebuilds are bounded at two per run per hour, apart from requested and automatic reruns;
   at the bound waiting consumers are blocked until a later poll may rebuild again.
+- A new producer run whose build already exists does not build again. This is what happens at every open head when
+  you raise `policy_revision`: the build's check completes from the build that already succeeded, and the shards run
+  from its products in the same poll. The shards themselves run again. The existing build is used only when all of
+  this holds; otherwise a build is queued:
+  - it is for the same repository and commit, with the same recipe (profile, version and digest, Xcode) and the same
+    request apart from the pull request number;
+  - it succeeded, its signed receipt verifies, and its products are still in the products pool;
+  - no newer build of the same kind failed or is still running;
+  - a build submitted through the API must match in every request field, the pull request number included.
+
+  The check then links the original job and receipt, which names the policy revision the build was made under. Two
+  runs can share one build this way. Rerunning one of them starts a new build for that run only, and a cancelled or
+  superseded run does not affect the other. If the products are evicted before the shards start, the build is
+  rebuilt as described above.
 - The owner rerun API reruns a consumer from its build's current retained products, or answers 409
   `no_test_products` when there are none.
 - A new push supersedes the old head as before: its producer and consumer jobs are cancelled, its waiting runs drop

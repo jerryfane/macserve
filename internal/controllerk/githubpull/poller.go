@@ -784,7 +784,21 @@ func (p *Poller) admission(policy githubwire.Policy, pull githubapi.PullRequest,
 			return store.GitHubAdmission{}, err
 		}
 	}
-	return store.GitHubAdmission{Run: store.GitHubRun{Key: hex.EncodeToString(digest[:]), RepositoryID: policy.RepositoryID, Repository: policy.Repository, SHA: pull.HeadSHA, Profile: profile.ID, Shard: shard, PolicyRevision: policy.PolicyRevision}, Admission: admission, PullRequest: pull.Number, Mode: "ensure"}, nil
+	input := store.GitHubAdmission{Run: store.GitHubRun{Key: hex.EncodeToString(digest[:]), RepositoryID: policy.RepositoryID, Repository: policy.Repository, SHA: pull.HeadSHA, Profile: profile.ID, Shard: shard, PolicyRevision: policy.PolicyRevision}, Admission: admission, PullRequest: pull.Number, Mode: "ensure"}
+	if request.BuildForTesting {
+		// The run may take over an equivalent build that already succeeded
+		// (under an earlier policy revision, say), but only one whose signed
+		// receipt publishes as this run's success.
+		input.Reusable = func(job model.Job, attemptID string) bool {
+			raw, _, err := publicReceipt(job)
+			if err != nil {
+				return false
+			}
+			_, ok := p.signedSuccess(job, policy.RepositoryID, attemptID, raw)
+			return ok
+		}
+	}
+	return input, nil
 }
 
 // verifyRepository reads the policy repository by name and returns its
