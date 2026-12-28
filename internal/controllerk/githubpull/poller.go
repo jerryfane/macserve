@@ -114,7 +114,6 @@ func quietTurn(repositoryID int64, at time.Time) int64 {
 // complete reports a comparison that lists every changed file (files), false
 // for a failed or possibly truncated one, which runs the matrix.
 type matrixScope struct {
-	base     string
 	files    []githubapi.ChangedFile
 	complete bool
 	failed   bool // GitHub did not answer
@@ -1143,18 +1142,24 @@ type heldEntry struct {
 // is skipped at once (it needs no job), and any other run the head already has
 // stays current, except a skipped one that is no longer skipped (its base
 // changed): its neutral check would pass branch protection, so it is blocked
-// until a trigger admits it.
+// until a trigger admits it. A failed comparison says nothing about the files:
+// it changes no run and is asked again next cycle.
 func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []heldEntry, observed, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failures []error, err error) {
-	unskipped := make(map[string]bool)
+	unskipped, unknown := make(map[string]bool), make(map[string]bool)
 	for _, h := range held {
-		if p.skipSummary(ctx, policy, h.pull, h.entry, observed) == "" {
-			unskipped[h.input.Run.Key] = true
+		key := h.input.Run.Key
+		if holdbacks[key] != holdbackHeld || p.skipSummary(ctx, policy, h.pull, h.entry, observed) != "" {
+			continue
+		}
+		if p.scopes[scopeKey(policy, h.pull)].failed {
+			unknown[key] = true
+		} else {
+			unskipped[key] = true
 		}
 	}
 	for _, h := range held {
-		// A failed comparison started no job here: ask again next cycle.
 		scope := scopeKey(policy, h.pull)
-		if p.scopes[scope].failed {
+		if unknown[h.input.Run.Key] && p.scopes[scope].failed {
 			delete(p.scopes, scope)
 		}
 	}
@@ -1164,7 +1169,7 @@ func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []
 			continue
 		}
 		var failure error
-		if !unskipped[key] {
+		if !unskipped[key] && !unknown[key] {
 			var skipped bool
 			if skipped, failure, err = p.skipRun(ctx, policy, h.pull, h.entry, h.input, observed, currentKeys, now); err != nil {
 				return failures, atHead(h.pull, h.entry, err)
@@ -1183,7 +1188,7 @@ func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []
 		if err != nil {
 			return failures, atHead(h.pull, h.entry, err)
 		}
-		if existing.Skipped != "" {
+		if existing.Skipped != "" && unskipped[key] {
 			currentKeys[key] = false
 			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "The changed files no longer allow skipping this check, and it does not run while the pull request is a draft.", now); err != nil {
 				failures = append(failures, atHead(h.pull, h.entry, err))
@@ -1355,8 +1360,7 @@ func (p *Poller) skipSummary(ctx context.Context, policy githubwire.Policy, pull
 	key := scopeKey(policy, pull)
 	observed[key] = true
 	scope, ok := p.scopes[key]
-	if !ok || scope.base != pull.BaseSHA {
-		scope = matrixScope{base: pull.BaseSHA}
+	if !ok {
 		files, complete, err := p.options.Client.CompareFiles(ctx, policy.Repository, pull.BaseSHA, pull.HeadSHA)
 		if err != nil {
 			scope.failed = true
@@ -1380,9 +1384,10 @@ func (p *Poller) skipSummary(ctx context.Context, policy githubwire.Policy, pull
 	return ""
 }
 
-// scopeKey is the key of pull's head in p.scopes and the observed heads.
+// scopeKey is the key of pull's head and base in p.scopes and among the
+// observed heads: pull requests sharing a head may have different bases.
 func scopeKey(policy githubwire.Policy, pull githubapi.PullRequest) string {
-	return strconv.FormatInt(policy.RepositoryID, 10) + "/" + pull.HeadSHA
+	return strconv.FormatInt(policy.RepositoryID, 10) + "/" + pull.HeadSHA + "/" + pull.BaseSHA
 }
 
 // scopeSummary is the neutral check summary of a complete comparison whose
