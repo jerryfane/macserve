@@ -478,11 +478,12 @@ The dependency lives in the poller, not the job queue: no consumer job exists un
   you raise `policy_revision`: the build's check completes from the build that already succeeded, and the shards run
   from its products in the same poll. The shards themselves run again. The existing build is used only when all of
   this holds; otherwise a build is queued:
-  - it is for the same repository and commit, with the same recipe (profile, version and digest, Xcode) and the same
-    request apart from the pull request number;
+  - it was made for a pull request of the same repository at the same commit, with the same recipe (profile, version
+    and digest, Xcode) and the same request apart from the pull request number;
   - it succeeded, its signed receipt verifies, and its products are still in the products pool;
-  - no newer build of the same kind failed or is still running;
-  - a build submitted through the API must match in every request field, the pull request number included.
+  - no newer build of the same kind failed or is still running.
+
+  A build submitted through the API is never used: its receipt names the API principal, which the check would publish.
 
   The check then links the original job and receipt, which names the policy revision the build was made under. Two
   runs can share one build this way. Rerunning one of them starts a new build for that run only, and a cancelled or

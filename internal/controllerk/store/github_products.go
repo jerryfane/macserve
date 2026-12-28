@@ -38,32 +38,26 @@ func (s *Store) GitHubRunDue(ctx context.Context, key string) (bool, error) {
 }
 
 // reusableBuildTx finds the build that r, a producer run without a job yet,
-// can take over as its first attempt: a succeeded job of the same repository
-// and commit, with the same recipe and request, whose products the pool still
-// holds and whose result input.Reusable accepts. A policy revision bump is
-// what makes such a run: its key changes, its build does not.
+// can take over as its first attempt: a succeeded job of one of the same
+// repository's runs at the same commit, with the same recipe and request,
+// whose products the pool still holds and whose result input.Reusable
+// accepts. A policy revision bump is what makes such a run: its key changes,
+// its build does not. An API submission is never taken over: its receipt
+// names the API principal, which a check would publish.
 //
 // Only the newest equivalent build counts. When it failed or has not ended,
 // an older success is not proof enough and r builds; one that ended without a
-// verdict (cancelled, interrupted or expired) is passed over. The jobs of
-// this repository's runs may differ in the request's context, which names the
-// pull request and does not reach the build; any other job, an API
-// submission, must have been asked for exactly input's request.
+// verdict (cancelled, interrupted or expired) is passed over. The jobs may
+// differ in the request's context, which names the pull request and does not
+// reach the build.
 //
 // The caller makes the job r's current one. The job's attempt record stays
 // with the run that created it, so a rerun of either run replaces only its
-// own current job; an API job gets its record here, under r. Both IDs are ""
-// when there is nothing to take over.
+// own current job. Both IDs are "" when there is nothing to take over.
 func reusableBuildTx(ctx context.Context, tx *sql.Tx, r GitHubRun, input GitHubAdmission, now time.Time) (jobID, attemptID string, err error) {
-	principal := githubPrincipal(r.RepositoryID)
-	_, wanted, err := requestBytes(input.Admission.Request)
-	if err != nil {
-		return "", "", err
-	}
 	rows, err := tx.QueryContext(ctx, "SELECT "+jobColumns+` FROM jobs WHERE profile_digest=? AND id IN (
- SELECT a.job_id FROM github_runs r JOIN github_attempts a ON a.run_key=r.run_key WHERE r.repository_id=? AND r.sha=? AND r.profile=? AND r.shard=''
- UNION SELECT id FROM jobs WHERE repo=? AND principal<>? AND request_digest=?)
- ORDER BY sequence DESC`, input.Admission.ProfileDigest, r.RepositoryID, r.SHA, r.Profile, r.Repository, principal, wanted)
+ SELECT a.job_id FROM github_runs r JOIN github_attempts a ON a.run_key=r.run_key WHERE r.repository_id=? AND r.sha=? AND r.profile=? AND r.shard='')
+ ORDER BY sequence DESC`, input.Admission.ProfileDigest, r.RepositoryID, r.SHA, r.Profile)
 	if err != nil {
 		return "", "", err
 	}
@@ -77,13 +71,11 @@ func reusableBuildTx(ctx context.Context, tx *sql.Tx, r GitHubRun, input GitHubA
 		if job.State == model.Cancelled || job.State == model.Interrupted || job.State == model.Expired {
 			continue
 		}
-		same := wanted
-		if job.Principal == principal {
-			request := input.Admission.Request
-			request.Context = job.Request.Context
-			if _, same, err = requestBytes(request); err != nil {
-				return "", "", err
-			}
+		request := input.Admission.Request
+		request.Context = job.Request.Context
+		_, same, err := requestBytes(request)
+		if err != nil {
+			return "", "", err
 		}
 		if job.RequestDigest == same {
 			build = job
@@ -96,12 +88,7 @@ func reusableBuildTx(ctx context.Context, tx *sql.Tx, r GitHubRun, input GitHubA
 	if err != nil {
 		return "", "", nil // failed, not ended or without products: build
 	}
-	err = tx.QueryRowContext(ctx, "SELECT attempt_id FROM github_attempts WHERE job_id=?", build.ID).Scan(&attemptID)
-	api := errors.Is(err, sql.ErrNoRows)
-	if api {
-		attemptID, err = build.ID, nil // as its receipt names it
-	}
-	if err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT attempt_id FROM github_attempts WHERE job_id=?", build.ID).Scan(&attemptID); err != nil {
 		return "", "", err
 	}
 	if !input.Reusable(build, attemptID) {
@@ -115,11 +102,6 @@ func reusableBuildTx(ctx context.Context, tx *sql.Tx, r GitHubRun, input GitHubA
 	}
 	if n, err := held.RowsAffected(); err != nil || n == 0 {
 		return "", "", err
-	}
-	if api {
-		if _, err = tx.ExecContext(ctx, "INSERT INTO github_attempts(job_id,run_key,attempt_id,created_at,rerun) VALUES(?,?,?,?,?)", build.ID, r.Key, attemptID, now.UnixNano(), attemptInitial); err != nil {
-			return "", "", err
-		}
 	}
 	return build.ID, attemptID, nil
 }
