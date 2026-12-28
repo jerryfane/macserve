@@ -137,9 +137,10 @@ func serveController(parent context.Context, config controllerconfig.Config) err
 	if signerKey != nil {
 		apiOptions.Sign, apiOptions.SignerKey = runtime.Sign, signerKey
 	}
-	// Pull mode's owner rerun (POST /v1/admin/github/rerun).
+	// Pull mode's owner rerun (POST /v1/admin/github/rerun) and poll state.
 	if integrations.poller != nil {
 		apiOptions.GitHubRerun, apiOptions.GitHubCheckName = integrations.poller.Rerun, integrations.poller.CheckName
+		apiOptions.GitHubPoll = integrations.poller.Status
 	}
 	handler, err := api.New(apiOptions)
 	if err != nil {

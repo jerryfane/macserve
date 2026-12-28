@@ -126,6 +126,10 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
 - `PUT /v1/admin/pause` accepts `{"reason":"benchmark","mode":"drain"}` or `cancel_active`.
   Poll `GET /v1/admin/state` until `quiescent=true` before benchmarking; acceptance of pause is not quiescence.
   `DELETE /v1/admin/pause` clears only manual pause. An optional owner-controlled pause marker also blocks dispatch.
+- With GitHub pull mode, `GET /v1/admin/state` also reports `github_poll`, kept in memory since the controller
+  started: `running_since` while a poll cycle runs; `last`, the last finished cycle (`started_at`, `ended_at`,
+  `failures`, `next_at`, and `wait_reason`: `poll_interval`, or `rate_limit` when GitHub asked for a longer wait);
+  and `last_rate_limit` (`at`, `http_status`, `retry_at`), which stays after later cycles succeed.
 - Optimistic precondition (v0.1.79, feature `admin_pause_if_generation`): `PUT /v1/admin/pause` takes an optional
   `"if_generation": N` in its body and `DELETE /v1/admin/pause` an optional `?if_generation=N`. N is the service
   `generation` the caller read (`GET /v1/admin/state` `service.generation`, or the `generation` of a pause
