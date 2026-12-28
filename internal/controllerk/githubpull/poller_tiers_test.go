@@ -153,6 +153,122 @@ func TestDraftPublishesSkippedFullTier(t *testing.T) {
 	}
 }
 
+// skipDraftFixture is a tiered matrix with skip paths and two base branches.
+func skipDraftFixture(t *testing.T) *ownerFixture {
+	t.Helper()
+	policy := tieredPolicy()
+	policy.BaseBranches = []string{"main", "release"}
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	return newMatrixFixture(t, policy)
+}
+
+// A draft whose base changes so that its files are no longer skipped must not
+// keep passing neutral checks; once ready its full entries run.
+func TestDraftSkipEndsWhenTheBaseChanges(t *testing.T) {
+	f := skipDraftFixture(t)
+	sha, before, after := headSHA('1'), headSHA('b'), headSHA('c')
+	pull := matrixPull(1, sha)
+	pull.Draft, pull.BaseSHA = true, before
+	f.pull(matrixRepo, pull, tieredConfig)
+	f.remote.changed[matrixRepo+"@"+before+"..."+sha] = modified("README.md")
+	f.remote.changed[matrixRepo+"@"+after+"..."+sha] = modified("README.md", "App/Main.swift")
+	expect := func(when, conclusion string) {
+		t.Helper()
+		for _, name := range fullChecks {
+			if got := f.checksOf(sha)[name].Conclusion; got != conclusion {
+				t.Fatalf("%s: %s is %q, want %q", when, name, got, conclusion)
+			}
+		}
+	}
+	f.poll(t)
+	f.poll(t)
+	expect("skipped", "neutral")
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseSHA = after })
+	for range 3 {
+		f.poll(t)
+		expect("base changed", "action_required")
+	}
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.Draft = false })
+	f.poll(t)
+	f.poll(t)
+	for _, name := range fullChecks {
+		if run, check := f.runsByCheck(t, sha)[name], f.checksOf(sha)[name]; run.JobID == "" || check.Status != "queued" {
+			t.Fatalf("ready: %s run %+v check %+v", name, run, check)
+		}
+	}
+}
+
+// One failed comparison does not decide a held-back draft: the next poll asks
+// again, once per head.
+func TestDraftRetriesAFailedComparison(t *testing.T) {
+	policy := matrixPolicy() // untiered: every entry is held back
+	policy.MatrixSkipDrafts = true
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	f := newMatrixFixture(t, policy)
+	sha, base := headSHA('1'), headSHA('b')
+	pull := matrixPull(1, sha)
+	pull.Draft, pull.BaseSHA = true, base
+	f.pull(matrixRepo, pull, matrixConfig)
+	f.poll(t) // no comparison listed: GitHub answers 502
+	if got := len(f.checksOf(sha)); got != 1 || f.remote.compares != 1 {
+		t.Fatalf("failed comparison: %d checks, %d comparisons", got, f.remote.compares)
+	}
+	f.remote.mu.Lock()
+	f.remote.changed[matrixRepo+"@"+base+"..."+sha] = modified("README.md")
+	f.remote.mu.Unlock()
+	f.poll(t)
+	f.poll(t)
+	neutral := 0
+	for _, check := range f.checksOf(sha) {
+		if check.Conclusion == "neutral" {
+			neutral++
+		}
+	}
+	if neutral != len(policy.Matrix) || f.remote.compares != 2 {
+		t.Fatalf("%d neutral checks, %d comparisons", neutral, f.remote.compares)
+	}
+}
+
+// Pull requests sharing a head share its runs: a docs-only draft must not skip
+// what a ready pull request or a draft with code needs, in either order.
+func TestDraftSkipYieldsToSiblings(t *testing.T) {
+	sha, docsBase, codeBase := headSHA('1'), headSHA('b'), headSHA('c')
+	for name, tc := range map[string]struct{ codeDraft, docsFirst bool }{
+		"ready sibling first": {}, "ready sibling last": {docsFirst: true},
+		"draft sibling first": {codeDraft: true}, "draft sibling last": {codeDraft: true, docsFirst: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Build-once shards wait without a job, so a skip could take them.
+			policy := buildOncePolicy()
+			policy.BaseBranches = []string{"main", "release"}
+			policy.MatrixSkipDrafts = true
+			policy.MatrixSkipPaths = herdrupSkipPaths()
+			f := newMatrixFixture(t, policy)
+			code, docs := matrixPull(1, sha), matrixPull(2, sha)
+			code.BaseSHA, code.Draft = codeBase, tc.codeDraft
+			docs.BaseSHA, docs.BaseRef, docs.Draft = docsBase, "release", true
+			f.remote.changed[matrixRepo+"@"+codeBase+"..."+sha] = modified("App/Main.swift")
+			f.remote.changed[matrixRepo+"@"+docsBase+"..."+sha] = modified("README.md")
+			order := []githubapi.PullRequest{code, docs}
+			if tc.docsFirst {
+				slices.Reverse(order)
+			}
+			for _, pull := range order {
+				f.pull(matrixRepo, pull, matrixConfig)
+			}
+			for range 3 {
+				f.poll(t)
+				for _, name := range shardChecks {
+					check, ok := f.checksOf(sha)[name]
+					if ok == tc.codeDraft || ok && check.Status != "queued" {
+						t.Fatalf("%s: published=%v %+v", name, ok, check)
+					}
+				}
+			}
+		})
+	}
+}
+
 // An untiered policy with matrix_skip_drafts still holds its whole matrix
 // back on a draft, whatever labels it has.
 func TestUntieredDraftIgnoresLabels(t *testing.T) {

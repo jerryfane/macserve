@@ -117,6 +117,7 @@ type matrixScope struct {
 	base     string
 	files    []githubapi.ChangedFile
 	complete bool
+	failed   bool // GitHub did not answer
 }
 
 func New(options Options) (*Poller, error) {
@@ -918,6 +919,7 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 	eligibleHeads := make(map[string]bool)
 	currentKeys := make(map[string]bool)
 	holdbacks := make(map[string]holdbackOutcome)
+	var held []heldEntry
 	for _, pull := range pulls {
 		if eligible(policy, pull) {
 			eligibleHeads[pull.HeadSHA] = true
@@ -940,6 +942,11 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 				return atHead(pull, run, err)
 			}
 			if run.Shard != "" && allowed {
+				if policy.HoldsBack(run.Tier, pull.Draft, pull.Labels) {
+					recordHoldback(holdbacks, input.Run.Key, holdbackHeld)
+					held = append(held, heldEntry{pull: pull, entry: run, input: input})
+					continue
+				}
 				failure, err := p.admitMatrix(ctx, policy, pull, run, input, observed, currentKeys, holdbacks, now)
 				if err != nil {
 					return atHead(pull, run, err)
@@ -972,6 +979,11 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 			}
 		}
 	}
+	more, err := p.holdBack(ctx, policy, held, observed, currentKeys, holdbacks, now)
+	if err != nil {
+		return err
+	}
+	failures = append(failures, more...)
 	for key, outcome := range holdbacks {
 		if outcome != holdbackHeld {
 			continue
@@ -980,7 +992,7 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 			return err
 		}
 	}
-	more, err := p.maintain(ctx, policy, reconcile, currentKeys, now)
+	more, err = p.maintain(ctx, policy, reconcile, currentKeys, now)
 	if err != nil {
 		return err
 	}
@@ -1062,17 +1074,14 @@ func policyRuns(policy githubwire.Policy) []githubwire.MatrixEntry {
 	return append(runs, policy.Matrix...)
 }
 
-// admitMatrix admits one matrix entry's run at an eligible head.
-// When matrix_skip_drafts holds a draft head back from the entry
-// (Policy.HoldsBack: an untiered or full entry, unless the head carries the
-// full-tier label) it admits no job, but keeps a run it already has current
-// without starting anything. A head, held back or not, that the policy's
-// matrix_skip_paths or the entry's skip_paths skips gets the run skipped, a
-// neutral check and no job, unless the run already has a job (admitted before,
-// or by an owner rerun), which it keeps. The skip comes first: a skipped run
-// starts no job, so it needs no shard, no draft holds it back, and a skip-only
-// head stays mergeable when the policy gains
-// an entry its .macserve.json predates. Otherwise a head whose .macserve.json
+// admitMatrix admits one matrix entry's run at an eligible head that
+// matrix_skip_drafts does not hold back from it (holdBack has those).
+// A head the policy's matrix_skip_paths or the entry's skip_paths skips gets
+// the run skipped, a neutral check and no job, unless the run already has a
+// job (admitted before, or by an owner rerun), which it keeps. The skip comes
+// first: a skipped run starts no job, so it needs no shard, and a skip-only
+// head stays mergeable when the policy gains an entry its .macserve.json
+// predates. Otherwise a head whose .macserve.json
 // does not declare the entry's shard for the template's kind, or from which
 // the worker could not derive the entry's recipe, gets the run blocked: an
 // action_required check and no job (a job already started is cancelled).
@@ -1099,21 +1108,6 @@ func recordHoldback(outcomes map[string]holdbackOutcome, key string, outcome hol
 
 func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, input store.GitHubAdmission, observed map[string]bool, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failure, err error) {
 	key := input.Run.Key
-	if policy.HoldsBack(entry.Tier, pull.Draft, pull.Labels) {
-		if skipped, failure, err := p.skipRun(ctx, policy, pull, entry, input, observed, currentKeys, now); skipped || err != nil {
-			return failure, err
-		}
-		existing, err := p.options.Store.GitHubRun(ctx, key)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		recordHoldback(holdbacks, key, holdbackHeld)
-		currentKeys[key] = currentKeys[key] || existing.Blocked == ""
-		return nil, nil
-	}
 	recordHoldback(holdbacks, key, holdbackPermitted)
 	config, err := p.repoConfig(ctx, policy, pull.HeadSHA, observed)
 	if err != nil {
@@ -1132,6 +1126,73 @@ func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull
 	}
 	_, failure = p.options.Store.AdmitGitHub(ctx, input, now)
 	return failure, nil
+}
+
+// heldEntry is a matrix entry that matrix_skip_drafts holds pull's head back
+// from (Policy.HoldsBack: an untiered or full entry of a draft without the
+// full-tier label).
+type heldEntry struct {
+	pull  githubapi.PullRequest
+	entry githubwire.MatrixEntry
+	input store.GitHubAdmission
+}
+
+// holdBack handles the held entries once every pull request of the cycle was
+// seen. It starts no job. A run that a pull request which is not held back
+// shares is that one's alone. Otherwise a run every holding pull request skips
+// is skipped at once (it needs no job), and any other run the head already has
+// stays current, except a skipped one that is no longer skipped (its base
+// changed): its neutral check would pass branch protection, so it is blocked
+// until a trigger admits it.
+func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []heldEntry, observed, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failures []error, err error) {
+	unskipped := make(map[string]bool)
+	for _, h := range held {
+		if p.skipSummary(ctx, policy, h.pull, h.entry, observed) == "" {
+			unskipped[h.input.Run.Key] = true
+		}
+	}
+	for _, h := range held {
+		// A failed comparison started no job here: ask again next cycle.
+		scope := scopeKey(policy, h.pull)
+		if p.scopes[scope].failed {
+			delete(p.scopes, scope)
+		}
+	}
+	for _, h := range held {
+		key := h.input.Run.Key
+		if holdbacks[key] != holdbackHeld {
+			continue
+		}
+		var failure error
+		if !unskipped[key] {
+			var skipped bool
+			if skipped, failure, err = p.skipRun(ctx, policy, h.pull, h.entry, h.input, observed, currentKeys, now); err != nil {
+				return failures, atHead(h.pull, h.entry, err)
+			}
+			if skipped {
+				if failure != nil {
+					failures = append(failures, atHead(h.pull, h.entry, failure))
+				}
+				continue
+			}
+		}
+		existing, err := p.options.Store.GitHubRun(ctx, key)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return failures, atHead(h.pull, h.entry, err)
+		}
+		if existing.Skipped != "" {
+			currentKeys[key] = false
+			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "The changed files no longer allow skipping this check, and it does not run while the pull request is a draft.", now); err != nil {
+				failures = append(failures, atHead(h.pull, h.entry, err))
+			}
+			continue
+		}
+		currentKeys[key] = currentKeys[key] || existing.Blocked == ""
+	}
+	return failures, nil
 }
 
 // supply is a consumer entry's view of its build-for-testing producer run
@@ -1283,21 +1344,23 @@ func (p *Poller) skipRun(ctx context.Context, policy githubwire.Policy, pull git
 // skipSummary is why the policy's matrix_skip_paths, or else entry's own
 // skip_paths, skips entry at pull's head, "" to run it. Both decide from
 // GitHub's comparison of the head with its base commit, read once per head
-// and base and cached while the head is observed. Any doubt runs the entry:
+// and base and cached while the head is observed (a failed one of a held-back
+// head only for the cycle, holdBack). Any doubt runs the entry:
 // no base commit, a failed comparison (logged), and every case scopeSummary
 // refuses.
 func (p *Poller) skipSummary(ctx context.Context, policy githubwire.Policy, pull githubapi.PullRequest, entry githubwire.MatrixEntry, observed map[string]bool) string {
 	if policy.MatrixSkipPaths == nil && entry.SkipPaths == nil {
 		return ""
 	}
-	key := strconv.FormatInt(policy.RepositoryID, 10) + "/" + pull.HeadSHA
+	key := scopeKey(policy, pull)
 	observed[key] = true
 	scope, ok := p.scopes[key]
 	if !ok || scope.base != pull.BaseSHA {
 		scope = matrixScope{base: pull.BaseSHA}
 		files, complete, err := p.options.Client.CompareFiles(ctx, policy.Repository, pull.BaseSHA, pull.HeadSHA)
 		if err != nil {
-			log.Printf("GitHub matrix skip paths comparison failed, running the matrix: repository=%s pull=%d head=%s: %v", policy.Repository, pull.Number, pull.HeadSHA, err)
+			scope.failed = true
+			log.Printf("GitHub matrix skip paths comparison failed, skipping nothing: repository=%s pull=%d head=%s: %v", policy.Repository, pull.Number, pull.HeadSHA, err)
 		} else {
 			scope.files, scope.complete = files, complete
 		}
@@ -1315,6 +1378,11 @@ func (p *Poller) skipSummary(ctx context.Context, policy githubwire.Policy, pull
 		return scopeSummary(*entry.SkipPaths, "the matrix entry's skip_paths", scope.files)
 	}
 	return ""
+}
+
+// scopeKey is the key of pull's head in p.scopes and the observed heads.
+func scopeKey(policy githubwire.Policy, pull githubapi.PullRequest) string {
+	return strconv.FormatInt(policy.RepositoryID, 10) + "/" + pull.HeadSHA
 }
 
 // scopeSummary is the neutral check summary of a complete comparison whose
