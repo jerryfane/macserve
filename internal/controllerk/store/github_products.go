@@ -55,9 +55,9 @@ func (s *Store) GitHubRunDue(ctx context.Context, key string) (bool, error) {
 // with the run that created it, so a rerun of either run replaces only its
 // own current job. Both IDs are "" when there is nothing to take over.
 func reusableBuildTx(ctx context.Context, tx *sql.Tx, r GitHubRun, input GitHubAdmission, now time.Time) (jobID, attemptID string, err error) {
-	rows, err := tx.QueryContext(ctx, "SELECT "+jobColumns+` FROM jobs WHERE profile_digest=? AND id IN (
+	rows, err := tx.QueryContext(ctx, "SELECT "+jobColumns+` FROM jobs WHERE profile_digest=? AND principal=? AND id IN (
  SELECT a.job_id FROM github_runs r JOIN github_attempts a ON a.run_key=r.run_key WHERE r.repository_id=? AND r.sha=? AND r.profile=? AND r.shard='')
- ORDER BY sequence DESC`, input.Admission.ProfileDigest, r.RepositoryID, r.SHA, r.Profile)
+ ORDER BY sequence DESC`, input.Admission.ProfileDigest, githubPrincipal(r.RepositoryID), r.RepositoryID, r.SHA, r.Profile)
 	if err != nil {
 		return "", "", err
 	}

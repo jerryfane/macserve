@@ -260,6 +260,26 @@ func TestReleaseReceiptSignedAfterBranchMovedOn(t *testing.T) {
 	}
 }
 
+// A signer clock behind GitHub's makes the replacement look like the future:
+// that is retried, not refused, and signs once the clock has caught up.
+func TestReleaseReceiptRetriedWhenClockIsBehindGitHub(t *testing.T) {
+	f := newFixture(t, scopedRelease)
+	now := f.engine.options.Now()
+	f.github.head.SHA, f.github.supersededAt = strings.Repeat("f", 40), now.Add(time.Second)
+	req := f.request(t)
+	var refused *RefusalError
+	if _, err := f.engine.Seal(context.Background(), req); err == nil || errors.As(err, &refused) {
+		t.Fatalf("err = %v, want a retryable error", err)
+	}
+	f.engine.options.Now = func() time.Time { return now.Add(time.Second) }
+	if _, err := f.engine.Seal(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.signer.jobs) != 1 {
+		t.Fatalf("signed %d", len(f.signer.jobs))
+	}
+}
+
 func TestReleaseReceiptRefusedOutsideScope(t *testing.T) {
 	for name, tc := range map[string]struct {
 		release model.ReleaseRequest
