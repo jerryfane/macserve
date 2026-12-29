@@ -199,7 +199,8 @@ func TestResetAuditRequiresStableUIDStartAndBootCensus(t *testing.T) {
 				}
 				return "boot", nil
 			}
-			result, err := s.auditReset(context.Background(), anchors, map[int]string{61: helperPath}, boot, "boot")
+			paths := map[int]string{50: loginwindowPath, 51: dockPath, 52: finderService().Executable, 53: terminalPath, 54: "/bin/zsh", 61: helperPath}
+			result, err := s.auditReset(context.Background(), anchors, paths, boot, "boot")
 			switch mode {
 			case "stable":
 				if err != nil || !slices.Equal(result.Processes, selected) || calls != 2 || boots != 1 {
