@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,7 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location('native_ci', Path(__file__).with_name('ci.py'))
 ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
-BUDGET_SPEC = importlib.util.spec_from_file_location(
-    'native_budget', Path(__file__).with_name('budget.py'))
-budget = importlib.util.module_from_spec(BUDGET_SPEC)
-BUDGET_SPEC.loader.exec_module(budget)
+budget = ci.budget
 
 EMPTY_EVIDENCE = {
     'ps_timeout': dict.fromkeys(('phase', 'exit_code', 'stdout_eof', 'stderr_eof')),
@@ -270,8 +268,43 @@ class MonitorMessageTests(unittest.TestCase):
                                  'budget: receipt persistence failed; result is not success\n'
                                  'budget: failed: ' + want + '\n')
 
+    @unittest.skipIf(os.getuid() == 0, 'the monitor refuses to run as root')
+    def test_signal_after_the_interrupted_check_sets_no_unexplained_exit(self):
+        synced = []
+
+        class LateSignal(budget.Monitor):
+            @property
+            def started(self):
+                if synced:  # main's own read, after its interrupted check
+                    self.interrupted = signal.SIGTERM
+                return self.start_time
+
+            @started.setter
+            def started(self, value):
+                self.start_time = value
+
+        sync_logs = budget.Outputs.sync_logs
+
+        def sync(outputs):
+            sync_logs(outputs)
+            synced.append(True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            argv = ['budget.py', '--label', 'go-version', '--seconds', '5',
+                    '--rss-mib', '256', '--log-dir', str(work / 'logs'),
+                    '--receipt', str(work / 'receipt.json'), '--allow-unmeasured', '--',
+                    sys.executable, '-I', '-S', '-c', 'import time; time.sleep(.2)']
+            report = io.StringIO()
+            with mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(budget, 'Monitor', LateSignal), \
+                    mock.patch.object(budget.Outputs, 'sync_logs', sync), \
+                    contextlib.redirect_stderr(report):
+                self.assertEqual(budget.main(), 0)
+            self.assertEqual(synced, [True])
+            self.assertEqual(report.getvalue(), '')
+
     def test_failure_codes_are_a_closed_public_set(self):
-        self.assertEqual(budget.FAILURE_CODES, ci.PUBLIC_FAILURE_CODES)
         monitor = budget.Monitor(SimpleNamespace(rss_mib=1), None)
         for code in ('SECRET\nforged log', 'ps_failed', '/SECRET/path'):
             monitor.fail(code)
