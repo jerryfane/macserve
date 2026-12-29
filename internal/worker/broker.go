@@ -293,7 +293,8 @@ func (s *processScope) childrenOf(residual, tolerated []processSample) bool {
 // about it. Only the kernel's own process table decides; anything still
 // listed and not already exiting stays residual whatever the reason its
 // verification failed. A vanished process is never admitted or taken as
-// cleaned up: the caller samples again (#251).
+// cleaned up: admission and the quiesces sample again (#251). Only the lane
+// residue check ignores it and leaves it to the next admission.
 func (s *processScope) stillRunning(ctx context.Context, residual []processSample) (running, vanished []processSample, err error) {
 	samples, err := s.sample(ctx)
 	if err != nil {
