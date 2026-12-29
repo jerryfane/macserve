@@ -147,8 +147,7 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	pfRemaining, serviceRemaining := 4<<20, 4<<20
-	pfCtx, pfCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer pfCancel()
+	pfCtx := ctx
 	query := func(command coexistenceCommand, isPF bool, args ...string) (string, error) {
 		commandParent := ctx
 		if isPF {
@@ -191,6 +190,11 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 	// unavailability cannot consume their bounded observation window.
 	for _, label := range c.CoexistingServices {
 		text, err := query(launchctl, false, "print", "system/"+label)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			// One retry within the observation's own budget: a loaded host
+			// can miss the command's 2 s once (#251).
+			text, err = query(launchctl, false, "print", "system/"+label)
+		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == launchctlNotLoaded {
 			return CoexistenceState{}, fmt.Errorf("coexisting system service %q: not loaded (%v): %w", label, err, errCoexistingServiceRestarting)
@@ -204,6 +208,10 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 		}
 		state.Services = append(state.Services, ServicePID{label, pid})
 	}
+	// PF's window starts after the services, so a slow one does not use it up.
+	var pfCancel context.CancelFunc
+	pfCtx, pfCancel = context.WithTimeout(ctx, 2*time.Second)
+	defer pfCancel()
 	mainFilter, filterErr := query(pf, true, "-sr")
 	mainTranslation, translationErr := query(pf, true, "-sn")
 	if filterErr == nil && translationErr == nil {

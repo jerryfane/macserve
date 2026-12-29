@@ -291,7 +291,9 @@ func (s *processScope) childrenOf(residual, tolerated []processSample) bool {
 // 40 ms (heard on macOS 27.0 respawns every second): one sampled alive can be
 // gone before launchctl answers for it, and its refusal then says nothing
 // about it. Only the kernel's own process table decides; anything still
-// listed stays residual whatever the reason its verification failed.
+// listed and not already exiting stays residual whatever the reason its
+// verification failed. A vanished process is never admitted or taken as
+// cleaned up: the caller samples again (#251).
 func (s *processScope) stillRunning(ctx context.Context, residual []processSample) (running, vanished []processSample, err error) {
 	samples, err := s.sample(ctx)
 	if err != nil {
@@ -302,7 +304,7 @@ func (s *processScope) stillRunning(ctx context.Context, residual []processSampl
 		live[p.pid] = p
 	}
 	for _, p := range residual {
-		if now, ok := live[p.pid]; ok && now.start == p.start && now.uid == p.uid && !now.zombie {
+		if now, ok := live[p.pid]; ok && now.start == p.start && now.uid == p.uid && !now.zombie && !now.exiting {
 			running = append(running, p)
 		} else {
 			vanished = append(vanished, p)
