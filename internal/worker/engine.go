@@ -658,10 +658,10 @@ func (e *Engine) ArtifactPath(jobID, artifactID string) (string, error) {
 	return "", os.ErrNotExist
 }
 
-// RemoveOrphanExports removes every job export. The caller has delivered all
-// saved completions, so what is left belongs to jobs whose worker ended before
-// it saved one.
-func (e *Engine) RemoveOrphanExports() error {
+// RemoveAllExports removes every job export. Call it only after every saved
+// completion is delivered: what is left then belongs to jobs whose worker
+// ended before it saved one.
+func (e *Engine) RemoveAllExports() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {

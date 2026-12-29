@@ -68,7 +68,7 @@ func (e *fakeExecutor) RemoveExport(id string) error {
 	e.removed = append(e.removed, id)
 	return nil
 }
-func (e *fakeExecutor) RemoveOrphanExports() error {
+func (e *fakeExecutor) RemoveAllExports() error {
 	e.removeMu.Lock()
 	defer e.removeMu.Unlock()
 	e.removed = append(e.removed, "orphans")
