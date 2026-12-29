@@ -173,6 +173,12 @@ func LoadPolicy(path string) (Policy, error) {
 		return p, err
 	}
 	if err := decodeStrict(raw, &p); err != nil {
+		var old struct {
+			IdentitySHA1 string `json:"identity_sha1"`
+		}
+		if json.Unmarshal(raw, &old) == nil && old.IdentitySHA1 != "" {
+			return p, errors.New(`signer policy: identity_sha1 is the old format; replace it with "identities": {"<team ID>": "<SHA-1>"}`)
+		}
 		return p, fmt.Errorf("signer policy: %w", err)
 	}
 	return p, p.Validate()

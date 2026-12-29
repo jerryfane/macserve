@@ -150,7 +150,7 @@ func parseCSR(t *testing.T, csrPEM []byte) *x509.CertificateRequest {
 func TestGenerateKeyKeepsKeyInKeychainOnly(t *testing.T) {
 	c, tools := keyWorld(t)
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
-	out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Email: "ops@example.com", Organization: "NOTED FZC", Now: func() time.Time { return now }})
+	out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Email: "ops@example.com", Organization: "NOTED FZC"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,21 +196,21 @@ func TestGenerateKeyKeepsKeyInKeychainOnly(t *testing.T) {
 
 func TestGenerateKeyRefusesExistingUnlessReplaced(t *testing.T) {
 	c, tools := keyWorld(t)
-	first, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam})
+	first, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}); err == nil || !strings.Contains(err.Error(), "--replace") {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow); err == nil || !strings.Contains(err.Error(), "--replace") {
 		t.Fatalf("rerun: %v", err)
 	}
 	if len(tools.keys) != 1 {
 		t.Fatalf("refused rerun made %d keys", len(tools.keys))
 	}
 	// Another team is independent.
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: fixtureTeam}); err != nil {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: fixtureTeam}, fixtureNow); err != nil {
 		t.Fatal(err)
 	}
-	second, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Replace: true})
+	second, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Replace: true}, fixtureNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,13 +228,13 @@ func TestGenerateKeyRefusesExistingUnlessReplaced(t *testing.T) {
 func TestGenerateKeyRefusesTeamWithIdentity(t *testing.T) {
 	c, tools := keyWorld(t)
 	tools.identities = []IdentityInfo{{SHA1: strings.Repeat("A", 40), Name: "Apple Distribution: NOTED FZC (" + secondTeam + ")"}}
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}); err == nil || !strings.Contains(err.Error(), "already has identity") {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow); err == nil || !strings.Contains(err.Error(), "already has identity") {
 		t.Fatalf("identity from a .p12: %v", err)
 	}
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: fixtureTeam}); err != nil {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: fixtureTeam}, fixtureNow); err != nil {
 		t.Fatalf("other team: %v", err)
 	}
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Replace: true}); err != nil {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam, Replace: true}, fixtureNow); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -249,7 +249,7 @@ func TestGenerateKeyFailureLeavesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, tools := keyWorld(t)
 			setup(tools)
-			out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam})
+			out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow)
 			if err == nil || out != nil {
 				t.Fatalf("out %q err %v", out, err)
 			}
@@ -259,7 +259,7 @@ func TestGenerateKeyFailureLeavesNothing(t *testing.T) {
 			}
 			// The team can still make a key afterwards without --replace.
 			tools.importKeyErr, tools.partitionErr = nil, nil
-			if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}); err != nil {
+			if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -275,7 +275,7 @@ func TestGenerateKeyRemovesStaleWorkDirectoriesAndValidates(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stale, "key.pem"), []byte("old key"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}); err != nil {
+	if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(stale); !errors.Is(err, os.ErrNotExist) {
@@ -288,7 +288,7 @@ func TestGenerateKeyRemovesStaleWorkDirectoriesAndValidates(t *testing.T) {
 		"control":     {Team: secondTeam, CommonName: "a\nb"},
 		"long common": {Team: secondTeam, CommonName: strings.Repeat("x", 65)},
 	} {
-		if _, err := GenerateKey(t.Context(), c, tools, opts); err == nil {
+		if _, err := GenerateKey(t.Context(), c, tools, opts, fixtureNow); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
 	}
@@ -358,7 +358,7 @@ func pemCert(der []byte) []byte {
 func pendingWorld(t *testing.T) (Config, *fakeKeyTools, *rsa.PublicKey) {
 	t.Helper()
 	c, tools := keyWorld(t)
-	out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam})
+	out, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestImportCertificateImportsAndIsRepeatable(t *testing.T) {
 				t.Fatalf("repeat %+v %v after %d imports", again, err, tools.imports)
 			}
 			// The team's key now has an identity: keygen refuses without --replace.
-			if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}); err == nil {
+			if _, err := GenerateKey(t.Context(), c, tools, KeygenOptions{Team: secondTeam}, fixtureNow); err == nil {
 				t.Fatal("keygen over an imported identity")
 			}
 		})

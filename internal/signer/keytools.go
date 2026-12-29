@@ -71,8 +71,11 @@ func (t ExecTools) ImportPrivateKey(ctx context.Context, keychain, keyFile strin
 
 // AllowCodesign runs set-key-partition-list through security -i, so the
 // keychain secret is on standard input and not in argv. It is the last
-// command of its own invocation, whose exit status is the command's; any
-// output is dropped, never returned: it may quote the command line.
+// command of its own invocation, whose exit status is the command's: with a
+// wrong secret or a missing keychain security -i exits 1 (checked on macOS
+// 27.0). It relies on that status alone, not on securityScript, because
+// set-key-partition-list also prints when it succeeds. Any output is
+// dropped, never returned: it may quote the command line.
 func (t ExecTools) AllowCodesign(ctx context.Context, keychain, secret string) error {
 	if err := checkKeychainArgs(keychain, secret); err != nil {
 		return err

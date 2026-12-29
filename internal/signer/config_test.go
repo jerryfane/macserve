@@ -73,8 +73,12 @@ func TestLoadPolicyStrict(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LoadPolicy(path); err == nil {
+		_, err := LoadPolicy(path)
+		if err == nil {
 			t.Fatalf("%s accepted", name)
+		}
+		if name == "old identity_sha1" && !strings.Contains(err.Error(), `replace it with "identities"`) {
+			t.Fatalf("%s: %v does not say how to migrate", name, err)
 		}
 	}
 }

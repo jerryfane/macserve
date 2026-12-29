@@ -914,6 +914,8 @@ sudo -u _macserve_sign /usr/bin/security find-identity -v -p codesigning /Librar
                              "team_id": "RKVP5CD83D", "required_entitlements": []}}}
 ```
 
+**Upgrading a policy with `identity_sha1`.** Older signers had one identity for every team: `{"identity_sha1": "<40 hex>", "apps": …}`. The signer now refuses that file and does not start. Before its new binary starts, replace the key with `"identities": {"<team ID of that identity>": "<40 hex>"}` and leave `apps` as it is. The policy is anchored configuration, so the owner approves the changed file again.
+
 `identities` maps each Apple team ID to the SHA-1 of that team's identity; every `apps.*.team_id` must have an entry, and no two teams may share a certificate. The signer signs an archive with the identity of its apps' team. Place each App Store provisioning profile under `/Library/macserve/signer-profiles/` as a root `0644` file. An archive whose bundle ID is not in `apps`, whose bundles (app and extensions) span more than one team, whose profile does not include its team's certificate, or whose profile lacks a required entitlement is refused. The signer receipt records the `identity_sha1` and `team_id` actually used.
 
 ### Requesting a signature

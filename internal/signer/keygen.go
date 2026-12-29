@@ -31,11 +31,12 @@ const (
 	pendingDirName = "pending-keys"
 	// The 0700 work directories signer-keygen and signer-import-cert create
 	// below state_dir are named with these prefixes and always removed.
-	keygenTempPrefix  = "keygen-"
-	importTempPrefix  = "import-"
-	rsaKeyBits        = 2048
-	maxCertificateLen = 1 << 20
-	maxSubjectField   = 64
+	keygenTempPrefix = "keygen-"
+	importTempPrefix = "import-"
+	rsaKeyBits       = 2048
+	maxSubjectField  = 64
+	// MaxCertificateLen bounds a certificate file (ParseCertificate).
+	MaxCertificateLen = 1 << 20
 )
 
 var oidEmailAddress = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 1}
@@ -66,15 +67,6 @@ type KeygenOptions struct {
 	// Replace discards an existing pending key marker or identity of the
 	// team (see GenerateKey).
 	Replace bool
-	// Now overrides the clock in tests.
-	Now func() time.Time
-}
-
-func (o KeygenOptions) now() time.Time {
-	if o.Now != nil {
-		return o.Now()
-	}
-	return time.Now()
 }
 
 func (o KeygenOptions) subject() (pkix.Name, error) {
@@ -217,11 +209,6 @@ func wipeAndRemove(path string) error {
 	return os.RemoveAll(path)
 }
 
-// workDirIn makes a fresh 0700 work directory below state_dir.
-func workDirIn(c Config, prefix string) (string, error) {
-	return os.MkdirTemp(c.StateDir, prefix)
-}
-
 // GenerateKey creates a team's RSA-2048 signing key inside the signer
 // keychain and returns the PEM PKCS#10 certificate request for the Apple
 // Developer portal.
@@ -241,7 +228,7 @@ func workDirIn(c Config, prefix string) (string, error) {
 // signing until the policy names the new one (delete it by hand with
 // security delete-identity once unused). An old key never finished by a
 // certificate stays in the keychain, non-extractable and unused.
-func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptions) (csrPEM []byte, err error) {
+func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptions, now time.Time) (csrPEM []byte, err error) {
 	if !teamPattern.MatchString(opts.Team) {
 		return nil, errors.New("team must be a 10-character Apple team ID")
 	}
@@ -294,7 +281,7 @@ func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptio
 	if err != nil {
 		return nil, err
 	}
-	temp, err := workDirIn(c, keygenTempPrefix)
+	temp, err := os.MkdirTemp(c.StateDir, keygenTempPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +301,7 @@ func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptio
 	if err := tools.AllowCodesign(ctx, c.Keychain, secret); err != nil {
 		return nil, fmt.Errorf("allow codesign to use the signer keychain keys: %w", err)
 	}
-	if err := writePending(c, PendingKey{TeamID: opts.Team, PublicKeySHA256: fingerprint, CreatedAt: opts.now().UTC().Truncate(time.Second)}); err != nil {
+	if err := writePending(c, PendingKey{TeamID: opts.Team, PublicKeySHA256: fingerprint, CreatedAt: now.UTC().Truncate(time.Second)}); err != nil {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: request}), nil
@@ -328,7 +315,7 @@ type ImportResult struct {
 
 // ParseCertificate decodes a certificate file, DER or PEM.
 func ParseCertificate(raw []byte) (*x509.Certificate, error) {
-	if len(raw) > maxCertificateLen {
+	if len(raw) > MaxCertificateLen {
 		return nil, errors.New("certificate file is too large")
 	}
 	der := raw
@@ -428,7 +415,7 @@ func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team strin
 		return result, err
 	}
 	if !found {
-		temp, mkErr := workDirIn(c, importTempPrefix)
+		temp, mkErr := os.MkdirTemp(c.StateDir, importTempPrefix)
 		if mkErr != nil {
 			return result, mkErr
 		}

@@ -67,7 +67,6 @@ var (
 	// toolPathPattern refuses quoting, whitespace and control characters
 	// in paths passed through security -i.
 	toolPathPattern = regexp.MustCompile(`^/[A-Za-z0-9._/+-]+$`)
-	identityLine    = regexp.MustCompile(`^\s*\d+\)\s+([0-9A-F]{40})\s+"`)
 )
 
 func (t ExecTools) run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
@@ -113,11 +112,7 @@ func (t ExecTools) runOutputs(ctx context.Context, stdin []byte, name string, ar
 // prompts also fails the call. The output is never returned: it may quote
 // a command line.
 func (t ExecTools) securityScript(ctx context.Context, lines ...string) error {
-	binary := t.security
-	if binary == "" {
-		binary = securityPath
-	}
-	stdout, stderr, err := t.runOutputs(ctx, securityInput(lines), binary, "-i")
+	stdout, stderr, err := t.runOutputs(ctx, securityInput(lines), t.securityBinary(), "-i")
 	if err != nil {
 		return errors.New("security -i failed")
 	}
@@ -164,22 +159,15 @@ func (t ExecTools) UnlockKeychain(ctx context.Context, keychain, secret string) 
 }
 
 func (t ExecTools) Identities(ctx context.Context, keychain string) ([]string, error) {
-	out, err := t.run(ctx, nil, securityPath, "find-identity", "-v", "-p", "codesigning", keychain)
+	listed, err := t.ListIdentities(ctx, keychain)
 	if err != nil {
 		return nil, err
 	}
-	return parseIdentities(out), nil
-}
-
-// parseIdentities reads security find-identity lines `  1) <SHA-1> "name"`.
-func parseIdentities(out []byte) []string {
-	var identities []string
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if match := identityLine.FindStringSubmatch(line); match != nil {
-			identities = append(identities, match[1])
-		}
+	identities := make([]string, 0, len(listed))
+	for _, identity := range listed {
+		identities = append(identities, identity.SHA1)
 	}
-	return identities
+	return identities, nil
 }
 
 func (t ExecTools) Sign(ctx context.Context, spec SignSpec) error {

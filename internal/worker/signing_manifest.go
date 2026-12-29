@@ -193,6 +193,12 @@ func canonicalEntitlements(raw []byte) (json.RawMessage, string, error) {
 	if err := decoder.Decode(&value); err != nil || value == nil || decoder.More() {
 		return nil, "", errors.New("entitlements are not a JSON object")
 	}
+	return encodeEntitlements(value)
+}
+
+// encodeEntitlements returns the canonical JSON of a decoded entitlements
+// object (keys sorted, json.Number verbatim) and its SHA-256.
+func encodeEntitlements(value any) (json.RawMessage, string, error) {
 	canonical, err := json.Marshal(value)
 	if err != nil {
 		return nil, "", err

@@ -20,11 +20,13 @@ const healthLifetime = 40 * time.Second
 const DefaultProbeOutage = 10 * time.Minute
 
 // inspectProbeBudget bounds one daemon maintenance probe (Run -> observe with
-// bg != nil) and the synchronous post-census GUI-baseline check in
-// inspectPhase (bg == nil). Slow daemon observations run in background
-// trackers (censusTracker, guiBaselineTracker), so each daemon probe stays
-// short.
+// bg != nil). Slow daemon observations run in background trackers
+// (censusTracker, guiBaselineTracker), so each daemon probe stays short.
 const inspectProbeBudget = 8 * time.Second
+
+// syncBaselineBudget bounds the GUI-baseline check of a synchronous
+// inspection (inspectPhase with bg == nil), one stage after its census.
+const syncBaselineBudget = 8 * time.Second
 
 // censusBudget bounds one background byte census (see censusTracker). Under
 // heavy builds a census of the workspaces and job home has outlasted the 8 s
