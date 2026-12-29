@@ -356,6 +356,68 @@ func TestQuiesceBoundsProcessesThatKeepAppearing(t *testing.T) {
 	}
 }
 
+func TestWorkspaceScanPause(t *testing.T) {
+	for _, c := range []struct{ took, want time.Duration }{
+		{0, 5 * time.Second},
+		{100 * time.Millisecond, 5 * time.Second},
+		{time.Second, 19 * time.Second},
+		{time.Minute, 30 * time.Second},
+	} {
+		if got := workspaceScanPause(5*time.Second, c.took); got != c.want {
+			t.Errorf("pause after a %v scan = %v, want %v", c.took, got, c.want)
+		}
+	}
+}
+
+// The monitor of a running job rests in proportion to what its last scan
+// cost (#272).
+func TestWorkspaceMonitorRestsAfterASlowScan(t *testing.T) {
+	const cost = 20 * time.Millisecond
+	var running atomic.Bool
+	type scan struct{ begun, ended time.Time }
+	scans := make(chan scan)
+	runner := &fakeRunner{}
+	runner.hook = func(ctx context.Context, c Command, _, _ io.Writer) (bool, ProcessResult, error) {
+		if c.Executable != "/usr/bin/xcodebuild" || !slices.Contains(c.Args, "build") {
+			return false, ProcessResult{}, nil
+		}
+		running.Store(true)
+		defer running.Store(false)
+		var seen [2]scan
+		for i := range seen {
+			select {
+			case seen[i] = <-scans:
+			case <-ctx.Done():
+				return true, ProcessResult{CleanupOK: true, ExitCode: -1}, ctx.Err()
+			}
+		}
+		if rest := seen[1].begun.Sub(seen[0].ended); rest < 15*cost {
+			t.Errorf("monitor rested %v after a scan of at least %v", rest, cost)
+		}
+		return true, ProcessResult{CleanupOK: true, PeakMemoryMiB: 123}, nil
+	}
+	engine := engineFixture(t, runner)
+	engine.workspaceMonitorInterval = 5 * time.Millisecond
+	engine.onWorkspaceSample = func(int64) {
+		begun := time.Now()
+		if !running.Load() {
+			return
+		}
+		time.Sleep(cost)
+		select {
+		case scans <- scan{begun, time.Now()}:
+		case <-time.After(time.Second):
+		}
+	}
+	job := fixtureJob(t, model.Build)
+	source, data := sourceFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if result, err := engine.Execute(ctx, job, source, bytes.NewReader(data), nil, nil); err != nil || result.State != model.Succeeded {
+		t.Fatalf("Execute = %+v, %v; want succeeded", result, err)
+	}
+}
+
 // A job whose workspace grows during execution and shrinks before it finishes
 // must report the peak sample (not the last sample) on Result.PeakWorkspaceBytes,
 // while omitting it from Result JSON so build seals and receipts stay unchanged.

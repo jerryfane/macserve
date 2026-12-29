@@ -164,8 +164,9 @@ interrupted prune resumes on the next sweep. A sweep or prune slower than 2 s is
 sweep's errors are logged (#167).
 
 Worker defaults are a 30 GiB workspace and 5 GiB artifact budget. Workspace usage is checked
-at stages and every five seconds; it can overshoot between samples. The worker tracks the running
-maximum of charged workspace bytes across prepare checks, five-second monitor samples and the final
+at stages and by a monitor that pauses 19 times as long as its last scan took, at least 5 s and at
+most 30 s (#272); it can overshoot between samples. The worker tracks the running
+maximum of charged workspace bytes across prepare checks, monitor samples and the final
 deferred check, and sends it beside `Result` in `protocol.Completion` as `peak_workspace_bytes`
 (omitted from `Result` JSON so build seals and signed receipts stay byte-identical); the controller
 persists it on the job record in the same lease-bound completion write. Since v0.1.16 the workspace

@@ -118,8 +118,8 @@ type Engine struct {
 	// sharedTempDir is the directory whose simulator leftovers the idle sweep
 	// removes: the constant for the native runner, else empty and not swept.
 	sharedTempDir string
-	// workspaceMonitorInterval overrides the 5 s workspace budget monitor
-	// ticker in tests when positive.
+	// workspaceMonitorInterval overrides the workspace budget monitor's 5 s
+	// shortest pause (workspaceScanPause) in tests when positive.
 	workspaceMonitorInterval time.Duration
 	// onWorkspaceSample, when set (tests only), is called after each budget
 	// sample with the charged total.
