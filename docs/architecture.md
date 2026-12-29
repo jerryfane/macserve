@@ -531,7 +531,9 @@ ones until the idle check verifies the account. The job being admitted is refuse
 reason `lane admission: …`, `cleanup_ok` true, idle verdict `not_required`, and its completion carries
 `admission_refused: relaunch_unverified`, which the controller records as the cancellation `worker_admission` like the
 refusal below, so pull mode reruns its head (bounded like every automatic rerun: twice per run per hour, after which
-the cancelled attempt stays with that reason). Contamination at a lane admission still fails the job. Every unverified
+the cancelled attempt stays with that reason). A job that starts alone is refused the same way (reason `admission: …`),
+without a drain: the worker takes no lease until an idle `Recover` passes the admission (#147).
+Contamination at an admission still fails the job. Every unverified
 relaunch, at a lane admission, a cleanup barrier or the idle admission, names the audited processes that exited (PID,
 start, launchd label, executable) and the unattributed ones beside them (PID, UID, parent, start, executable, kernel
 command name; never an argument or the environment), at most eight of each, in the worker's log, the drain reason and

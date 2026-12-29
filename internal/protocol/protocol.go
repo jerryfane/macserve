@@ -126,10 +126,10 @@ type AdmissionRefusal string
 // observed nothing about the job.
 const AdmissionACLCensusUnavailable AdmissionRefusal = "acl_census_unavailable"
 
-// AdmissionRelaunchUnverified is a lane admission beside running jobs that
-// found an audited GUI process exited beside an unattributed process it could
-// not verify as its launchd relaunch (worker.ErrRelaunchRefusal):
-// inconclusive, never contamination. The worker drains until its idle check;
+// AdmissionRelaunchUnverified is an admission, beside running jobs or alone,
+// that found an audited GUI process exited beside an unattributed process it
+// could not verify as its launchd relaunch (worker.ErrRelaunchRefusal):
+// inconclusive, never contamination. No job starts until the idle check;
 // the job is returned to the queue rather than failed (#206).
 const AdmissionRelaunchUnverified AdmissionRefusal = "relaunch_unverified"
 

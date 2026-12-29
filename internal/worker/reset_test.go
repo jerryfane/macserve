@@ -187,7 +187,7 @@ func TestResetFailsWhenGUIAnchorRunsAnotherProgram(t *testing.T) {
 				agents.procs[54] = p
 				return nil
 			})
-			if err == nil || !strings.Contains(err.Error(), "anchor PID 54 (/bin/zsh) now runs") {
+			if err == nil || !strings.Contains(err.Error(), "anchor PID 54 (/bin/zsh) changed during reset") {
 				t.Fatalf("reset = %v, want the exchanged shell refused", err)
 			}
 		})

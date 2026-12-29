@@ -101,8 +101,8 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   and a long reason is cut to keep them. The controller records
   `worker_admission` when the worker reports that it refused the job before it ran for a cause of the service's
   own (`admission_refused` in its completion; `acl_census_unavailable`: an admission inspection, such as an ACL
-  census or a membership check, cut short by its deadline on a loaded host; `relaunch_unverified`: a lane admission
-  beside running jobs that for 3 s could not verify an exited audited GUI process's launchd relaunch) with a failed
+  census or a membership check, cut short by its deadline on a loaded host; `relaunch_unverified`: an admission
+  that could not verify an exited audited GUI process's launchd relaunch, beside running jobs for 3 s) with a failed
   result and `cleanup_ok`;
   the job then ends `cancelled`. A refusal `worker_draining` (the worker drains for another job's unverified cleanup
   and refused the job before it started, #214) is not a cancellation: the job returns to the queue untouched. It
