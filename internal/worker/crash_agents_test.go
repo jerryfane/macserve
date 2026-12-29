@@ -167,9 +167,10 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgent(t *testing.T) {
 	}
 }
 
-// The same holds once the kernel no longer answers for the exiting agent,
-// whether it was already exiting or this quiesce signalled it (#433). An
-// exiting process from before the job is not waited for.
+// The same holds once the kernel no longer answers for an exiting agent this
+// quiesce signalled (#433). An exiting process it cannot identify is waited
+// for only until the settle bound and does not fail the cleanup (#439), and
+// one from before the job is not waited for.
 func TestLaneQuiesceWaitsForAnExitingCrashAgentWithoutFacts(t *testing.T) {
 	for _, signalled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("signalled=%v", signalled), func(t *testing.T) {
@@ -199,14 +200,19 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgentWithoutFacts(t *testing.T) {
 				return nil
 			}
 			h.runner.lanes.update(h.samples())
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			settle := quiesceSettleGraces * h.runner.scope.grace
+			ctx, cancel := context.WithTimeout(context.Background(), 5*settle)
 			defer cancel()
-			if err := h.runner.QuiesceJob(ctx, "a"); !errors.Is(err, ErrCleanup) {
-				t.Fatalf("QuiesceJob with a listed exiting agent = %v, want ErrCleanup", err)
-			}
+			began := time.Now()
+			err := h.runner.QuiesceJob(ctx, "a")
 			var want []int
 			if signalled {
 				want = []int{100}
+				if !errors.Is(err, ErrCleanup) {
+					t.Fatalf("QuiesceJob with a listed exiting agent it signalled = %v, want ErrCleanup", err)
+				}
+			} else if waited := time.Since(began); err != nil || waited < settle {
+				t.Fatalf("QuiesceJob with a listed unidentified process = %v after %s, want nil after %s", err, waited, settle)
 			}
 			if !slices.Equal(h.signalled, want) {
 				t.Fatalf("signalled %v, want %v", h.signalled, want)
@@ -214,8 +220,12 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgentWithoutFacts(t *testing.T) {
 			h.mu.Lock()
 			delete(h.live, 100)
 			h.mu.Unlock()
+			began = time.Now()
 			if err := h.runner.QuiesceJob(context.Background(), "a"); err != nil {
 				t.Fatal(err)
+			}
+			if waited := time.Since(began); waited >= settle {
+				t.Fatalf("waited %s for a process from before the job", waited)
 			}
 		})
 	}
