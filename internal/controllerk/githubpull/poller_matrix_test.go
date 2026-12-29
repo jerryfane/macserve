@@ -579,6 +579,42 @@ func TestMatrixHeadWaitsForQueueSpace(t *testing.T) {
 	}
 }
 
+// When the pull request of a waiting head closes, its queued checks are
+// completed, without passing, before the runs are retired (#137).
+func TestClosedWaitingHeadCompletesItsChecks(t *testing.T) {
+	ctx := context.Background()
+	f := newMatrixFixture(t, matrixPolicy())
+	for number, c := range []byte("123") {
+		f.pull(matrixRepo, matrixPull(number+1, headSHA(c)), matrixConfig)
+	}
+	for range 2 {
+		if err := f.p.Poll(ctx); !errors.Is(err, store.ErrFull) {
+			t.Fatalf("poll: %v", err)
+		}
+	}
+	waiting := f.checksOf(headSHA('3'))
+	for _, name := range matrixChecks {
+		if waiting[name].Status != "queued" {
+			t.Fatalf("%s: %+v, want queued", name, waiting[name])
+		}
+	}
+	f.remote.mu.Lock()
+	f.remote.pulls[matrixRepo] = f.remote.pulls[matrixRepo][:2]
+	f.remote.mu.Unlock()
+	for range 3 {
+		f.poll(t)
+	}
+	checks := f.checksOf(headSHA('3'))
+	for _, name := range matrixChecks {
+		if check := checks[name]; check.ID != waiting[name].ID || check.Status != "completed" || check.Conclusion != "action_required" {
+			t.Fatalf("%s after the close: %+v", name, check)
+		}
+	}
+	if runs := f.runsByCheck(t, headSHA('3')); len(runs) != 0 {
+		t.Fatalf("obsolete waiting runs were kept: %+v", runs)
+	}
+}
+
 // A matrix entry's job gets its template's maximum timeout, the approved
 // bound, while a build keeps its default. The timeout is part of the run, so
 // a matrix job admitted with another one (the template default, as before

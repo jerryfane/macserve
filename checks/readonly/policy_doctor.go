@@ -40,6 +40,9 @@ var Doctor = Policy{
 		module + "/internal/deploy.ParseInstalledBinaries",
 		"(*" + module + "/internal/deploy.InstalledBinaries).ReleaseDigest",
 		module + "/internal/hostguard.ConsoleAdmissible",
+		// The protected path rule: judges the mode and owner that doctor's
+		// own probe-backed lstat reports and touches no file itself.
+		module + "/internal/hostguard.ProtectedPathWith",
 		// The service disk budget for a lane count: arithmetic, no I/O.
 		module + "/internal/health.ServiceBudget",
 		// The accounted bytes that budget judges, the products pool left
@@ -103,6 +106,7 @@ var Doctor = Policy{
 		"runtime.Version":             {Caller: module + "/internal/worker.<init>", Max: 1},
 		"path/filepath.IsAbs":         {},
 		"path/filepath.Clean":         {},
+		"path/filepath.Dir":           {},
 		"path/filepath.Base":          {},
 		"flag.NewFlagSet":             {Caller: mainPkg + ".runDoctorWith", Max: 1},
 		"flag.ErrHelp":                {Caller: mainPkg + ".runDoctorWith", Max: 1},

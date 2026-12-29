@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -256,20 +257,37 @@ func checkProtectedACL(output []byte, allowDeny bool) error {
 }
 
 func protectedPath(path string, directory bool) error {
+	return ProtectedPathWith(path, directory, func(path string) (fs.FileMode, uint32, error) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return 0, 0, err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, 0, errors.New("cannot read ownership of " + path)
+		}
+		return info.Mode(), stat.Uid, nil
+	})
+}
+
+// ProtectedPathWith requires path, clean and absolute, to be a regular file
+// (a directory if directory) and each of its ancestors a directory, every one
+// root-owned, no symlink and not group- or world-writable, by the mode and
+// owner lstat reports.
+func ProtectedPathWith(path string, directory bool, lstat func(string) (fs.FileMode, uint32, error)) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return errors.New("service configuration requires a clean absolute path")
 	}
 	for current := path; ; current = filepath.Dir(current) {
-		info, err := os.Lstat(current)
+		mode, uid, err := lstat(current)
 		if err != nil {
 			return err
 		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		validType := info.IsDir()
+		validType := mode.IsDir()
 		if current == path && !directory {
-			validType = info.Mode().IsRegular()
+			validType = mode.IsRegular()
 		}
-		if !ok || !validType || stat.Uid != 0 || info.Mode().Perm()&0022 != 0 {
+		if !validType || uid != 0 || mode.Perm()&0022 != 0 {
 			return errors.New("configuration and its parent directories must be root-owned, non-symlink and not group/world writable")
 		}
 		if current == filepath.Dir(current) {

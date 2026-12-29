@@ -882,32 +882,15 @@ func (s *state) lanes() int {
 	return lanes
 }
 
-// rootConfig is hostguard.RootConfig through doctor's probe: path (clean and
-// absolute) is a regular file and each of its ancestors a directory, every
-// one root-owned, no symlink, and not group- or world-writable.
+// rootConfig is hostguard.RootConfig through doctor's probe.
 func (s *state) rootConfig(path string) error {
-	parent := func(p string) string {
-		if i := strings.LastIndexByte(p, '/'); i > 0 {
-			return p[:i]
+	return hostguard.ProtectedPathWith(path, false, func(path string) (fs.FileMode, uint32, error) {
+		info, err := s.p.Lstat(path)
+		if err == nil && !info.Exists {
+			err = fs.ErrNotExist
 		}
-		return "/"
-	}
-	for current := path; ; current = parent(current) {
-		info, err := s.p.Lstat(current)
-		if err != nil {
-			return err
-		}
-		validType := info.Mode.IsDir()
-		if current == path {
-			validType = info.Mode.IsRegular()
-		}
-		if !info.Exists || !validType || info.UID != 0 || info.Mode.Perm()&0o022 != 0 {
-			return errors.New("configuration and its parent directories must be root-owned, non-symlink and not group/world writable")
-		}
-		if current == "/" {
-			return nil
-		}
-	}
+		return info.Mode, info.UID, err
+	})
 }
 
 // controllerProgram checks org.macserve.controller's ProgramArguments: it

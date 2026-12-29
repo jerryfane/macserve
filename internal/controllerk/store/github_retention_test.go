@@ -124,6 +124,44 @@ func TestGitHubRetirementPreservesActiveJobsAndPublisherLease(t *testing.T) {
 	}
 }
 
+// An obsolete run blocked after its queued check was published, but before
+// the block was, keeps that publication until it was tried (#137).
+func TestGitHubRetirementPublishesABlockOverAQueuedCheck(t *testing.T) {
+	ctx := context.Background()
+	s, _ := githubStore(t)
+	run := githubFixture().Run
+	run.Shard = "ipad"
+	if err := s.AwaitGitHub(ctx, run, "producer", 1, testNow); err != nil {
+		t.Fatal(err)
+	}
+	publication, err := s.NextGitHubPublication(ctx, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishGitHubPublication(ctx, publication, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.BlockGitHub(ctx, run, "refused", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MaintainGitHub(ctx, 123, nil, testNow); err != nil {
+		t.Fatal(err)
+	}
+	publication, err = s.NextGitHubPublication(ctx, testNow)
+	if err != nil || publication.Run.CheckID != 71 || publication.Run.Blocked != "refused" {
+		t.Fatalf("block of a queued check was not published: %+v %v", publication, err)
+	}
+	if err = s.FinishGitHubPublication(ctx, publication, 71, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MaintainGitHub(ctx, 123, nil, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := s.GitHubRuns(ctx, 123); err != nil || len(runs) != 0 {
+		t.Fatalf("obsolete run survived its last publication: %+v %v", runs, err)
+	}
+}
+
 func TestGitHubBlockedRetirementWaitsForPublisherLease(t *testing.T) {
 	ctx := context.Background()
 	s, _ := githubStore(t)
