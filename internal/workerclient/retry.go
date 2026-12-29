@@ -68,9 +68,10 @@ func (l *leaseClock) expiry() time.Time {
 // transient reports whether a failed controller request may succeed when
 // sent again: the controller was slow or unreachable, or answered 5xx or
 // 429. Another answer (410 lease gone, 409, 413 log limit, ...), a peer
-// identity mismatch, a redirect or a malformed reply is final.
+// identity mismatch, a redirect, a malformed reply or a failure of the
+// uploaded file is final.
 func transient(err error) bool {
-	if errors.Is(err, ErrPeerIdentity) || errors.Is(err, errRedirect) {
+	if errors.Is(err, ErrPeerIdentity) || errors.Is(err, errRedirect) || errors.Is(err, errArtifactFile) {
 		return false
 	}
 	var status *HTTPError

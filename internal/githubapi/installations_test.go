@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -99,6 +100,40 @@ func TestInstallationSelectedByOwnerAndRepositoryIDLearned(t *testing.T) {
 	}
 	if _, err := c.SourceToken(context.Background(), "someone-else/app"); err == nil || !strings.Contains(err.Error(), "not approved") {
 		t.Fatalf("unapproved owner minted a token: %v", err)
+	}
+}
+
+// An owner-approved repository keeps the ID learned first: a later token reply
+// naming another one is refused.
+func TestLearnedRepositoryIDMustNotChange(t *testing.T) {
+	const repo = "themartianapp/new-app"
+	var id, hours atomic.Int64
+	id.Store(56)
+	now := func() time.Time { return testTime.Add(time.Duration(hours.Load()) * time.Hour) }
+	s, mints, mu := orgServer(t, func(string, map[string]any) map[string]any {
+		return map[string]any{"token": "tok", "expires_at": now().Add(time.Hour), "repositories": []any{map[string]any{"id": id.Load(), "full_name": repo, "owner": map[string]any{"login": "themartianapp"}}}}
+	}, func(string) Repository {
+		return Repository{ID: id.Load(), FullName: repo, Owner: RepositoryOwner{Login: "themartianapp"}}
+	})
+	c, err := NewApp(AppOptions{AppID: 12, Installations: map[string]int64{"themartianapp": 111}, PrivateKey: orgKey(t), Owners: []string{"themartianapp"}, HTTP: HTTPOptions{BaseURL: s.URL, Client: s.Client(), Now: now}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SourceToken(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+	id.Store(57)
+	hours.Store(2) // the first token expired
+	if _, err := c.SourceToken(context.Background(), repo); err == nil || !strings.Contains(err.Error(), "repository ID changed") {
+		t.Fatalf("changed repository ID accepted: %v", err)
+	}
+	if learned, known := c.RepositoryID(repo); !known || learned != 56 {
+		t.Fatalf("learned repository ID %d %v, want 56", learned, known)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*mints) != 2 {
+		t.Fatalf("%d token mints, want 2", len(*mints))
 	}
 }
 

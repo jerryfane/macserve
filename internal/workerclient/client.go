@@ -3,6 +3,7 @@ package workerclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -189,6 +190,41 @@ type Client struct {
 var ErrPeerIdentity = errors.New("controller Unix peer UID mismatch")
 
 var errRedirect = errors.New("worker redirects are forbidden")
+
+// errArtifactFile marks a failure of the exported artifact's own file.
+var errArtifactFile = errors.New("artifact file cannot be uploaded")
+
+// artifactBody reads the left bytes of an artifact for a request and keeps the
+// failure of its file, which net/http reports like a lost connection. The
+// transport may still read the body after the request returned.
+type artifactBody struct {
+	r    io.Reader
+	left int64
+
+	mu  sync.Mutex
+	err error
+}
+
+func (b *artifactBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.left -= int64(n)
+	if err == io.EOF && b.left > 0 {
+		err = errors.New("it became shorter")
+	}
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("%w: %w", errArtifactFile, err)
+		b.mu.Lock()
+		b.err = err
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *artifactBody) failure() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
+}
 
 // HTTPError is a non-2xx controller reply to Method Path (the socket URL
 // path; no query, headers or body).
@@ -1125,9 +1161,11 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 	return c.ackPending(saved)
 }
 
-// upload sends one artifact, whose bytes f holds, from its start.
+// upload sends one artifact, whose bytes f holds, from its start. A failure of
+// the file itself is an errArtifactFile, however the request ended.
 func (c *Client) upload(ctx context.Context, saved pending, artifact evidence.Artifact, f io.ReaderAt) error {
-	req, err := c.request(ctx, http.MethodPut, "/jobs/"+saved.Lease.Job.ID+"/artifacts/"+artifact.ID, saved.Epoch, saved.Lease.Token, io.NewSectionReader(f, 0, artifact.SizeBytes))
+	body := &artifactBody{r: io.NewSectionReader(f, 0, artifact.SizeBytes), left: artifact.SizeBytes}
+	req, err := c.request(ctx, http.MethodPut, "/jobs/"+saved.Lease.Job.ID+"/artifacts/"+artifact.ID, saved.Epoch, saved.Lease.Token, body)
 	if err != nil {
 		return err
 	}
@@ -1146,11 +1184,11 @@ func (c *Client) upload(ctx context.Context, saved pending, artifact evidence.Ar
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return cmp.Or(body.failure(), err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return statusError(resp)
+		return cmp.Or[error](body.failure(), statusError(resp))
 	}
 	return nil
 }
