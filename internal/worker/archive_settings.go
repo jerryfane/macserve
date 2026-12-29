@@ -748,9 +748,18 @@ func unexpandable(format string, args ...any) error {
 // writing it. Unlike Xcode, which expands an undefined setting to nothing,
 // it refuses one, and it refuses operators ($(NAME:op)), nested references,
 // a value that itself holds '$', and any other '$' (unexpandableReference):
-// the result holds no '$' but in a team prefix macro.
+// the result holds no '$' but in a team prefix macro. After a reference whose
+// end is certain it still charges the rest of s, so known pieces past the
+// budget are that error wherever the reference stands; the first
+// unexpandableReference is returned otherwise.
 func expandBuildSettings(s string, lookup func(string) (string, bool), budget *expansionBudget) (string, error) {
 	var out strings.Builder
+	var unresolved error
+	refuse := func(format string, args ...any) {
+		if unresolved == nil {
+			unresolved = unexpandable(format, args...)
+		}
+	}
 	write := func(piece string) error {
 		if err := budget.spend(jsonStringLen(piece)); err != nil {
 			return err
@@ -763,6 +772,9 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 		if i < 0 {
 			if err := write(rest); err != nil {
 				return "", err
+			}
+			if unresolved != nil {
+				return "", unresolved
 			}
 			return out.String(), nil
 		}
@@ -777,16 +789,22 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 		case strings.HasPrefix(rest, "{"):
 			closing = '}'
 		default:
-			return "", unexpandable("unsupported '$' in %q", clip(s, 64))
+			refuse("unsupported '$' in %q", clip(s, 64))
+			return "", unresolved
 		}
 		end := strings.IndexByte(rest, closing)
 		if end < 0 {
-			return "", unexpandable("unterminated build setting reference in %q", clip(s, 64))
+			refuse("unterminated build setting reference in %q", clip(s, 64))
+			return "", unresolved
 		}
 		name := rest[1:end]
 		rest = rest[end+1:]
 		if !buildSettingName.MatchString(name) {
-			return "", unexpandable("unsupported build setting reference in %q", clip(s, 64))
+			refuse("unsupported build setting reference in %q", clip(s, 64))
+			if strings.ContainsRune(name, '$') {
+				return "", unresolved // nested: where it ends is not certain
+			}
+			continue
 		}
 		if slices.Contains(teamPrefixMacros[:], name) {
 			if err := write("$(" + name + ")"); err != nil {
@@ -796,10 +814,12 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 		}
 		value, ok := lookup(name)
 		if !ok {
-			return "", unexpandable("build setting %s in %q is not defined", clip(name, 64), clip(s, 64))
+			refuse("build setting %s in %q is not defined", clip(name, 64), clip(s, 64))
+			continue
 		}
 		if strings.ContainsRune(value, '$') {
-			return "", unexpandable("build setting %s in %q is not expanded", clip(name, 64), clip(s, 64))
+			refuse("build setting %s in %q is not expanded", clip(name, 64), clip(s, 64))
+			continue
 		}
 		if err := write(value); err != nil {
 			return "", err

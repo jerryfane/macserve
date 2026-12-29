@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -1190,6 +1191,34 @@ func walkCheckout(dir, name string) (string, bool) {
 		return "", false
 	}
 	return rel, true
+}
+
+// #265: known pieces past the budget are refused on either side of a
+// reference the worker cannot expand; within it the first such reference is
+// reported, and one whose end is not certain ends the count.
+func TestExpandBuildSettingsChargesPastUnresolvedReference(t *testing.T) {
+	big := strings.Repeat("a", 60<<10)
+	lookup := func(name string) (string, bool) {
+		value, ok := map[string]string{"BIG": big, "RAW": "$(BIG)"}[name]
+		return value, ok
+	}
+	for s, want := range map[string]string{
+		"$(BIG)$(BIG)$(NOT_A_SETTING)": "exceed",
+		"$(NOT_A_SETTING)$(BIG)$(BIG)": "exceed",
+		"$(RAW)$(BIG)$(BIG)":           "exceed",
+		"$(BIG:lower)$(BIG)$(BIG)":     "exceed",
+		"$(NOT_A_SETTING)$(RAW)$(BIG)": "NOT_A_SETTING in",
+		"$(A$(B))$(BIG)$(BIG)":         "unsupported build setting reference",
+		"$x$(BIG)$(BIG)":               "unsupported '$'",
+	} {
+		expanded, err := expandBuildSettings(s, lookup, &expansionBudget{left: maxEntitlementsBytes})
+		if err == nil || expanded != "" || !strings.Contains(err.Error(), want) {
+			t.Errorf("expanding %q: %d bytes, %v; want an error with %q", s, len(expanded), err, want)
+		}
+		if reference := (*unexpandableReference)(nil); errors.As(err, &reference) == (want == "exceed") {
+			t.Errorf("expanding %q: wrong kind of error %T", s, err)
+		}
+	}
 }
 
 // The 64 KiB budget is exact: entitlements whose canonical JSON is

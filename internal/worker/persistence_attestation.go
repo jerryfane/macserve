@@ -141,6 +141,9 @@ func withAttestationLockContext(ctx context.Context, options Options, operation 
 // lock on the persistence attestation lock file. Concurrent hot admissions
 // share the lock instead of serializing behind each other's protected-path ACL
 // checks, while still blocking against any writer holding LOCK_EX (#280).
+// wait is the caller's whole bracket (hotInspectionShare), not the one second
+// of persistenceAttestationLockTimeout: a reader may wait out a writer for as
+// long as its bracket lasts.
 func withAttestationReadLockContext(ctx context.Context, options Options, wait time.Duration, operation func(*os.Root) error) error {
 	return withAttestationFileLockMode(ctx, options, persistenceAttestationFile+".lock", wait, true, operation)
 }
@@ -155,55 +158,61 @@ func withAttestationFileLock(ctx context.Context, options Options, name string, 
 }
 
 func withAttestationFileLockMode(ctx context.Context, options Options, name string, wait time.Duration, shared bool, operation func(*os.Root) error) error {
+	return withAttestationRoot(ctx, options, func(root *os.Root) error {
+		return withRootFileLock(ctx, root, name, 0, wait, shared, operation)
+	})
+}
+
+// withRootFileLock runs operation holding the lock file name in root, which
+// uid must own, shared or exclusively, after waiting at most wait for it.
+func withRootFileLock(ctx context.Context, root *os.Root, name string, uid uint32, wait time.Duration, shared bool, operation func(*os.Root) error) error {
 	lockMode := syscall.LOCK_EX | syscall.LOCK_NB
 	if shared {
 		lockMode = syscall.LOCK_SH | syscall.LOCK_NB
 	}
-	return withAttestationRoot(ctx, options, func(root *os.Root) error {
-		lock, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		info, err := lock.Stat()
-		if err != nil {
-			return err
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Nlink != 1 {
-			return errors.New("unprotected persistence attestation lock")
-		}
-		waitCtx, cancel := context.WithTimeout(ctx, wait)
-		defer cancel()
-		var retry *time.Ticker
-		for {
-			// A free lock is taken without waiting, whatever is left of wait.
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			err := syscall.Flock(int(lock.Fd()), lockMode)
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
-				return err
-			}
-			if retry == nil {
-				retry = time.NewTicker(10 * time.Millisecond)
-				defer retry.Stop()
-			}
-			select {
-			case <-waitCtx.Done():
-				return waitCtx.Err()
-			case <-retry.C:
-			}
-		}
-		defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	lock, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	info, err := lock.Stat()
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uid || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Nlink != 1 {
+		return errors.New("unprotected persistence attestation lock")
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	var retry *time.Ticker
+	for {
+		// A free lock is taken without waiting, whatever is left of wait.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return operation(root)
-	})
+		err := syscall.Flock(int(lock.Fd()), lockMode)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+		if retry == nil {
+			retry = time.NewTicker(10 * time.Millisecond)
+			defer retry.Stop()
+		}
+		select {
+		case <-waitCtx.Done():
+			return waitCtx.Err()
+		case <-retry.C:
+		}
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return operation(root)
 }
 
 func readAttestation(options Options) (persistenceAttestation, []byte, error) {
