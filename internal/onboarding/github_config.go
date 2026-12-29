@@ -162,8 +162,9 @@ func (f ConfigFile) Check() (controllerconfig.Config, error) {
 // controller.json.
 func (f ConfigFile) tempPrefix() string { return "." + filepath.Base(f.Path) + "." }
 
-// checkNoLeftover refuses while an interrupted run's new file is still
-// beside controller.json: qualification would record it as configuration.
+// checkNoLeftover refuses while the new file of an interrupted replacement is
+// still beside controller.json: qualification would record it as
+// configuration. Setup names its new files the same way.
 func (f ConfigFile) checkNoLeftover() error {
 	dir := filepath.Dir(f.Path)
 	entries, err := os.ReadDir(dir)
@@ -172,7 +173,7 @@ func (f ConfigFile) checkNoLeftover() error {
 	}
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), f.tempPrefix()) {
-			return fmt.Errorf("an interrupted connect-github left %s, which nothing uses: make sure no other connect-github is running, delete it and run connect-github again", filepath.Join(dir, entry.Name()))
+			return fmt.Errorf("an unfinished replacement of controller.json was left at %s, which nothing uses: make sure no connect-github, setup or upgrade is running, delete it and run connect-github again", filepath.Join(dir, entry.Name()))
 		}
 	}
 	return nil
@@ -207,7 +208,9 @@ var ErrConfigNotSynced = errors.New("the App is connected, but its configuration
 // and only if that succeeds does the new file atomically replace the old
 // one. If the replace fails, the key this call created is removed again,
 // so a failed run leaves neither. A qualification approved since Prepare
-// is refused. Every other field keeps its decoded value.
+// is refused, as a best effort: approve can still commit between that check
+// and the replace. Its anchor then no longer matches controller.json, so
+// activation-check refuses. Every other field keeps its decoded value.
 func (f ConfigFile) WriteGitHub(e Enrollment, key KeyTarget, pem []byte) error {
 	c, info, err := f.open()
 	if err != nil {
