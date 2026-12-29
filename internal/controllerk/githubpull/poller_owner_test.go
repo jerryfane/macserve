@@ -60,6 +60,7 @@ type orgGitHub struct {
 	published []int
 	noChecks  string // full name whose check creation is refused with 403
 	loseReply bool   // check creations are stored but answered with 502
+	listLags  bool   // check lists show no check, reads by ID do
 	listFails string // full name whose next pull request list fails with 502
 	listLimit string // full name whose next pull request list is refused for two minutes
 	// onRequest, set before the first poll, sees each request's path before it
@@ -192,7 +193,7 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		sha := strings.TrimSuffix(strings.TrimPrefix(rest, "commits/"), "/check-runs")
 		runs := make([]any, 0)
 		for _, c := range g.checks {
-			if c.HeadSHA == sha {
+			if c.HeadSHA == sha && !g.listLags {
 				runs = append(runs, checkJSON(c))
 			}
 		}

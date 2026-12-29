@@ -116,6 +116,42 @@ func TestOwnerPullModeRerunsServiceCancelledHeadOnSameCheck(t *testing.T) {
 	}
 }
 
+// #392: a check list that does not show the run's recorded check yet does not
+// make a new attempt create a second check of the same name: the recorded one
+// is read by its ID and updated.
+func TestRerunReusesRecordedCheckMissingFromList(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	f.pull(app, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
+	f.poll(t)
+	runs := f.active(t, 501)
+	if len(runs) != 1 || runs[0].CheckID == 0 {
+		t.Fatalf("runs = %+v", runs)
+	}
+	first := runs[0]
+	f.remote.mu.Lock()
+	f.remote.listLags = true
+	f.remote.mu.Unlock()
+	if _, err := f.s.Cancel(context.Background(), first.JobID, "host not ready", model.CancelReason{Source: model.CancelHostReadiness, Blockers: []string{"disk"}}, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	f.poll(t)
+	runs = f.active(t, 501)
+	if len(runs) != 1 || runs[0].JobID == first.JobID || runs[0].CheckID != first.CheckID {
+		t.Fatalf("rerun not on the recorded check: %+v (first %+v)", runs, first)
+	}
+	f.remote.mu.Lock()
+	defer f.remote.mu.Unlock()
+	if check := f.remote.checks[first.CheckID]; len(f.remote.checks) != 1 || check.ExternalID != runs[0].JobID || check.Status != "queued" {
+		t.Fatalf("check = %+v (%d checks), want the recorded one updated", check, len(f.remote.checks))
+	}
+}
+
 // #237 redesign: a failed attempt with infra_retry=runner_launch_refused gets
 // one automatic rerun in pull mode without any special publication state.
 // Because each poll cycle runs ensure before publish, an eligible hinted
