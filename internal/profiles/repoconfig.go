@@ -219,13 +219,17 @@ func scriptOnly(c model.RepoConfig) bool {
 	return c.Project == "" && c.Workspace == "" && c.Scheme == ""
 }
 
+// prebuilds reports whether the shard gets the template's Debug build first,
+// which an absent prebuild means too.
+func prebuilds(s model.ScriptShard) bool { return s.Prebuild == nil || *s.Prebuild }
+
 // needsNoXcode reports whether nothing in the file needs a project or scheme.
 func needsNoXcode(c model.RepoConfig) bool {
 	if c.Script == nil || c.UITest != nil || c.UnitTest != nil || c.Flutter != nil || c.XcodeGen || c.ResolvePackages {
 		return false
 	}
 	for _, script := range c.Script.Shards {
-		if script.Prebuild == nil || *script.Prebuild {
+		if prebuilds(script) {
 			return false
 		}
 	}
@@ -503,7 +507,7 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		if script.Run == "" {
 			return model.Profile{}, repoConfigError("script.shards has no shard %q", snapshot.Shard)
 		}
-		if script.Prebuild == nil || *script.Prebuild {
+		if prebuilds(script) {
 			p.Prepare = append(p.Prepare, xcodebuild("-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "build"))
 		}
 		p.Run = model.Command{Executable: "/bin/bash", Args: []string{ScriptCheckoutPrefix + path.Join(c.WorkDir, script.Run)}}

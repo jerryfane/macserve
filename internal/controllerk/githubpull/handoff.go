@@ -48,7 +48,7 @@ func (p *Poller) wait(ctx context.Context, delay time.Duration) error {
 // The caller holds mu.
 func (p *Poller) handoff(ctx context.Context, observed map[string]bool) error {
 	p.handedOffAt = p.options.Now()
-	if p.handedOffAt.Before(p.handoffAfter) {
+	if _, until, _ := p.options.Client.RateLimit(); p.handedOffAt.Before(until) {
 		return nil
 	}
 	waiting, err := p.options.Store.GitHubHandoffs(ctx)
@@ -71,8 +71,7 @@ func (p *Poller) handoff(ctx context.Context, observed map[string]bool) error {
 		}
 		if err := p.pollRepository(ctx, policy, observed); err != nil {
 			failures = append(failures, inRepository(policy.Repository, err)...)
-			if limit := longestLimit(leaves(err)); limit != nil {
-				p.handoffAfter = p.options.Now().Add(limit.RetryAfter)
+			if rateLimited(err) {
 				break
 			}
 		}

@@ -861,12 +861,16 @@ func TestServiceEndedAttemptLateInThePassIsNotPublishedBeforeItsRerun(t *testing
 	// #351: the first pass after it cannot read the repository.
 	for _, stopped := range []time.Duration{0, 11 * time.Minute} {
 		for _, fails := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%v fails=%v", stopped, fails), func(t *testing.T) { serviceEndedLateInThePass(t, stopped, fails) })
+			t.Run(fmt.Sprintf("%v fails=%v", stopped, fails), func(t *testing.T) {
+				serviceEndedLateInThePass(t, stopped, 2*time.Second, fails)
+			})
 		}
 	}
+	// That first pass can itself take longer than the wait: 40 lists of 16 s.
+	t.Run("slow first pass", func(t *testing.T) { serviceEndedLateInThePass(t, 11*time.Minute, 16*time.Second, true) })
 }
 
-func serviceEndedLateInThePass(t *testing.T, stopped time.Duration, fails bool) {
+func serviceEndedLateInThePass(t *testing.T, stopped, listTook time.Duration, fails bool) {
 	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +893,7 @@ func serviceEndedLateInThePass(t *testing.T, stopped time.Duration, fails bool) 
 		t.Fatal(err)
 	}
 	f.advance(stopped)
-	f.remote.listTook = 2 * time.Second
+	f.remote.listTook = listTook
 	if stopped > 0 {
 		if f.p, err = New(f.options); err != nil {
 			t.Fatal(err)

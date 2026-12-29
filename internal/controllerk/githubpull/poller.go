@@ -80,14 +80,12 @@ type Poller struct {
 	idle map[int64]time.Time
 	// When publish last ended (see publishInterval).
 	published time.Time
-	// When the first Poll began (see publish).
-	started time.Time
+	// When the first Poll ended its walk over the repositories (see publish).
+	walked time.Time
 	// When handoff last looked, and the build job (by run key) of each run it
-	// found waiting then. After a rate limit it does not look again before
-	// handoffAfter.
-	handedOffAt  time.Time
-	handedOff    map[string]string
-	handoffAfter time.Time
+	// found waiting then.
+	handedOffAt time.Time
+	handedOff   map[string]string
 
 	statusMu sync.Mutex // never held during a poll
 	status   PollStatus
@@ -345,7 +343,7 @@ func (p *Poller) Run(ctx context.Context) error {
 // cycle polls once, records the cycle for Status and returns the wait until
 // the next one: the poll interval, or longer when GitHub asked for it.
 func (p *Poller) cycle(ctx context.Context) time.Duration {
-	started := p.options.Now()
+	started := p.options.Now().UTC()
 	p.statusMu.Lock()
 	p.status.RunningSince = &started
 	p.statusMu.Unlock()
@@ -357,7 +355,7 @@ func (p *Poller) cycle(ctx context.Context) time.Duration {
 	for _, failure := range failures {
 		log.Printf("GitHub poll: %v", failure)
 	}
-	ended, delay := p.options.Now(), p.options.PollInterval
+	ended, delay := p.options.Now().UTC(), p.options.PollInterval
 	last := &PollCycle{StartedAt: started, EndedAt: ended, Failures: len(failures), WaitReason: WaitPollInterval}
 	limit := longestLimit(failures)
 	if limit != nil && limit.RetryAfter > delay {
@@ -368,7 +366,8 @@ func (p *Poller) cycle(ctx context.Context) time.Duration {
 	defer p.statusMu.Unlock()
 	p.status.RunningSince, p.status.Last = nil, last
 	if limit != nil {
-		p.status.LastRateLimit = &RateLimit{At: ended, HTTPStatus: limit.Status, RetryAt: ended.Add(limit.RetryAfter)}
+		at, until, status := p.options.Client.RateLimit()
+		p.status.LastRateLimit = &RateLimit{At: at.UTC(), HTTPStatus: status, RetryAt: until.UTC()}
 	}
 	return delay
 }
@@ -427,9 +426,6 @@ func atHead(pull githubapi.PullRequest, entry githubwire.MatrixEntry, err error)
 func (p *Poller) Poll(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.started.IsZero() {
-		p.started = p.options.Now()
-	}
 	var failures []error
 	// Heads whose parsed .macserve.json this cycle used (key: repository ID,
 	// SHA); pollOwners drops the others from the cache.
@@ -440,6 +436,9 @@ func (p *Poller) Poll(ctx context.Context) error {
 		}
 	}
 	failures = append(failures, p.pollOwners(ctx, observed)...)
+	if p.walked.IsZero() {
+		p.walked = p.options.Now()
+	}
 	if err := p.heal(ctx); err != nil {
 		failures = append(failures, err)
 	}
@@ -516,7 +515,7 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 			}
 		}
 		if p.options.Now().Sub(p.published) >= publishInterval {
-			if err := p.publishNext(ctx, p.options.Store.NextGitHubPublicationInPass); err != nil {
+			if err := p.publishNext(ctx, p.options.Store.NextGitHubPublicationHoldingReruns); err != nil {
 				failures = append(failures, err)
 				if rateLimited(err) {
 					return failures
