@@ -460,6 +460,25 @@ func (e *Engine) verifyIPA(ctx context.Context, work, ipaPath string, ipaSize in
 	return nil
 }
 
+// ClearWork removes the work directories, with their private archive copies,
+// of signings whose process was killed before its own cleanup. Call it only
+// before serving: a running signing uses its directory.
+func (e *Engine) ClearWork() error {
+	base := filepath.Join(e.options.Config.StateDir, "work")
+	entries, err := os.ReadDir(base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, entry := range entries {
+		failures = append(failures, os.RemoveAll(filepath.Join(base, entry.Name())))
+	}
+	return errors.Join(failures...)
+}
+
 func (e *Engine) workDir(jobID string) (string, error) {
 	var random [8]byte
 	if _, err := rand.Read(random[:]); err != nil {
