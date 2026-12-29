@@ -647,8 +647,12 @@ func (p *Poller) recipe(policy githubwire.Policy, id string) (model.Profile, boo
 	return profiles.TemplateSnapshot(template, policy.Repository), true
 }
 
+// refusedHead is the check text of a head the repository policy refuses.
+const refusedHead = "PR head does not satisfy repository admission policy"
+
 // headConfig is what a head's .macserve.json says: config is nil when the
-// file is missing or invalid, and problem says why an existing file is invalid.
+// file is missing or invalid, and problem is the check text that says why an
+// existing file is invalid.
 type headConfig struct {
 	config  *model.RepoConfig
 	problem string
@@ -666,19 +670,19 @@ func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha s
 	config, cached := p.configs[key]
 	if !cached {
 		data, found, err := p.options.Client.RegularFile(ctx, policy.Repository, sha, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
-		if err != nil {
+		invalid := errors.Is(err, githubapi.ErrNotRegularFile) || errors.Is(err, githubapi.ErrFileTooLarge)
+		if err != nil && !invalid {
 			return headConfig{}, err
 		}
 		if found {
-			if parsed, err := profiles.ParseRepoConfig(data); err == nil {
+			var parsed model.RepoConfig
+			if parsed, err = profiles.ParseRepoConfig(data); err == nil {
 				config.config = &parsed
-			} else {
-				problem := err.Error()
-				if len(problem) > maxConfigProblem {
-					problem = problem[:maxConfigProblem] + "…"
-				}
-				config.problem = strings.ToValidUTF8(problem, "")
 			}
+		}
+		if err != nil {
+			problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
+			config.problem = "PR head's .macserve.json is invalid: " + store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxConfigProblem)
 		}
 		p.configs[key] = config
 	}
@@ -702,7 +706,7 @@ func (p *Poller) selectProfile(ctx context.Context, policy githubwire.Policy, sh
 			continue
 		}
 		if head.config == nil {
-			return id, "PR head's .macserve.json is invalid: " + head.problem, nil
+			return id, head.problem, nil
 		}
 		if _, err := profiles.Derive(snapshot, *head.config); err == nil {
 			return id, "", nil
@@ -1055,11 +1059,27 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 					continue
 				}
 			}
-			currentKeys[input.Run.Key] = allowed
+			if !allowed && run.Shard != "" && policy.HoldsBack(run.Tier, pull.Draft, pull.Labels) {
+				// A draft gets no check of a held-back entry, so no refusal
+				// either: it would outlive a retarget to an allowed base. A run
+				// the head already has is still blocked.
+				if _, err = p.options.Store.GitHubRun(ctx, input.Run.Key); errors.Is(err, store.ErrNotFound) {
+					continue
+				} else if err != nil {
+					return atHead(pull, run, err)
+				}
+			}
+			problem := refusedHead
 			if allowed {
+				if problem, err = p.templateProblem(ctx, policy, input, observed); err != nil {
+					return atHead(pull, run, err)
+				}
+			}
+			currentKeys[input.Run.Key] = problem == ""
+			if problem == "" {
 				_, err = p.options.Store.AdmitGitHub(ctx, input, now)
 			} else {
-				err = p.options.Store.BlockGitHub(ctx, input.Run, "PR head does not satisfy repository admission policy", now)
+				err = p.options.Store.BlockGitHub(ctx, input.Run, problem, now)
 			}
 			if err != nil {
 				failures = append(failures, atHead(pull, run, err))
@@ -1116,7 +1136,7 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 		return 0
 	})
 	for _, comment := range comments {
-		if err = p.acceptComment(ctx, policy, comment, now); err != nil {
+		if err = p.acceptComment(ctx, policy, comment, observed, now); err != nil {
 			var lookup *commentLookupError
 			if errors.As(err, &lookup) {
 				// Skip even transient lookup failures: one bad issue/PR must not
@@ -1230,7 +1250,9 @@ type heldEntry struct {
 // is skipped at once (it needs no job), and any other run the head already has
 // stays current, except a skipped one that is no longer skipped (its base
 // changed): its neutral check would pass branch protection, so it is blocked
-// until a trigger admits it. A failed comparison says nothing about the files:
+// until a trigger admits it. A run refused before the head became eligible
+// stays blocked, but says that the draft holds it back. A failed comparison
+// says nothing about the files:
 // it changes no run and is asked again next cycle.
 func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []heldEntry, observed, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failures []error, err error) {
 	unskipped, unknown := make(map[string]bool), make(map[string]bool)
@@ -1279,6 +1301,13 @@ func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []
 		if existing.Skipped != "" && unskipped[key] {
 			currentKeys[key] = false
 			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "The changed files no longer allow skipping this check, and it does not run while the pull request is a draft.", now); err != nil {
+				failures = append(failures, atHead(h.pull, h.entry, err))
+			}
+			continue
+		}
+		if existing.Blocked == refusedHead {
+			currentKeys[key] = false
+			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "This check does not run while the pull request is a draft.", now); err != nil {
 				failures = append(failures, atHead(h.pull, h.entry, err))
 			}
 			continue
@@ -1514,13 +1543,24 @@ func scopeSummary(paths githubwire.SkipPaths, field string, files []githubapi.Ch
 	return fmt.Sprintf("Not run: all %d changed files match %s (%s). No job ran, so this check is not test evidence.", len(files), field, strings.Join(matched, ", "))
 }
 
+// templateProblem is the check text of a run that is not a matrix entry's when
+// its recipe is a template and the head's .macserve.json is invalid, else "".
+func (p *Poller) templateProblem(ctx context.Context, policy githubwire.Policy, input store.GitHubAdmission, observed map[string]bool) (string, error) {
+	if input.Admission.Profile.Template == nil {
+		return "", nil
+	}
+	head, err := p.repoConfig(ctx, policy, input.Run.SHA, observed)
+	return head.problem, err
+}
+
 // shardProblem is why a matrix entry's admitted snapshot cannot run at a head
-// whose parsed .macserve.json is config (nil: missing or invalid), "" when the
-// worker derives its recipe. profiles.Derive, which the worker repeats, is
-// the one authority on which shards a file declares.
+// whose .macserve.json is head (problem set: invalid; no config and no
+// problem: missing), "" when the worker derives its recipe. profiles.Derive,
+// which the worker repeats, is the one authority on which shards a file
+// declares.
 func shardProblem(head headConfig, snapshot model.Profile) string {
 	if head.problem != "" {
-		return fmt.Sprintf("PR head's .macserve.json is invalid, so template %s cannot run shard %q: %s", snapshot.ID, snapshot.Shard, head.problem)
+		return head.problem
 	}
 	if head.config == nil {
 		return fmt.Sprintf("PR head has no .macserve.json, so template %s cannot run shard %q", snapshot.ID, snapshot.Shard)
@@ -1531,7 +1571,7 @@ func shardProblem(head headConfig, snapshot model.Profile) string {
 	return ""
 }
 
-func (p *Poller) acceptComment(ctx context.Context, policy githubwire.Policy, comment githubapi.Comment, now time.Time) error {
+func (p *Poller) acceptComment(ctx context.Context, policy githubwire.Policy, comment githubapi.Comment, observed map[string]bool, now time.Time) error {
 	if policy.ActionsBotID == 0 || comment.AuthorID != policy.ActionsBotID || comment.AppID != 0 && (policy.ActionsAppID == 0 || comment.AppID != policy.ActionsAppID) || comment.ID <= 0 || comment.PullRequest <= 0 || comment.CreatedAt.IsZero() || !comment.CreatedAt.Equal(comment.UpdatedAt) {
 		return nil
 	}
@@ -1552,6 +1592,11 @@ func (p *Poller) acceptComment(ctx context.Context, policy githubwire.Policy, co
 	input, err := p.admission(policy, pull, request.Profile, "", nil)
 	if err != nil {
 		return err
+	}
+	if problem, err := p.templateProblem(ctx, policy, input, observed); err != nil {
+		return err
+	} else if problem != "" {
+		return ErrIneligible
 	}
 	digest := sha256.Sum256([]byte(comment.Body))
 	input.Mode = request.Mode

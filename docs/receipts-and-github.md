@@ -252,7 +252,7 @@ need an explicit release scope entry.
 Who can trigger a build: only a pull request opened by a listed `author_ids` account from a branch of the same
 repository (head repository ID equals base repository ID) into an allowed base. Fork pull requests, other authors
 and other bases never execute and, for owner policies, get no run and no check at all (repository-form policies
-keep their `action_required` rejection check). An eligible head of an owner policy whose `.macserve.json` exists but
+keep their `action_required` rejection check, except for matrix entries held back from a draft). An eligible head of an owner policy whose `.macserve.json` exists but
 is invalid gets no job and one `action_required` check, under the first of the policy's `profiles` the repository may
 use, whose summary says what is wrong with the file. Anyone who can push to an allowed author's head branch can change
 what runs, so every writer of every repository the installation lists must be trusted; limit the installation to
@@ -301,8 +301,9 @@ Checks: a matrix entry publishes `mac-evidence/<profile>/<shard>` (for example
 in branch protection, from the configured App. Before admitting an entry the controller reads the head's root
 `.macserve.json` and requires the entry's shard in the section of the template's kind (`ui_test.shards`,
 `unit_test.shards` or `script.shards`) and a recipe the worker can derive from it; a head that lacks it gets an
-`action_required` check for that entry and no job, never success; if the file is invalid, the check's summary says
-what is wrong with it. Fork, author and base rules, supersession (a new
+`action_required` check for that entry and no job, never success. If the file is invalid, too large or not a regular
+file, every template check of the head, a build template's included, is `action_required` without a job, and its
+summary says what is wrong with the file. Fork, author and base rules, supersession (a new
 head cancels every unfinished job of the old head, matrix jobs included), automatic reruns of service-ended
 attempts and the owner rerun API apply per entry. `/mac-evidence` comments cannot name a matrix template: their
 grammar has no shard.
@@ -325,7 +326,8 @@ unfinished job and admits the entry afresh, while entries without it keep their 
 draft: a draft head admits only the policy's other profiles and publishes no matrix check, except for entries that
 `matrix_skip_paths` or their own `skip_paths` skip: those need no job, so their `neutral` check is published on
 the draft too and is there when the pull request becomes ready. If the draft's base changes so that an entry is no
-longer skipped, its check turns `action_required` until the entry runs. A failed comparison changes none of a
+longer skipped, its check turns `action_required` until the entry runs. A draft into a base that is not allowed gets no
+rejection check for a held-back entry either. A failed comparison changes none of a
 draft's checks and is asked again on the next poll, and a draft never changes a run it shares with a pull request that is not held back. Marking it ready for
 review admits the matrix for the current head on the next poll. Converting it back to a draft cancels nothing:
 matrix runs the head already has stay current and finish, and no new matrix attempt starts while it is a draft,

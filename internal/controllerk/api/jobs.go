@@ -209,7 +209,7 @@ func (h *handler) job(w http.ResponseWriter, r *http.Request, p controllerconfig
 		if err != nil {
 			result = "error=" + err.Error()
 		}
-		log.Printf("controller client cancel: job=%s principal=%q remote=%s ua=%q xff=%q forwarded=%q keyring=%q reason=%q request_id=%s result=%q", id, p.ID, via.remote, via.userAgent, via.forwardedFor, via.forwarded, via.keyring, boundUTF8(body.Reason, store.MaxCancelDetailBytes), w.Header().Get("X-Request-ID"), result)
+		log.Printf("controller client cancel: job=%s principal=%q remote=%s ua=%q xff=%q forwarded=%q keyring=%q reason=%q request_id=%s result=%q", id, p.ID, via.remote, via.userAgent, via.forwardedFor, via.forwarded, via.keyring, store.BoundUTF8(body.Reason, store.MaxCancelDetailBytes), w.Header().Get("X-Request-ID"), result)
 		if err != nil {
 			writeError(w, err)
 			return

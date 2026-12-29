@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -142,9 +143,16 @@ func (c *Client) listingToken(ctx context.Context, installation int64) (string, 
 	return reply.Token, nil
 }
 
+// ErrNotRegularFile and ErrFileTooLarge are RegularFile's refusals of a path
+// that exists but is no file a job reads.
+var (
+	ErrNotRegularFile = errors.New("must be a regular file, not a symlink, directory or submodule")
+	ErrFileTooLarge   = errors.New("file is too large")
+)
+
 // RegularFile returns the bytes of the root file name at commit sha of repo.
-// found is false when the path is absent, is not a regular file (a symlink,
-// directory or submodule) or exceeds max bytes: none is a file a job reads.
+// found is false when the path is absent. A symlink, directory or submodule is
+// ErrNotRegularFile and a file over max bytes ErrFileTooLarge.
 func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max int) (data []byte, found bool, err error) {
 	if c.appID == 0 {
 		return nil, false, errors.New("repository file reads require a GitHub App")
@@ -169,7 +177,7 @@ func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max in
 	}
 	// A directory answers with a JSON array.
 	if raw = bytes.TrimSpace(raw); len(raw) > 0 && raw[0] == '[' {
-		return nil, false, nil
+		return nil, false, ErrNotRegularFile
 	}
 	var file struct {
 		Type     string `json:"type"`
@@ -180,8 +188,11 @@ func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max in
 	if err = json.Unmarshal(raw, &file); err != nil {
 		return nil, false, errors.New("invalid GitHub repository file response")
 	}
-	if file.Type != "file" || file.Size < 0 || file.Size > max {
-		return nil, false, nil
+	if file.Type != "file" {
+		return nil, false, ErrNotRegularFile
+	}
+	if file.Size > max {
+		return nil, false, fmt.Errorf("%w: over %d bytes", ErrFileTooLarge, max)
 	}
 	if file.Encoding != "base64" {
 		return nil, false, errors.New("invalid GitHub repository file encoding")

@@ -62,19 +62,19 @@ func clientCancelProvenance(r *http.Request) cancelProvenance {
 // and forwarded when present, within store.MaxCancelDetailBytes: the reason is
 // cut, never the provenance.
 func (c cancelProvenance) detail(reason string) string {
-	suffix := "[via remote=" + boundUTF8(c.remote, provenanceRemoteBytes) + " ua=" + strconv.Quote(boundUTF8(c.userAgent, provenanceAgentBytes))
+	suffix := "[via remote=" + store.BoundUTF8(c.remote, provenanceRemoteBytes) + " ua=" + strconv.Quote(store.BoundUTF8(c.userAgent, provenanceAgentBytes))
 	if c.forwardedFor != "" {
-		suffix += " xff=" + strconv.Quote(boundUTF8(c.forwardedFor, provenanceForwardBytes))
+		suffix += " xff=" + strconv.Quote(store.BoundUTF8(c.forwardedFor, provenanceForwardBytes))
 	}
 	if c.forwarded != "" {
-		suffix += " forwarded=" + strconv.Quote(boundUTF8(c.forwarded, provenanceForwardBytes))
+		suffix += " forwarded=" + strconv.Quote(store.BoundUTF8(c.forwarded, provenanceForwardBytes))
 	}
 	suffix += "]"
 	if reason == "" {
 		return suffix
 	}
 	suffix = " " + suffix
-	return boundUTF8(reason, store.MaxCancelDetailBytes-len(suffix)) + suffix
+	return store.BoundUTF8(reason, store.MaxCancelDetailBytes-len(suffix)) + suffix
 }
 
 // sanitizeProvenance makes a caller-supplied value safe to log and quote: it
@@ -93,17 +93,5 @@ func sanitizeProvenance(value string, max int) string {
 		}
 		return r
 	}, value)
-	return boundUTF8(value, max)
-}
-
-// boundUTF8 cuts s to at most max bytes at a rune boundary.
-func boundUTF8(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	cut := max
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	return store.BoundUTF8(value, max)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/githubwire"
 	"github.com/jerryfane/macserve/internal/model"
+	"github.com/jerryfane/macserve/internal/profiles"
 )
 
 // The matrix fixture is herdrup's: three UI test shards on iPhone and iPad
@@ -272,18 +273,41 @@ func TestMatrixMissingShardRequiresAction(t *testing.T) {
 	}
 }
 
-// The checks of a head whose .macserve.json is invalid say what is wrong with
-// it (#160).
+// Every check of a head whose .macserve.json is invalid, too large or no
+// regular file says what is wrong with it, the build template's included, and
+// none starts a job, a requested one neither (#160, #400, #401).
 func TestMatrixInvalidConfigNamesTheError(t *testing.T) {
-	f := newMatrixFixture(t, matrixPolicy())
+	policy := matrixPolicy()
+	policy.ActionsBotID = ownerBot
+	f := newMatrixFixture(t, policy)
+	build := githubwire.CheckName(nativeBuild, "", "")
+	names := []string{build}
+	for _, entry := range policy.Matrix {
+		names = append(names, githubwire.CheckName(entry.Profile, entry.Tier, entry.Shard))
+	}
+	heads := map[string]string{headSHA('1'): "version must be 1", headSHA('2'): "too large", headSHA('3'): "must be a regular file"}
 	f.pull(matrixRepo, matrixPull(1, headSHA('1')), `{"version":2}`)
+	f.pull(matrixRepo, matrixPull(2, headSHA('2')), matrixConfig+strings.Repeat(" ", profiles.MaxRepoConfigBytes))
+	f.pull(matrixRepo, matrixPull(3, headSHA('3')), symlinkConfig)
+	f.remote.mu.Lock()
+	now := f.remote.now
+	f.remote.comments[matrixRepo] = append(f.remote.comments[matrixRepo], githubapi.Comment{ID: 1, Body: "/mac-evidence sha=" + headSHA('1') + " profile=" + nativeBuild + " request=actions:7:1 mode=ensure", AuthorID: ownerBot, PullRequest: 1, CreatedAt: now, UpdatedAt: now})
+	f.remote.mu.Unlock()
 	f.poll(t)
-	runs, checks := f.runsByCheck(t, headSHA('1')), f.checksOf(headSHA('1'))
-	for _, entry := range matrixPolicy().Matrix {
-		name := githubwire.CheckName(entry.Profile, entry.Tier, entry.Shard)
-		if check := checks[name]; runs[name].JobID != "" || check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, "version must be 1") {
-			t.Fatalf("%s: run %+v check %+v", name, runs[name], check)
+	f.poll(t)
+	for sha, want := range heads {
+		runs, checks := f.runsByCheck(t, sha), f.checksOf(sha)
+		for _, name := range names {
+			if check := checks[name]; runs[name].JobID != "" || check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, want) || strings.Count(check.Output.Summary, ".macserve.json") != 1 {
+				t.Errorf("%s: run %+v check %+v", name, runs[name], check)
+			}
 		}
+		if _, _, err := f.p.Rerun(context.Background(), matrixRepoID, matrixRepo, sha, nativeBuild, "", now); !errors.Is(err, ErrIneligible) {
+			t.Errorf("owner rerun of %s: %v", sha, err)
+		}
+	}
+	if runs := f.active(t, matrixRepoID); len(runs) != 0 {
+		t.Fatalf("invalid heads run: %+v", runs)
 	}
 }
 

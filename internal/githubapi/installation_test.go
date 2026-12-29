@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -142,8 +143,9 @@ func TestRegularFile(t *testing.T) {
 	if err != nil || !found || string(data) != string(content) {
 		t.Fatalf("file: %q %v %v", data, found, err)
 	}
-	for _, mode = range []string{"missing", "directory", "symlink", "large"} {
-		if data, found, err := c.RegularFile(context.Background(), "themartianapp/app", sha, ".macserve.json", 16384); err != nil || found {
+	for name, want := range map[string]error{"missing": nil, "directory": ErrNotRegularFile, "symlink": ErrNotRegularFile, "large": ErrFileTooLarge} {
+		mode = name
+		if data, found, err := c.RegularFile(context.Background(), "themartianapp/app", sha, ".macserve.json", 16384); !errors.Is(err, want) || found {
 			t.Fatalf("%s: %q %v %v", mode, data, found, err)
 		}
 	}

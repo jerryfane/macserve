@@ -153,6 +153,48 @@ func TestDraftPublishesSkippedFullTier(t *testing.T) {
 	}
 }
 
+// A draft into a refused base gets no refusal of a held-back entry, so no such
+// check is left when it is retargeted (#398); a ready pull request does.
+func TestDraftIntoRefusedBaseKeepsNoHeldBackRefusals(t *testing.T) {
+	f := newMatrixFixture(t, tieredPolicy())
+	pull := matrixPull(1, headSHA('1'))
+	pull.Draft, pull.BaseRef = true, "feature"
+	f.pull(matrixRepo, pull, tieredConfig)
+	f.poll(t)
+	build := "mac-evidence/org-build-v1"
+	base := sorted(build, fastSmoke)
+	checks := f.checksOf(headSHA('1'))
+	if !slices.Equal(checkNames(checks), base) || checks[build].Conclusion != "action_required" || checks[fastSmoke].Conclusion != "action_required" {
+		t.Fatalf("refused draft: %+v", checks)
+	}
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseRef = "main" })
+	f.poll(t)
+	f.poll(t)
+	checks = f.checksOf(headSHA('1'))
+	if runs := f.runsByCheck(t, headSHA('1')); !slices.Equal(checkNames(checks), base) || runs[build].JobID == "" || runs[fastSmoke].JobID == "" || checks[build].Conclusion != "" {
+		t.Fatalf("retargeted draft: checks %+v runs %+v", checks, runs)
+	}
+
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseRef, p.Draft = "feature", false })
+	f.poll(t)
+	f.poll(t)
+	checks = f.checksOf(headSHA('1'))
+	for _, name := range fullChecks {
+		if checks[name].Conclusion != "action_required" {
+			t.Errorf("ready into a refused base: %s is %+v", name, checks[name])
+		}
+	}
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseRef, p.Draft = "main", true })
+	f.poll(t)
+	f.poll(t)
+	checks = f.checksOf(headSHA('1'))
+	for _, name := range fullChecks {
+		if checks[name].Conclusion != "action_required" || !strings.Contains(checks[name].Output.Summary, "is a draft") {
+			t.Errorf("draft again into an allowed base: %s is %+v", name, checks[name])
+		}
+	}
+}
+
 // skipDraftFixture is a tiered matrix with skip paths and two base branches.
 func skipDraftFixture(t *testing.T) *ownerFixture {
 	t.Helper()
