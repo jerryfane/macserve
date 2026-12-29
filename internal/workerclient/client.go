@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jerryfane/macserve/internal/buildseal"
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/peercred"
 	"github.com/jerryfane/macserve/internal/protocol"
@@ -855,7 +856,7 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), protocol.DeliveryTimeout)
 	defer finalCancel()
 	var reply protocol.CompletionReply
-	if err := c.deliverRetrying(finalCtx, saved, &reply); err != nil {
+	if err := c.deliverReply(finalCtx, saved, &reply, c.resend); err != nil {
 		return false, err
 	}
 	if !result.CleanupOK {
@@ -1055,12 +1056,15 @@ func (c *Client) loadPending(name string) (pending, error) {
 
 // deliver sends saved's artifacts and completion, then acknowledges it.
 func (c *Client) deliver(ctx context.Context, saved pending) error {
-	return c.deliverReply(ctx, saved, nil)
+	return c.deliverReply(ctx, saved, nil, func(_ context.Context, _ string, request func() error) error { return request() })
 }
 
 // deliverReply is deliver whose non-nil reply receives the controller's
-// answer to the completion; a gone lease (410) leaves it unchanged.
-func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protocol.CompletionReply) error {
+// answer to the completion; a gone lease (410) leaves it unchanged, except
+// after a drain refusal sent before (below). send makes each controller
+// request, once or again (resend); the local file steps stay outside it, so
+// their failure is final.
+func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protocol.CompletionReply, send func(ctx context.Context, jobID string, request func() error) error) error {
 	jobID := saved.Lease.Job.ID
 	for _, artifact := range saved.Result.Artifacts {
 		if !safeID(artifact.ID) || artifact.SizeBytes < 0 {
@@ -1079,36 +1083,14 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 			f.Close()
 			return errors.New("artifact changed before upload")
 		}
-		req, err := c.request(ctx, http.MethodPut, "/jobs/"+jobID+"/artifacts/"+artifact.ID, saved.Epoch, saved.Lease.Token, f)
-		if err != nil {
-			f.Close()
-			return err
-		}
-		metadata, err := json.Marshal(artifact)
-		if err != nil {
-			f.Close()
-			return err
-		}
-		req.Header.Set(protocol.ArtifactHeader, base64.RawURLEncoding.EncodeToString(metadata))
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Content-Length", strconv.FormatInt(artifact.SizeBytes, 10))
-		req.ContentLength = artifact.SizeBytes
-		// A non-nil body with ContentLength == 0 means unknown length to
-		// net/http, which otherwise sends empty files as chunked uploads.
-		if artifact.SizeBytes == 0 {
-			req.Body = http.NoBody
-		}
-		resp, err := c.http.Do(req)
+		err = send(ctx, jobID, func() error { return c.upload(ctx, saved, artifact, f) })
 		f.Close()
-		if err != nil {
-			return err
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusGone {
+		var status *HTTPError
+		if errors.As(err, &status) && status.Status == http.StatusGone {
 			return c.ackPending(saved)
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return statusError(resp)
+		if err != nil {
+			return err
 		}
 	}
 	if saved.Seal == nil {
@@ -1125,11 +1107,52 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 	if reply != nil {
 		into = reply
 	}
-	status, err := c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, InfraRetry: saved.InfraRetry, PeakWorkspaceBytes: saved.PeakWorkspaceBytes}, into)
+	status, sent := 0, 0
+	err := send(ctx, jobID, func() (err error) {
+		sent++
+		status, err = c.json(ctx, http.MethodPost, "/jobs/"+jobID+"/complete", saved.Epoch, saved.Lease.Token, protocol.Completion{Result: saved.Result, Seal: *saved.Seal, AdmissionRefused: saved.AdmissionRefused, Stalled: saved.Stalled, InfraRetry: saved.InfraRetry, PeakWorkspaceBytes: saved.PeakWorkspaceBytes}, into)
+		return err
+	})
 	if err != nil && status != http.StatusGone {
 		return err
 	}
+	// The controller may have requeued the job and retired the epoch on an
+	// earlier attempt whose answer was lost: the lease is gone either way,
+	// so the worker recovers and registers a new epoch.
+	if status == http.StatusGone && sent > 1 && reply != nil && saved.AdmissionRefused == protocol.AdmissionWorkerDraining {
+		reply.EpochRetired = true
+	}
 	return c.ackPending(saved)
+}
+
+// upload sends one artifact, whose bytes f holds, from its start.
+func (c *Client) upload(ctx context.Context, saved pending, artifact evidence.Artifact, f io.ReaderAt) error {
+	req, err := c.request(ctx, http.MethodPut, "/jobs/"+saved.Lease.Job.ID+"/artifacts/"+artifact.ID, saved.Epoch, saved.Lease.Token, io.NewSectionReader(f, 0, artifact.SizeBytes))
+	if err != nil {
+		return err
+	}
+	metadata, err := json.Marshal(artifact)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(protocol.ArtifactHeader, base64.RawURLEncoding.EncodeToString(metadata))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Length", strconv.FormatInt(artifact.SizeBytes, 10))
+	req.ContentLength = artifact.SizeBytes
+	// A non-nil body with ContentLength == 0 means unknown length to
+	// net/http, which otherwise sends empty files as chunked uploads.
+	if artifact.SizeBytes == 0 {
+		req.Body = http.NoBody
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return statusError(resp)
+	}
+	return nil
 }
 
 // ackPending removes an acknowledged completion's export and its file.
