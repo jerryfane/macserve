@@ -119,13 +119,9 @@ func preparePending(c Config) (func(), error) {
 	if err := privateDir(dir); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE|noFollow, 0o600)
+	lock, err := lockFile(filepath.Join(dir, ".lock"), "another signer-keygen or signer-import-cert is running")
 	if err != nil {
 		return nil, err
-	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, errors.New("another signer-keygen or signer-import-cert is running")
 	}
 	release := func() { lock.Close() }
 	for _, prefix := range []string{keygenTempPrefix, importTempPrefix} {
@@ -138,6 +134,24 @@ func preparePending(c Config) (func(), error) {
 		}
 	}
 	return release, nil
+}
+
+// lockFile takes the exclusive lock on path, creating the file if absent, and
+// fails with the message held while another process has it. Closing the file
+// releases the lock.
+func lockFile(path, held string) (*os.File, error) {
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|noFollow, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, errors.New(held)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return lock, nil
 }
 
 // readPending returns the team's marker, or nil when there is none.

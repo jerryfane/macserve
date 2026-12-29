@@ -64,10 +64,12 @@ func runSigner(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// launchd runs one signer, so nothing uses these directories now.
-	if err := engine.ClearWork(); err != nil {
-		fmt.Fprintf(stderr, "macserve signer: clear old work directories: %v\n", err)
+	logger := log.New(stderr, "", log.LstdFlags)
+	lock, err := engine.Start(logger)
+	if err != nil {
+		return fail(err)
 	}
+	defer lock.Close()
 	ready, cancel := context.WithTimeout(ctx, time.Minute)
 	err = engine.Ready(ready)
 	cancel()
@@ -78,7 +80,7 @@ func runSigner(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	server := &signer.Server{Engine: engine, ControllerUID: config.ControllerUID, Logger: log.New(stderr, "", log.LstdFlags)}
+	server := &signer.Server{Engine: engine, ControllerUID: config.ControllerUID, Logger: logger}
 	if err := server.Serve(ctx, listener); err != nil && !errors.Is(err, context.Canceled) {
 		return fail(err)
 	}
