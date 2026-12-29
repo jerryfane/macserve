@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -460,11 +461,29 @@ func (e *Engine) verifyIPA(ctx context.Context, work, ipaPath string, ipaSize in
 	return nil
 }
 
-// ClearWork removes the work directories, with their private archive copies,
-// of signings whose process was killed before its own cleanup. Call it only
-// before serving: a running signing uses its directory.
-func (e *Engine) ClearWork() error {
-	base := filepath.Join(e.options.Config.StateDir, "work")
+// Start makes this process the only signer on the state directory and then
+// removes the work directories of signings whose process was killed. It
+// refuses while another signer runs, whose signing would lose its directory.
+// A directory that cannot be removed is only logged. Closing the returned
+// lock, or the end of the process, lets another signer start.
+func (e *Engine) Start(logger *log.Logger) (io.Closer, error) {
+	lock, err := lockFile(filepath.Join(e.options.Config.StateDir, ".signer.lock"), "another signer is running")
+	if err != nil {
+		return nil, err
+	}
+	if err := e.clearWork(); err != nil {
+		logger.Printf("macserve signer: clear old work directories: %v", err)
+	}
+	return lock, nil
+}
+
+// workBase holds one private directory per signing.
+func (e *Engine) workBase() string {
+	return filepath.Join(e.options.Config.StateDir, "work")
+}
+
+func (e *Engine) clearWork() error {
+	base := e.workBase()
 	entries, err := os.ReadDir(base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -484,7 +503,7 @@ func (e *Engine) workDir(jobID string) (string, error) {
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
 	}
-	base := filepath.Join(e.options.Config.StateDir, "work")
+	base := e.workBase()
 	if err := os.Mkdir(base, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	}

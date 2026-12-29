@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -385,10 +386,13 @@ func TestSignCleansUpOnToolFailure(t *testing.T) {
 }
 
 // A signer killed during a signing leaves its private archive copy; the next
-// start removes it and signing still works.
-func TestClearWorkRemovesKilledSignings(t *testing.T) {
+// start removes it and signing still works. While one signer runs, a second
+// one refuses to start and removes nothing.
+func TestStartRemovesOnlyKilledSignings(t *testing.T) {
 	w := newWorld(t)
-	if err := w.engine.ClearWork(); err != nil {
+	logger := log.New(t.Output(), "", 0)
+	running, err := w.engine.Start(logger)
+	if err != nil {
 		t.Fatalf("without a work directory: %v", err)
 	}
 	base := filepath.Join(w.config.StateDir, "work")
@@ -399,9 +403,21 @@ func TestClearWorkRemovesKilledSignings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(left, "archive.tar"), []byte("private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.engine.ClearWork(); err != nil {
+	w.newEngine()
+	if _, err := w.engine.Start(logger); err == nil || !strings.Contains(err.Error(), "another signer is running") {
+		t.Fatalf("second signer: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(left, "archive.tar")); err != nil {
+		t.Fatalf("second signer removed a running signing's files: %v", err)
+	}
+	if err := running.Close(); err != nil {
 		t.Fatal(err)
 	}
+	lock, err := w.engine.Start(logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
 	if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
 		t.Fatalf("work directories left: %v %v", entries, err)
 	}
