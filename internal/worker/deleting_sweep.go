@@ -23,9 +23,9 @@ const (
 	sweepDeletingTimeout = 15 * time.Second
 	// idleSweepInterval is the time between idle sweeps that finished.
 	idleSweepInterval = 10 * time.Minute
-	// sharedTempDir is where a simulator's launchd keeps its directories,
+	// SharedTempDir is where a simulator's launchd keeps its directories,
 	// whatever TMPDIR is. Every account writes there.
-	sharedTempDir = "/private/var/tmp"
+	SharedTempDir = "/private/var/tmp"
 )
 
 // ibtooldLeftover is the name of the error pipe Apple's ibtoold leaves, for
@@ -33,12 +33,12 @@ const (
 var ibtooldLeftover = regexp.MustCompile(`^[0-9A-Za-z_-]+-IBTOOLD-ERROR\.[0-9A-Za-z]+$`)
 
 // simulatorLaunchdDir is the name of a socket directory a simulator's launchd
-// makes in sharedTempDir at every boot, for example
+// makes in SharedTempDir at every boot, for example
 // com.apple.launchd.uDKKWYh0Eu.
 var simulatorLaunchdDir = regexp.MustCompile(`^com\.apple\.launchd\.[0-9A-Za-z]{10}$`)
 
 // isSimulatorTempDirName reports whether name is one of the directories a
-// booted simulator leaves in sharedTempDir: its launchd's socket directory or
+// booted simulator leaves in SharedTempDir: its launchd's socket directory or
 // the one named after the device.
 func isSimulatorTempDirName(name string) bool {
 	if id, ok := strings.CutPrefix(name, simDeviceTempPrefix); ok {
@@ -83,7 +83,7 @@ func (e *Engine) sweepIdle(ctx context.Context) {
 // sweepStaleDeletingDirs removes abandoned CoreSimulator Deleting-<UUID>
 // directories older than staleDeletingAge from the job account's
 // DARWIN_USER_TEMP_DIR, and with idle (no job runs) ibtoold's leftovers too,
-// as well as what the job account's simulators left in sharedTempDir (#273):
+// as well as what the job account's simulators left in SharedTempDir (#273):
 // a device that stays booted for longer than staleDeletingAge still uses its
 // directories there, however old they look.
 // Failures are non-fatal and logged to worker stderr. It reports false when
@@ -125,7 +125,7 @@ func (e *Engine) sweepStaleDeletingDirs(ctx context.Context, idle bool) (finishe
 	if idle && e.sharedTempDir != "" {
 		// The worker's own account, root, owns the shared directory.
 		dir, baseStat, err := openOwnedDir("/", e.sharedTempDir, uint32(os.Geteuid()))
-		sweep(sharedTempDir, dir, baseStat, err, sweepRules{tree: isSimulatorTempDirName, shared: true})
+		sweep(SharedTempDir, dir, baseStat, err, sweepRules{tree: isSimulatorTempDirName, shared: true})
 	}
 	return finished
 }

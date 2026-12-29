@@ -554,8 +554,9 @@ exported by the pinned worker tool; it does not execute repository-provided pars
 The census accounts `/Library/macserve/var`, the job account's home directory, and the job account's
 `DARWIN_USER_TEMP_DIR` (resolved once via `/usr/bin/getconf DARWIN_USER_TEMP_DIR` as the job UID, cached per
 process, and re-verified on each probe as a real job-owned directory under `/private/var/folders` with no
-symlinks, re-resolving only if validation fails; failing closed if unresolved), with hardlinks counted once
-across all roots. It refuses nested mounts except the job user's own CoreDevice `devicefs` (Xcode) and Xcode's read-only
+symlinks, re-resolving only if validation fails; failing closed if unresolved), and what the job account owns
+directly in `/private/var/tmp`, each entry with all it holds (other accounts' entries there are neither opened
+nor counted), with hardlinks counted once across all roots. It refuses nested mounts except the job user's own CoreDevice `devicefs` (Xcode) and Xcode's read-only
 Metal toolchain image in a job workspace (unmounted by workspace cleanup), and on SIP hosts
 needs Full Disk Access for `/Library/macserve/bin/macserve`; see the installation guide.
 The maintenance daemon runs the census in the background with its own 120 s budget instead of inside each 8 s
