@@ -358,8 +358,11 @@ entitlements file holds a reference the worker cannot expand exactly (an operato
 entitlements; the archive still succeeds. The signer refuses an unresolved app or app extension; an unresolved
 framework is signed without entitlements. A settings query that exits non-zero cleanly lists nothing (the bundles
 only it would have listed are unresolved, the reason naming the failed query); a cancelled, timed-out, contaminated
-or oversized query, an entitlements or `INFOPLIST_FILE` file outside the checkout, malformed, or not a singly linked regular file of at
-most 1 MiB, or an expansion over 64 KiB fails the job. Apps and app extensions must carry `build_name` and
+or oversized query, an entitlements or `INFOPLIST_FILE` file reached through a symlink or mount point or that is a
+hard link, a plist decoder that fails or times out, or an expansion over 64 KiB fails the job. An entitlements or
+`INFOPLIST_FILE` file that is outside the checkout (never read), unreadable, not a regular file, over 1 MiB or malformed
+proves nothing: it identifies no target, and a bundle whose entitlements file it is stays `unresolved`. Apps and app
+extensions must carry `build_name` and
 `build_number` (frameworks are exempt); a duplicate bundle identifier, a Mach-O file under `Products` that is not
 a listed executable or a `Frameworks` `.dylib`, or a missing executable fails the job. It then seals the archive as
 a deterministic tar (sorted entries, owner 0, mtime 0, directories 0755, files 0755 if executable else 0644, every

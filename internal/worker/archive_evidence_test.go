@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ import (
 // jsonPlists is the tests' PlistDecoder: fixture plists are JSON already.
 func jsonPlists(_ context.Context, data []byte) ([]byte, error) {
 	if !json.Valid(data) {
-		return nil, errors.New("not a JSON plist")
+		return nil, fmt.Errorf("%w: not JSON", ErrMalformedPlist)
 	}
 	return data, nil
 }
@@ -338,6 +339,7 @@ func TestArchiveManifestRefusesUnsignableArchives(t *testing.T) {
 		{name: "case collision", edit: map[string]archiveFile{fixtureApp + "/assets.car": {"other", 0644}}, want: "collide case-insensitively"},
 		{name: "backslash name", edit: map[string]archiveFile{fixtureApp + `/a\b`: {"x", 0644}}, want: "entry name"},
 		{name: "conflicting entitlements", edit: map[string]archiveFile{strings.Replace(appIntermediates, "/App.build/Release", "/Other.build/Release", 1) + "/App.app.xcent": {`{"aps-environment":"development"}`, 0644}}, want: "conflicting entitlements"},
+		{name: "entitlements malformed", edit: map[string]archiveFile{appIntermediates + "/App.app.xcent": {`{`, 0644}}, want: "malformed property list"},
 		{name: "entitlements not an object", edit: map[string]archiveFile{appIntermediates + "/App.app.xcent": {`["aps-environment"]`, 0644}}, want: "not a JSON object"},
 		{name: "symlink", special: []special{link("App", fixtureApp+"/link", true)}, want: "symlink at"},
 		{name: "hard link", special: []special{link(fixtureApp+"/Assets.car", fixtureApp+"/Assets2.car", false)}, want: "hard link at"},

@@ -257,7 +257,9 @@ func unresolved(reason string) entitlementsResolution {
 
 // entitlements resolves the entitlements a bundle requested from the rows
 // producing it (producingRows): the scheme rows', or, when no scheme row
-// produces it, the all-targets rows'. Each producing row's request is read
+// produces it, the all-targets rows'. A scheme row that could not be checked
+// (a hard failure) may be the bundle's target, so without a producing scheme
+// row it fails the archive: no other target speaks for it. Each producing row's request is read
 // (targetEntitlements): rows that agree resolve the bundle; rows that
 // disagree, a row whose entitlements file the settings do not name exactly,
 // is missing from the checkout or holds a reference the worker cannot
@@ -268,7 +270,7 @@ func unresolved(reason string) entitlementsResolution {
 // while it was read is evidence.ErrChanged for the caller's Reread.
 func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	rows, schemeErr := s.producingRows(ctx, workspace, device, s.scheme, bundle, decode)
-	if errors.Is(schemeErr, evidence.ErrChanged) {
+	if schemeErr != nil && (len(rows) == 0 || errors.Is(schemeErr, evidence.ErrChanged)) {
 		return entitlementsResolution{}, schemeErr
 	}
 	var allErr error
@@ -276,8 +278,8 @@ func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.F
 		rows, allErr = s.producingRows(ctx, workspace, device, s.all, bundle, decode)
 	}
 	if len(rows) == 0 {
-		if err := firstError(schemeErr, allErr); err != nil {
-			return entitlementsResolution{}, err
+		if allErr != nil {
+			return entitlementsResolution{}, allErr
 		}
 		return unresolved(strings.Join(append([]string{"no producing target in build settings"}, s.failures...), "; ")), nil
 	}
