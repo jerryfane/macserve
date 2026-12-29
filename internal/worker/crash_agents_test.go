@@ -167,6 +167,38 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgent(t *testing.T) {
 	}
 }
 
+// An exiting crash agent the quiesce identified but never signalled is waited
+// for beyond the settle bound too once its kernel facts are gone (#444).
+func TestLaneQuiesceWaitsForAnIdentifiedExitingCrashAgentWithoutFacts(t *testing.T) {
+	h := newCrashHost()
+	now := time.Now()
+	h.runner.lanes.begin("a", now.Add(-time.Minute))
+	h.add(100, 1, now.Add(-time.Second), problemReporter, true)
+	h.mu.Lock()
+	p := h.live[100]
+	p.exiting = true
+	h.live[100] = p
+	h.mu.Unlock()
+	h.runner.lanes.update(h.samples())
+	sample, taken := h.runner.scope.sample, 0
+	h.runner.scope.sample = func(ctx context.Context) ([]processSample, error) {
+		if taken++; taken == 3 {
+			h.mu.Lock()
+			delete(h.agents.procs, 100)
+			h.mu.Unlock()
+		}
+		return sample(ctx)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*quiesceSettleGraces*h.runner.scope.grace)
+	defer cancel()
+	if err := h.runner.QuiesceJob(ctx, "a"); !errors.Is(err, ErrCleanup) {
+		t.Fatalf("QuiesceJob with a listed identified agent = %v, want ErrCleanup", err)
+	}
+	if taken <= 3 || len(h.signalled) != 0 {
+		t.Fatalf("%d samples, signalled %v; want the facts lost and no signal", taken, h.signalled)
+	}
+}
+
 // The same holds once the kernel no longer answers for an exiting agent this
 // quiesce signalled (#433). An exiting process it cannot identify is waited
 // for only until the settle bound and does not fail the cleanup (#439), and
