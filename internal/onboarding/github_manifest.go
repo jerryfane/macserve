@@ -105,12 +105,22 @@ func AppName(hostname string) string {
 	return strings.TrimRight(name, "-")
 }
 
-// NewManifest returns the manifest for a loopback listener on port.
-func NewManifest(name string, port int) Manifest {
+// appsURL lists the account's Apps, where an App whose name macserve never
+// learned can be deleted.
+func (a Account) appsURL() string {
+	if a.Org {
+		return WebOrigin + "/organizations/" + a.Login + "/settings/apps"
+	}
+	return WebOrigin + "/settings/apps"
+}
+
+// NewManifest returns the manifest for a loopback listener on port whose
+// setup redirect is setupPath.
+func NewManifest(name string, port int, setupPath string) Manifest {
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	return Manifest{
 		Name: name, URL: HomepageURL,
-		RedirectURL: base + "/created", SetupURL: base + "/installed", SetupOnUpdate: true,
+		RedirectURL: base + "/created", SetupURL: base + setupPath, SetupOnUpdate: true,
 		Public: false, DefaultPermissions: RequiredPermissions(), DefaultEvents: []string{},
 	}
 }
@@ -134,12 +144,16 @@ var (
 
 // Flow is one manifest flow: a 256-bit state, a single-use creation
 // redirect and untrusted installation candidates. Its handler serves only
-// the loopback address it was created for.
+// the loopback address it was created for. Every local account can reach
+// that address, so the start page, which shows the state, and the setup
+// redirect have a random path that only the terminal and GitHub learn.
 type Flow struct {
-	state    string
-	host     string
-	account  Account
-	manifest []byte
+	state     string
+	host      string
+	startPath string
+	setupPath string
+	account   Account
+	manifest  []byte
 
 	mu       sync.Mutex
 	codeUsed bool
@@ -159,19 +173,26 @@ func NewFlow(account Account, appName string, port int) (*Flow, error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
-	manifest, err := json.Marshal(NewManifest(appName, port))
+	var path [16]byte
+	if _, err := rand.Read(path[:]); err != nil {
+		return nil, err
+	}
+	secret := hex.EncodeToString(path[:])
+	setupPath := "/installed/" + secret
+	manifest, err := json.Marshal(NewManifest(appName, port, setupPath))
 	if err != nil {
 		return nil, err
 	}
 	return &Flow{
 		state: hex.EncodeToString(nonce[:]), host: "127.0.0.1:" + strconv.Itoa(port),
+		startPath: "/start/" + secret, setupPath: setupPath,
 		account: account, manifest: manifest,
 		codes: make(chan string, 1), installs: make(chan int64, 8),
 	}, nil
 }
 
 // StartURL is the local page that posts the manifest to GitHub.
-func (f *Flow) StartURL() string { return "http://" + f.host + "/" }
+func (f *Flow) StartURL() string { return "http://" + f.host + f.startPath }
 
 // FormAction is GitHub's App registration endpoint with this flow's state.
 func (f *Flow) FormAction() string {
@@ -220,7 +241,7 @@ func (f *Flow) OfferInstallation(id int64) {
 // device: the creation redirect (code and state) or the setup redirect
 // (installation_id). It applies the same checks as the loopback handler.
 func (f *Flow) AcceptPasted(text string) (installation bool, err error) {
-	code, state, id, err := ParseRedirect(text, f.host)
+	code, state, id, err := f.parseRedirect(text)
 	if err != nil {
 		return false, err
 	}
@@ -231,16 +252,16 @@ func (f *Flow) AcceptPasted(text string) (installation bool, err error) {
 	return false, f.AcceptCode(code, state)
 }
 
-// ParseRedirect parses a pasted http://<host>/created?code=…&state=… or
-// http://<host>/installed?installation_id=… address. Every parameter must
+// parseRedirect parses a pasted http://<host>/created?code=…&state=… or
+// http://<host><setupPath>?installation_id=… address. Every parameter must
 // appear exactly once; nothing else in the address is accepted.
-func ParseRedirect(text, host string) (code, state string, installation int64, err error) {
+func (f *Flow) parseRedirect(text string) (code, state string, installation int64, err error) {
 	text = strings.TrimSpace(text)
 	if text == "" || len(text) > 2048 || strings.ContainsAny(text, " \t\r\n") {
 		return "", "", 0, ErrRedirect
 	}
 	u, err := url.Parse(text)
-	if err != nil || u.Scheme != "http" || u.Host != host || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Scheme != "http" || u.Host != f.host || u.User != nil || u.Fragment != "" {
 		return "", "", 0, ErrRedirect
 	}
 	q, err := url.ParseQuery(u.RawQuery)
@@ -259,7 +280,7 @@ func ParseRedirect(text, host string) (code, state string, installation int64, e
 			return "", "", 0, ErrRedirect
 		}
 		return code, state, 0, nil
-	case "/installed":
+	case f.setupPath:
 		raw, ok := one("installation_id")
 		for key := range q {
 			if key != "installation_id" && key != "setup_action" {
@@ -303,7 +324,7 @@ const donePage = `<!doctype html><html><head><meta charset="utf-8"><title>macser
 func (f *Flow) Handler() http.Handler {
 	startPage := template.Must(template.New("start").Parse(startPageSource))
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+f.startPath, func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		used := f.codeUsed
 		f.mu.Unlock()
@@ -315,23 +336,24 @@ func (f *Flow) Handler() http.Handler {
 		_ = startPage.Execute(w, struct{ Action, Manifest string }{f.FormAction(), string(f.manifest)})
 	})
 	mux.HandleFunc("GET /created", func(w http.ResponseWriter, r *http.Request) {
-		code, state, _, err := ParseRedirect("http://"+r.Host+r.URL.RequestURI(), f.host)
+		code, state, _, err := f.parseRedirect("http://" + r.Host + r.URL.RequestURI())
 		if err == nil {
 			err = f.AcceptCode(code, state)
 		}
 		if err != nil {
-			status := http.StatusBadRequest
+			status, text := http.StatusBadRequest, err.Error()
 			if errors.Is(err, ErrCodeUsed) {
 				status = http.StatusGone
+				text += "; if you created a second App, delete it at " + f.account.appsURL() + " and keep the one the terminal names"
 			}
 			w.WriteHeader(status)
-			fmt.Fprintf(w, donePage, template.HTMLEscapeString(err.Error()))
+			fmt.Fprintf(w, donePage, template.HTMLEscapeString(text))
 			return
 		}
 		fmt.Fprintf(w, donePage, "GitHub App created. Return to the terminal to install it.")
 	})
-	mux.HandleFunc("GET /installed", func(w http.ResponseWriter, r *http.Request) {
-		_, _, id, err := ParseRedirect("http://"+r.Host+r.URL.RequestURI(), f.host)
+	mux.HandleFunc("GET "+f.setupPath, func(w http.ResponseWriter, r *http.Request) {
+		_, _, id, err := f.parseRedirect("http://" + r.Host + r.URL.RequestURI())
 		if err != nil || id == 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprintf(w, donePage, template.HTMLEscapeString(ErrRedirect.Error()))

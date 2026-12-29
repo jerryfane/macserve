@@ -72,7 +72,7 @@ func Connect(ctx context.Context, o ConnectOptions) (Confirmed, *RepoConfigStatu
 	if err != nil {
 		return Confirmed{}, nil, err
 	}
-	server := &http.Server{Handler: flow.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: flow.Handler(), ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	go server.Serve(o.Listener)
 	defer server.Close()
 	lines := readLines(o.In)
@@ -82,13 +82,21 @@ func Connect(ctx context.Context, o ConnectOptions) (Confirmed, *RepoConfigStatu
 	fmt.Fprintf(out, "It sends the App manifest to GitHub; confirm the name and click Create GitHub App.\n")
 	fmt.Fprintf(out, "Browser on another device: forward the port first (ssh -L %d:127.0.0.1:%d <this Mac>) and open the same address there. If GitHub's redirect to 127.0.0.1 does not load, copy the full address from the browser's address bar and paste it here.\n\n", addr.Port, addr.Port)
 
+	// GitHub creates the App before it redirects here, so a failure up to
+	// the end of the conversion can leave one whose name is unknown.
+	unnamed := func(err error) error {
+		return fmt.Errorf("%w; if GitHub already created the App, delete it at %s before running connect-github again", err, o.Account.appsURL())
+	}
 	code, err := waitCode(ctx, flow, lines, out)
 	if err != nil {
-		return Confirmed{}, nil, err
+		return Confirmed{}, nil, unnamed(err)
 	}
 	app, err := api.Convert(ctx, code, o.Account)
-	if err != nil {
+	var refused *RefusedAppError
+	if errors.As(err, &refused) {
 		return Confirmed{}, nil, err
+	} else if err != nil {
+		return Confirmed{}, nil, unnamed(err)
 	}
 	if o.Scope.SelectedOnly {
 		fmt.Fprintf(out, "GitHub App %s created (App ID %d).\n\nInstall it on %s only:\n\n  %s\n\nChoose “Only select repositories”, select %s, and click Install.\n\n", app.Slug, app.ID, o.Repository, app.InstallURL(), o.Repository)
@@ -189,7 +197,7 @@ func waitInstallation(ctx context.Context, api *API, app App, o ConnectOptions, 
 				continue
 			}
 			if installation, err := flow.AcceptPasted(line); err != nil || !installation {
-				fmt.Fprintln(o.Out, "Not accepted: paste the address GitHub opened after Install (…/installed?installation_id=…).")
+				fmt.Fprintln(o.Out, "Not accepted: paste the address GitHub opened after Install (…/installed/…?installation_id=…).")
 			}
 			continue
 		}

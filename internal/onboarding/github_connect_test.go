@@ -90,7 +90,21 @@ func TestDetectRepoConfigNeverRunsRepositoryCode(t *testing.T) {
 type browser struct {
 	t    *testing.T
 	base string
+	out  *syncBuffer
 }
+
+// secret is the random path element of the address the terminal shows.
+func (b browser) secret() string {
+	b.t.Helper()
+	_, rest, ok := strings.Cut(b.out.String(), b.base+"/start/")
+	if !ok || len(rest) < 32 {
+		b.t.Fatalf("no start address:\n%s", b.out.String())
+	}
+	return rest[:32]
+}
+
+// installed is GitHub's setup redirect with query.
+func (b browser) installed(query string) string { return "/installed/" + b.secret() + "?" + query }
 
 func (b browser) get(path string) (int, string) {
 	resp, err := http.Get(b.base + path)
@@ -153,12 +167,12 @@ func startConnect(t *testing.T, f *fakeGitHub, install func(Confirmed) error) (b
 		*result = c
 		done <- err
 	}()
-	return browser{t: t, base: "http://" + listener.Addr().(*net.TCPAddr).String()}, typed, out, done, result
+	return browser{t: t, base: "http://" + listener.Addr().(*net.TCPAddr).String(), out: out}, typed, out, done, result
 }
 
 func formState(t *testing.T, b browser) string {
 	t.Helper()
-	_, body := b.get("/")
+	_, body := b.get("/start/" + b.secret())
 	m := actionPattern.FindStringSubmatch(body)
 	if m == nil {
 		t.Fatalf("start page %s", body)
@@ -189,13 +203,13 @@ func TestConnectEndToEndWithForgedInstallationFirst(t *testing.T) {
 	f.mu.Lock()
 	f.installations[999] = fakeInstallation{AppID: 12, Account: Owner{Login: "mallory", ID: 666, Type: "User"}, Selection: "selected", Permissions: RequiredPermissions()}
 	f.mu.Unlock()
-	b.get("/installed?installation_id=999&setup_action=install")
+	b.get(b.installed("installation_id=999&setup_action=install"))
 	out.waitFor(t, "Installation not accepted")
 	if len(installed) != 0 {
 		t.Fatal("installed before confirmation")
 	}
 	// The real one, pasted from another device.
-	if _, err := io.WriteString(typed, "http://"+strings.TrimPrefix(b.base, "http://")+"/installed?installation_id=555&setup_action=install\n"); err != nil {
+	if _, err := io.WriteString(typed, b.base+b.installed("installation_id=555&setup_action=install")+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -234,7 +248,7 @@ func TestConnectPastedCreationRedirectAndSuggestion(t *testing.T) {
 	if n := strings.Count(out.String(), "Not accepted"); n != 2 {
 		t.Fatalf("%d refusals:\n%s", n, out.String())
 	}
-	b.get("/installed?installation_id=555&setup_action=install")
+	b.get(b.installed("installation_id=555&setup_action=install"))
 	out.waitFor(t, "cat > .macserve.json")
 	if _, err := io.WriteString(typed, "skip\n"); err != nil {
 		t.Fatal(err)
@@ -256,8 +270,23 @@ func TestConnectRefusedAppKeepsNoKey(t *testing.T) {
 	b.get("/created?code=goodcode&state=" + formState(t, b))
 	err := <-done
 	var refused *RefusedAppError
-	if !errors.As(err, &refused) || called {
+	if !errors.As(err, &refused) || called || strings.Contains(err.Error(), "if GitHub already created") {
 		t.Fatalf("err %v installed %v", err, called)
+	}
+}
+
+// GitHub creates the App before macserve learns its name: a failure in
+// between says where to look for it.
+func TestConnectFailureBeforeTheAppIsKnownNamesTheAppList(t *testing.T) {
+	f := newFakeGitHub(t)
+	b, _, out, done, _ := startConnect(t, f, func(Confirmed) error { return nil })
+	out.waitFor(t, "Open this address")
+	b.get("/created?code=unknowncode&state=" + formState(t, b))
+	if err := <-done; !errors.Is(err, ErrCodeRejected) || !strings.Contains(err.Error(), "delete it at https://github.com/settings/apps before") {
+		t.Fatal(err)
+	}
+	if got := (Account{Login: "acme", Org: true}).appsURL(); got != "https://github.com/organizations/acme/settings/apps" {
+		t.Fatal(got)
 	}
 }
 
@@ -267,7 +296,7 @@ func TestConnectInstallFailureIsReported(t *testing.T) {
 	out.waitFor(t, "Open this address")
 	b.get("/created?code=goodcode&state=" + formState(t, b))
 	out.waitFor(t, "installations/new")
-	b.get("/installed?installation_id=555")
+	b.get(b.installed("installation_id=555"))
 	if err := <-done; !errors.Is(err, ErrKeyExists) {
 		t.Fatal(err)
 	}
@@ -285,7 +314,7 @@ func TestConnectAdvisesDeletionOnlyOfAnUnconnectedApp(t *testing.T) {
 		out.waitFor(t, "Open this address")
 		b.get("/created?code=goodcode&state=" + formState(t, b))
 		out.waitFor(t, "installations/new")
-		b.get("/installed?installation_id=555")
+		b.get(b.installed("installation_id=555"))
 		if err := <-done; !errors.Is(err, tc.err) || strings.Contains(err.Error(), "delete it at") != tc.advise {
 			t.Fatalf("%v: advise deletion want %v: %v", tc.err, tc.advise, err)
 		}

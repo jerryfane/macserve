@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/jerryfane/macserve/internal/controllerconfig"
 	"github.com/jerryfane/macserve/internal/githubwire"
@@ -157,6 +158,30 @@ func (f ConfigFile) Check() (controllerconfig.Config, error) {
 	return c, nil
 }
 
+// tempPrefix starts the name of the new file WriteGitHub writes beside
+// controller.json.
+func (f ConfigFile) tempPrefix() string { return "." + filepath.Base(f.Path) + "." }
+
+// checkNoLeftover refuses while an interrupted run's new file is still
+// beside controller.json: qualification would record it as configuration.
+func (f ConfigFile) checkNoLeftover() error {
+	dir := filepath.Dir(f.Path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), f.tempPrefix()) {
+			return fmt.Errorf("an interrupted connect-github left %s, which nothing uses: make sure no other connect-github is running, delete it and run connect-github again", filepath.Join(dir, entry.Name()))
+		}
+	}
+	return nil
+}
+
+// loadNewConfig is controllerconfig.LoadConfig; tests change
+// controller.json while the new file is validated.
+var loadNewConfig = controllerconfig.LoadConfig
+
 // renameConfig is os.Rename; tests make the final replace fail.
 var renameConfig = os.Rename
 
@@ -181,8 +206,8 @@ var ErrConfigNotSynced = errors.New("the App is connected, but its configuration
 // and validated by controller.LoadConfig; only then is the key installed,
 // and only if that succeeds does the new file atomically replace the old
 // one. If the replace fails, the key this call created is removed again,
-// so a failed run leaves neither. Every other field keeps its decoded
-// value.
+// so a failed run leaves neither. A qualification approved since Prepare
+// is refused. Every other field keeps its decoded value.
 func (f ConfigFile) WriteGitHub(e Enrollment, key KeyTarget, pem []byte) error {
 	c, info, err := f.open()
 	if err != nil {
@@ -205,7 +230,7 @@ func (f ConfigFile) WriteGitHub(e Enrollment, key KeyTarget, pem []byte) error {
 		return err
 	}
 	dir := filepath.Dir(f.Path)
-	temp := filepath.Join(dir, "."+filepath.Base(f.Path)+"."+hex.EncodeToString(suffix[:]))
+	temp := filepath.Join(dir, f.tempPrefix()+hex.EncodeToString(suffix[:]))
 	_, gid, _, _ := owner(info)
 	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|nofollow, 0o644)
 	if err != nil {
@@ -222,12 +247,15 @@ func (f ConfigFile) WriteGitHub(e Enrollment, key KeyTarget, pem []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := controllerconfig.LoadConfig(temp); err != nil {
+	if _, err := loadNewConfig(temp); err != nil {
 		return fmt.Errorf("the new controller.json would not load: %w", err)
 	}
 	current, err := os.Lstat(f.Path)
 	if err != nil || !os.SameFile(current, info) || current.ModTime() != info.ModTime() || current.Size() != info.Size() {
 		return errors.New("controller.json changed while the github section was written")
+	}
+	if err := checkNotApproved(dir); err != nil {
+		return err
 	}
 	created, err := installAppKey(key, pem)
 	if err != nil {

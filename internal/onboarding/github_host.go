@@ -80,14 +80,13 @@ func Prepare(h Host) (Prepared, error) {
 	if !env.Keyholder() {
 		return p, errors.New("this installation has no keyholder (deploy.env lacks KEYHOLDER_UID); upgrade it with macserve upgrade first, which moves the keys to the keyholder")
 	}
-	for _, name := range []string{"activation-anchor.json", "qualification.json"} {
-		if _, err := os.Lstat(filepath.Join(config, name)); err == nil {
-			return p, errors.New("qualification is already approved; adding the App now changes controller.json and needs requalification, which connect-github does not do")
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return p, err
-		}
+	if err := checkNotApproved(config); err != nil {
+		return p, err
 	}
 	p.Config = ConfigFile{Path: filepath.Join(config, "controller.json"), RootUID: h.RootUID}
+	if err := p.Config.checkNoLeftover(); err != nil {
+		return p, err
+	}
 	if p.Controller, err = p.Config.Check(); err != nil {
 		return p, err
 	}
@@ -108,6 +107,19 @@ func Prepare(h Host) (Prepared, error) {
 		return p, fmt.Errorf("profiles.json: %w", err)
 	}
 	return p, nil
+}
+
+// checkNotApproved refuses an approved qualification in the config
+// directory: it is bound to the bytes of controller.json.
+func checkNotApproved(config string) error {
+	for _, name := range []string{"activation-anchor.json", "qualification.json"} {
+		if _, err := os.Lstat(filepath.Join(config, name)); err == nil {
+			return errors.New("qualification is already approved; adding the App now changes controller.json and needs requalification, which connect-github does not do")
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // Repository picks the policy repository: name if given, else the single

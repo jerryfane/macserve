@@ -33,7 +33,7 @@ func TestManifestPermissionsEqualInstallationTokenRequest(t *testing.T) {
 	if len(f.tokenPerms) != 1 {
 		t.Fatalf("token requests %v", f.tokenPerms)
 	}
-	raw, err := json.Marshal(NewManifest("macserve-studio", 49152))
+	raw, err := json.Marshal(NewManifest("macserve-studio", 49152, "/installed/x"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestManifestPermissionsEqualInstallationTokenRequest(t *testing.T) {
 	if events, ok := manifest["default_events"].([]any); !ok || len(events) != 0 {
 		t.Fatalf("default_events %v", manifest["default_events"])
 	}
-	if manifest["public"] != false || manifest["redirect_url"] != "http://127.0.0.1:49152/created" || manifest["setup_url"] != "http://127.0.0.1:49152/installed" || manifest["url"] != HomepageURL {
+	if manifest["public"] != false || manifest["redirect_url"] != "http://127.0.0.1:49152/created" || manifest["setup_url"] != "http://127.0.0.1:49152/installed/x" || manifest["url"] != HomepageURL {
 		t.Fatalf("manifest %s", raw)
 	}
 }
@@ -103,7 +103,7 @@ var actionPattern = regexp.MustCompile(`action="([^"]+)"`)
 
 func TestStartPagePostsManifestWithState(t *testing.T) {
 	flow, srv := loopback(t, Account{Login: "jdoe"})
-	status, body := get(t, srv.URL+"/")
+	status, body := get(t, flow.StartURL())
 	m := actionPattern.FindStringSubmatch(body)
 	if status != http.StatusOK || m == nil {
 		t.Fatalf("status %d body %s", status, body)
@@ -115,9 +115,36 @@ func TestStartPagePostsManifestWithState(t *testing.T) {
 	if !strings.Contains(body, `name="manifest"`) || !strings.Contains(body, "default_permissions") || !strings.Contains(body, `method="post"`) {
 		t.Fatalf("start page %s", body)
 	}
+	if setup := srv.URL + flow.setupPath + "&#34;"; !strings.Contains(body, setup) {
+		t.Fatalf("manifest does not name the setup redirect %s: %s", setup, body)
+	}
 	org, _ := NewFlow(Account{Login: "acme", Org: true}, "x", 1)
 	if !strings.HasPrefix(org.FormAction(), "https://github.com/organizations/acme/settings/apps/new?state=") {
 		t.Fatal(org.FormAction())
+	}
+}
+
+// Another account on the Mac reaches the port but not the random paths: it
+// cannot read the state, which would let it use up the creation redirect,
+// nor fill the queue of installation candidates.
+func TestGuessableAddressesServeNothing(t *testing.T) {
+	flow, srv := loopback(t, Account{Login: "jdoe"})
+	for _, path := range []string{"/", "/start", "/start/", "/start/" + strings.Repeat("0", 32), "/installed?installation_id=999", "/installed/?installation_id=999", "/installed/" + strings.Repeat("0", 32) + "?installation_id=999"} {
+		if status, body := get(t, srv.URL+path); status != http.StatusNotFound || strings.Contains(body, flow.state) {
+			t.Errorf("%s: status %d body %s", path, status, body)
+		}
+	}
+	select {
+	case id := <-flow.Installations():
+		t.Fatalf("accepted installation %d", id)
+	default:
+	}
+	other, err := NewFlow(Account{Login: "jdoe"}, "x", 50000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flow.startPath) != len("/start/")+32 || other.startPath == flow.startPath || other.setupPath == flow.setupPath {
+		t.Fatalf("paths %q and %q are not random", flow.startPath, other.startPath)
 	}
 }
 
@@ -147,10 +174,10 @@ func TestManifestCallbackSingleUse(t *testing.T) {
 	if status, _ := get(t, srv.URL+"/created?code=first&state="+flow.state); status != http.StatusOK {
 		t.Fatal(status)
 	}
-	if status, _ := get(t, srv.URL+"/created?code=second&state="+flow.state); status != http.StatusGone {
-		t.Fatalf("replay status %d", status)
+	if status, body := get(t, srv.URL+"/created?code=second&state="+flow.state); status != http.StatusGone || !strings.Contains(body, "delete it at https://github.com/settings/apps ") {
+		t.Fatalf("replay status %d body %s", status, body)
 	}
-	if status, _ := get(t, srv.URL+"/"); status != http.StatusGone {
+	if status, _ := get(t, flow.StartURL()); status != http.StatusGone {
 		t.Fatalf("start page after use: %d", status)
 	}
 	if err := flow.AcceptCode("third", flow.state); !errors.Is(err, ErrCodeUsed) {
@@ -163,7 +190,7 @@ func TestManifestCallbackSingleUse(t *testing.T) {
 
 func TestHandlerRefusesOtherHost(t *testing.T) {
 	flow, srv := loopback(t, Account{Login: "jdoe"})
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+flow.startPath, nil)
 	req.Host = "attacker.example:80"
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -178,13 +205,13 @@ func TestHandlerRefusesOtherHost(t *testing.T) {
 
 func TestInstalledRedirectOffersUntrustedCandidate(t *testing.T) {
 	flow, srv := loopback(t, Account{Login: "jdoe"})
-	if status, _ := get(t, srv.URL+"/installed?installation_id=555&setup_action=install"); status != http.StatusOK {
+	if status, _ := get(t, srv.URL+flow.setupPath+"?installation_id=555&setup_action=install"); status != http.StatusOK {
 		t.Fatal(status)
 	}
 	if id := <-flow.Installations(); id != 555 {
 		t.Fatal(id)
 	}
-	if status, _ := get(t, srv.URL+"/installed?installation_id=-1"); status != http.StatusBadRequest {
+	if status, _ := get(t, srv.URL+flow.setupPath+"?installation_id=-1"); status != http.StatusBadRequest {
 		t.Fatal(status)
 	}
 }
@@ -198,7 +225,7 @@ func TestPastedRedirectParsesCodeAndState(t *testing.T) {
 	if code := <-flow.Codes(); code != "a180b1a3d263c81bc6441d7b990bae27d4c10679" {
 		t.Fatal(code)
 	}
-	if installation, err := flow.AcceptPasted("http://127.0.0.1:50000/installed?installation_id=555&setup_action=install"); err != nil || !installation || <-flow.Installations() != 555 {
+	if installation, err := flow.AcceptPasted("http://127.0.0.1:50000" + flow.setupPath + "?installation_id=555&setup_action=install"); err != nil || !installation || <-flow.Installations() != 555 {
 		t.Fatal(installation, err)
 	}
 }
@@ -220,11 +247,12 @@ func TestPastedRedirectRefusesMalformed(t *testing.T) {
 		"http://127.0.0.1:50000/created?code=abc&state=" + state + "#frag",
 		"http://127.0.0.1:50000/created?code=abc def&state=" + state,
 		"http://127.0.0.1:50000/created?code=abc;state=" + state,
-		"http://127.0.0.1:50000/installed?installation_id=0",
-		"http://127.0.0.1:50000/installed?installation_id=1e3",
-		"http://127.0.0.1:50000/installed?installation_id=5&installation_id=6",
-		"http://127.0.0.1:50000/installed?installation_id=5&setup_action=delete",
-		"http://127.0.0.1:50000/installed?installation_id=5&code=abc",
+		"http://127.0.0.1:50000/installed?installation_id=5",
+		"http://127.0.0.1:50000" + flow.setupPath + "?installation_id=0",
+		"http://127.0.0.1:50000" + flow.setupPath + "?installation_id=1e3",
+		"http://127.0.0.1:50000" + flow.setupPath + "?installation_id=5&installation_id=6",
+		"http://127.0.0.1:50000" + flow.setupPath + "?installation_id=5&setup_action=delete",
+		"http://127.0.0.1:50000" + flow.setupPath + "?installation_id=5&code=abc",
 		"http://127.0.0.1:50000/created?code=" + strings.Repeat("a", 2100) + "&state=" + state,
 	} {
 		if _, err := flow.AcceptPasted(text); !errors.Is(err, ErrRedirect) {
