@@ -434,13 +434,14 @@ type FlutterRequest struct {
 // RepoConfig is the parsed repository-root .macserve.json. It may only name
 // the work directory, project or workspace, scheme, two fixed steps, the test
 // shards of the test templates, the script shards of script templates and
-// the Flutter app of Flutter templates.
+// the Flutter app of Flutter templates. A script-only file names no project,
+// workspace or scheme.
 type RepoConfig struct {
 	Version         int            `json:"version"`
 	WorkDir         string         `json:"work_dir"`
 	Project         string         `json:"project,omitempty"`
 	Workspace       string         `json:"workspace,omitempty"`
-	Scheme          string         `json:"scheme"`
+	Scheme          string         `json:"scheme,omitempty"`
 	XcodeGen        bool           `json:"xcodegen,omitempty"`
 	ResolvePackages bool           `json:"resolve_packages,omitempty"`
 	UITest          *TestShards    `json:"ui_test,omitempty"`

@@ -190,13 +190,15 @@ func ValidateRepoConfig(c model.RepoConfig) error {
 		return repoConfigError("version must be 1")
 	case len(c.WorkDir) > 1024 || !relativePath(c.WorkDir, true, false):
 		return repoConfigError("work_dir must be a relative directory without '..', '$', globs or backslashes")
-	case (c.Project == "") == (c.Workspace == ""):
+	case scriptOnly(c) && !needsNoXcode(c):
+		return repoConfigError("a file without project, workspace and scheme may only have script shards with \"prebuild\": false")
+	case !scriptOnly(c) && (c.Project == "") == (c.Workspace == ""):
 		return repoConfigError("exactly one of project or workspace is required")
 	case c.Project != "" && (len(c.Project) > 255 || !projectPattern.MatchString(c.Project)):
 		return repoConfigError("project must be a single <Name>.xcodeproj path component")
 	case c.Workspace != "" && (len(c.Workspace) > 255 || !workspacePattern.MatchString(c.Workspace)):
 		return repoConfigError("workspace must be a single <Name>.xcworkspace path component")
-	case !schemePattern.MatchString(c.Scheme):
+	case !scriptOnly(c) && !schemePattern.MatchString(c.Scheme):
 		return repoConfigError("scheme must match %s", schemePattern)
 	}
 	if err := validateShards("ui_test", c.UITest); err != nil {
@@ -209,6 +211,25 @@ func ValidateRepoConfig(c model.RepoConfig) error {
 		return err
 	}
 	return validateFlutter(c)
+}
+
+// scriptOnly reports a file that names no Xcode project: it serves only script
+// templates, so a pull request of its repository gets no automatic build.
+func scriptOnly(c model.RepoConfig) bool {
+	return c.Project == "" && c.Workspace == "" && c.Scheme == ""
+}
+
+// needsNoXcode reports whether nothing in the file needs a project or scheme.
+func needsNoXcode(c model.RepoConfig) bool {
+	if c.Script == nil || c.UITest != nil || c.UnitTest != nil || c.Flutter != nil || c.XcodeGen || c.ResolvePackages {
+		return false
+	}
+	for _, script := range c.Script.Shards {
+		if script.Prebuild == nil || *script.Prebuild {
+			return false
+		}
+	}
+	return true
 }
 
 // validateScripts checks the script section: 1 to 16 shards named by
@@ -375,6 +396,8 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		return model.Profile{}, fmt.Errorf("%w: .macserve.json has a flutter section but template %s has no Flutter pin", ErrUnsupported, snapshot.Template.ID)
 	case flutter != nil && (!validFlutterPin(*flutter) || snapshot.Kind == model.SimulatorScript):
 		return model.Profile{}, fmt.Errorf("%w: invalid Flutter template snapshot", ErrInvalid)
+	case scriptOnly(c) && snapshot.Kind != model.SimulatorScript:
+		return model.Profile{}, fmt.Errorf("%w: .macserve.json names no project or workspace, so it serves only script templates", ErrUnsupported)
 	case snapshot.BuildForTesting && snapshot.Kind != model.Build:
 		return model.Profile{}, fmt.Errorf("%w: only a build template snapshot may build for testing", ErrInvalid)
 	case snapshot.Products != nil && (!snapshot.Kind.Tests() || flutter != nil || !ValidProductsRef(*snapshot.Products)):

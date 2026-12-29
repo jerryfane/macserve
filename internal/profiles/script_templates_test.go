@@ -414,3 +414,52 @@ func TestConcurrentScriptTemplate(t *testing.T) {
 		})
 	}
 }
+
+// A repository without an Xcode project names none: it gets its script jobs
+// and no other template serves it, so pull requests get no build (#364).
+func TestScriptOnlyRepoConfig(t *testing.T) {
+	const data = `{"version":1,"work_dir":".","script":{"shards":{"check":{"run":"ci/check.sh","prebuild":false}}}}`
+	config := parseConfig(t, data)
+	if encoded, err := json.Marshal(config); err != nil || string(encoded) != data {
+		t.Fatalf("re-encoded as %s %v", encoded, err)
+	}
+	a, err := templatesFile(t, scriptTemplate).Resolve(scriptRequest(t, "check"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived, err := profiles.Derive(a.Profile, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (model.Command{Executable: "/bin/bash", Args: []string{"${CHECKOUT}/ci/check.sh"}}); len(derived.Prepare) != 0 || !reflect.DeepEqual(derived.Run, want) {
+		t.Fatalf("prepare %+v run %+v", derived.Prepare, derived.Run)
+	}
+	recipe := model.RepoRecipe{ConfigSHA256: strings.Repeat("0", 64), Config: config, WorkDir: derived.WorkDir, Prepare: derived.Prepare, Run: derived.Run, Shard: "check"}
+	if effective, err := profiles.Effective(a.Profile, &recipe); err != nil || !reflect.DeepEqual(effective, derived) {
+		t.Fatalf("effective %+v %v", effective, err)
+	}
+	for _, kind := range []model.Kind{model.Build, model.UnitTest, model.SimulatorUITest, model.IOSArchive} {
+		snapshot := a.Profile
+		snapshot.Kind = kind
+		if _, err := profiles.Derive(snapshot, config); !errors.Is(err, profiles.ErrUnsupported) {
+			t.Errorf("%s template: %v", kind, err)
+		}
+	}
+	with := func(member string) string { return strings.Replace(data, `"script"`, member+`,"script"`, 1) }
+	for name, refused := range map[string]string{
+		"no script":        `{"version":1,"work_dir":"."}`,
+		"default prebuild": strings.Replace(data, `,"prebuild":false`, "", 1),
+		"prebuild":         strings.Replace(data, "false", "true", 1),
+		"one prebuild":     strings.Replace(data, `{"check"`, `{"app":{"run":"app.sh"},"check"`, 1),
+		"scheme alone":     with(`"scheme":"App"`),
+		"project alone":    with(`"project":"App.xcodeproj"`),
+		"xcodegen":         with(`"xcodegen":true`),
+		"packages":         with(`"resolve_packages":true`),
+		"unit tests":       with(`"unit_test":{"shards":{"a":["T/C"]}}`),
+		"ui tests":         with(`"ui_test":{"shards":{"a":["T/C"]}}`),
+	} {
+		if _, err := profiles.ParseRepoConfig([]byte(refused)); !errors.Is(err, profiles.ErrRepoConfig) {
+			t.Errorf("%s: got %v for %s", name, err, refused)
+		}
+	}
+}
