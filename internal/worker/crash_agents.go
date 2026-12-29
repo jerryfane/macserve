@@ -171,10 +171,11 @@ var sharedAgentExecutables = map[string]bool{
 // takes the admission once more, which needs its two clean snapshots as
 // always (Engine.Recover). The admission's snapshot authorizes nothing:
 // each of the cleanup's own snapshots is a fresh census, and if one holds
-// any residual process that is not an idle agent, or no audited process is
-// gone without a verified relaunch (the refusal it exists for), the cleanup
-// stops with errIdleAgentsRefused without signalling that snapshot, and the
-// admission's refusal stands, as before. Otherwise it signals those idle
+// any residual process that is not an idle agent, or holds idle agents while
+// no audited process is gone without a verified relaunch (the refusal it
+// exists for), the cleanup stops with errIdleAgentsRefused without signalling
+// that snapshot, and the admission's refusal stands, as before. One without
+// any residual process counts toward settling. Otherwise it signals those idle
 // agents alone, each re-verified for its exact instance (PID and start)
 // right before its signal, by quiesce's escalation (SIGTERM, then SIGKILL;
 // survivors and the settle bound end it inconclusive, since its census is
