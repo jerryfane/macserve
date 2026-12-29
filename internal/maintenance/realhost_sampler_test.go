@@ -18,7 +18,7 @@ import (
 
 // TestRealHostHealthSampler (v0.1.16 real-host harness) runs the maintenance
 // observation that needs no root over the harness's workspace root while the
-// worker harness builds: accountBytes (the production census, allocated bytes
+// worker harness builds: hostCensus (the production census, allocated bytes
 // for regular files) and memoryPressure, and the controller's
 // accounted-bytes gate. For comparison it also sums the same tree under the
 // v0.1.15 rule (max(logical, allocated) per node) and logical sizes. The
@@ -52,7 +52,7 @@ func TestRealHostHealthSampler(t *testing.T) {
 		if root := strings.TrimSpace(string(data)); root != "" {
 			begun := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			accounted, _, accountErr := accountBytes(ctx, []string{root}, "", 0)
+			accounted, _, accountErr := hostCensus("", 0).account(ctx, []string{root})
 			cancel()
 			elapsed := time.Since(begun)
 			logical, legacy, entries, walkErr := legacyCensus(root)

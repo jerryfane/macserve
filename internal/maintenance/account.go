@@ -36,11 +36,18 @@ import (
 // products is the part of total charged beneath the controller's products
 // pool (productsRoot); the service budget leaves it to the pool's own cap
 // (health.LaneAccountedBytes).
-// Of worker.SharedTempDir, where every account writes, only the entries the
-// job account owns are charged, each with all it holds; the others are not
-// opened.
+// After roots it walks worker.SharedTempDir, where every account writes: only
+// the entries the job account owns there are charged, each with all it holds;
+// the others are neither opened nor counted toward the entry bound.
 func accountBytes(ctx context.Context, roots []string, jobHome string, jobUID uint32) (total, products int64, err error) {
-	return census{base: "/", statat: unix.Fstatat, mounts: mounttable.Read, jobHome: jobHome, workspaces: workspaceRoot, jobUID: jobUID, products: productsRoot, shared: worker.SharedTempDir}.account(ctx, roots)
+	c := hostCensus(jobHome, jobUID)
+	c.shared = worker.SharedTempDir
+	return c.account(ctx, roots)
+}
+
+// hostCensus is accountBytes's census without the shared temp dir.
+func hostCensus(jobHome string, jobUID uint32) census {
+	return census{base: "/", statat: unix.Fstatat, mounts: mounttable.Read, jobHome: jobHome, workspaces: workspaceRoot, jobUID: jobUID, products: productsRoot}
 }
 
 // productsRoot is the controller's products pool of test products
@@ -73,9 +80,14 @@ type census struct {
 	// meets it first, so bytes shared with anything outside may count
 	// only as total: never more reported apart than the pool holds.
 	products string
-	// shared, when set, is the root of which only jobUID's entries count.
+	// shared, when set, is one more root, walked last, of which only
+	// jobUID's entries count.
 	shared string
+	// maxEntries bounds the entries accounted, maxCensusEntries when 0.
+	maxEntries int
 }
+
+const maxCensusEntries = 1000000
 
 const (
 	// Root-relative mount point and backing directory of the CoreDevice devicefs.
@@ -157,7 +169,10 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 	}
 	seen := map[inode]bool{}
 	var total, pool int64
-	entries := 0
+	entries, maxEntries := 0, c.maxEntries
+	if maxEntries == 0 {
+		maxEntries = maxCensusEntries
+	}
 	// The accepted mounts (acceptedMount), by device, with where each was
 	// found; each must be unchanged when the census ends.
 	type accepted struct {
@@ -166,6 +181,8 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 	}
 	var skipped []accepted
 	rootPath := ""
+	// inShared is whether the root being walked is c.shared.
+	inShared := false
 	// poolRel is c.products relative to rootPath, "" when outside it.
 	poolRel := ""
 	var walk func(int, string, string, uint64, int, bool) error
@@ -176,10 +193,6 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries++
-		if entries > 1000000 || depth > 128 {
-			return fail(errors.New("mutable census bound exceeded"))
-		}
 		var st unix.Stat_t
 		if err := statat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if errors.Is(err, unix.ENOENT) {
@@ -187,9 +200,12 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 			}
 			return fail(err)
 		}
-		inShared := c.shared != "" && rootPath == c.shared
 		if inShared && depth == 1 && st.Uid != c.jobUID {
 			return nil
+		}
+		entries++
+		if entries > maxEntries || depth > 128 {
+			return fail(errors.New("mutable census bound exceeded"))
 		}
 		if uint64(st.Dev) != device {
 			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -293,7 +309,11 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		}
 		return nil
 	}
-	for _, root := range roots {
+	if c.shared != "" {
+		roots = append(slices.Clone(roots), c.shared)
+	}
+	for i, root := range roots {
+		inShared = c.shared != "" && i == len(roots)-1
 		if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
 			return -1, -1, errors.New("invalid mutable root")
 		}

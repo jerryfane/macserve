@@ -31,11 +31,11 @@ func TestInspectCensusCountsJobTempDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	withoutTemp, _, err := accountBytes(context.Background(), []string{varRoot, homeRoot}, homeRoot, uint32(os.Geteuid()))
+	withoutTemp, _, err := hostCensus(homeRoot, uint32(os.Geteuid())).account(context.Background(), []string{varRoot, homeRoot})
 	if err != nil {
 		t.Fatal(err)
 	}
-	withTemp, _, err := accountBytes(context.Background(), []string{varRoot, homeRoot, tempRoot}, homeRoot, uint32(os.Geteuid()))
+	withTemp, _, err := hostCensus(homeRoot, uint32(os.Geteuid())).account(context.Background(), []string{varRoot, homeRoot, tempRoot})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +43,9 @@ func TestInspectCensusCountsJobTempDir(t *testing.T) {
 		t.Fatalf("expected temp dir bytes to increase census: withTemp=%d withoutTemp=%d", withTemp, withoutTemp)
 	}
 
+	run := func(ctx context.Context, roots []string, jobHome string, jobUID uint32) (int64, int64, error) {
+		return hostCensus(jobHome, jobUID).account(ctx, roots)
+	}
 	makePhase := func() inspectPhase {
 		return inspectPhase{
 			identity:   func() error { return nil },
@@ -55,7 +58,7 @@ func TestInspectCensusCountsJobTempDir(t *testing.T) {
 			mid: func(_ context.Context, obs *Observation) error {
 				return nil
 			},
-			census:     accountBytes,
+			census:     run,
 			postCensus: func(context.Context, protectedInputs) (CoexistenceState, error) { return CoexistenceState{}, nil },
 		}
 	}
@@ -73,6 +76,7 @@ func TestInspectCensusCountsJobTempDir(t *testing.T) {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 	bg := newBackground(bgCtx)
+	bg.census.run = run
 	bg.baseline.run = func(context.Context, guiBaselineKey) (string, []worker.ProcessIdentity, error) {
 		return "boot-1", nil, nil
 	}
@@ -143,13 +147,49 @@ func TestCensusCountsOnlyJobEntriesOfSharedTempDir(t *testing.T) {
 		}
 		return unix.Openat(fd, name, flags, mode)
 	}
-	total, _, err := census{base: "/", statat: statat, openat: openat, jobUID: jobUID, shared: root}.account(context.Background(), []string{root})
+	// An ordinary root before it is charged in full, whoever owns it.
+	home := censusFixtureDir(t)
+	censusFixtureFile(t, filepath.Join(home, "home-file"), 4096)
+	want := censusFixtureBytes(t, home) + censusFixtureBytes(t, filepath.Join(home, "home-file")) +
+		censusFixtureBytes(t, owned) + censusFixtureBytes(t, filepath.Join(owned, "nested")) + censusFixtureBytes(t, filepath.Join(root, "job-file"))
+	// home, home-file, the shared directory, owned, nested and job-file: the
+	// other account's entry does not use up the bound.
+	c := census{base: "/", statat: statat, openat: openat, jobUID: jobUID, shared: root, maxEntries: 6}
+	total, _, err := c.account(context.Background(), []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := censusFixtureBytes(t, owned) + censusFixtureBytes(t, filepath.Join(owned, "nested")) + censusFixtureBytes(t, filepath.Join(root, "job-file"))
 	if total != want {
-		t.Fatalf("shared temp dir charged %d bytes, want the job account's %d", total, want)
+		t.Fatalf("census charged %d bytes, want the home's and the job account's %d", total, want)
+	}
+	c.maxEntries = 5
+	if total, _, err := c.account(context.Background(), []string{home}); err == nil {
+		t.Fatalf("census of 6 entries passed a bound of 5 (%d bytes)", total)
+	}
+}
+
+// The production census adds the shared temp dir to whatever roots it gets.
+func TestAccountBytesCountsSharedTempDir(t *testing.T) {
+	if _, err := os.Stat(worker.SharedTempDir); err != nil {
+		t.Skip("no shared temp dir on this platform")
+	}
+	dir, err := os.MkdirTemp(worker.SharedTempDir, "macserve-census-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	censusFixtureFile(t, filepath.Join(dir, "file"), 1<<20)
+	home := censusFixtureDir(t)
+	without, _, err := hostCensus(home, uint32(os.Geteuid())).account(context.Background(), []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, _, err := accountBytes(context.Background(), []string{home}, home, uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if with < without+1<<20 {
+		t.Fatalf("census charged %d bytes, %d without the shared temp dir: its 1 MiB file is missing", with, without)
 	}
 }
 
@@ -164,7 +204,7 @@ func TestMutableAccountingAcceptsNamedPipe(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	total, _, err := accountBytes(ctx, []string{root}, root, uint32(os.Geteuid()))
+	total, _, err := hostCensus(root, uint32(os.Geteuid())).account(ctx, []string{root})
 	if err != nil {
 		t.Fatal(err)
 	}
