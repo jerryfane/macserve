@@ -84,7 +84,8 @@ PS_STDOUT_LIMIT = 8 << 20
 PS_STDERR_LIMIT = 8 << 10
 
 
-# Every code a receipt or the public log may name; ci.py's allowlist is the same.
+# Every code a receipt or the public log may name, besides unclassified_failure,
+# which stands for any other. ci.py publishes from this same set.
 FAILURE_CODES = frozenset({
     'child_group_leftovers', 'cleanup_deadline_exceeded', 'cleanup_failure',
     'cleanup_verification_failure', 'command_exit_nonzero', 'command_not_started',
@@ -685,13 +686,16 @@ def main():
         outputs.sync_logs()
     except BaseException:
         monitor.fail('log_sync_failure')
-    if monitor.interrupted is not None:
+    # Read once: a signal arriving from here on must not set an exit status
+    # without its recorded reason.
+    interrupted = monitor.interrupted
+    if interrupted is not None:
         monitor.fail('interrupted')
     if monitor.started is None:
         monitor.fail('command_not_started')
     result = 0 if not monitor.failures else 1
-    if monitor.interrupted is not None:
-        result = 128 + monitor.interrupted
+    if interrupted is not None:
+        result = 128 + interrupted
     try:
         if outputs.receipt is None:
             raise MonitorProblem('receipt_unavailable')

@@ -6,6 +6,7 @@ confined to one exclusive directory and fixed tools. No private inputs accepted.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,10 @@ ARCHIVE_SHA = '9440aedf29fa10b9fb879f018cdd034162c20527732176e999d239d566647ba2'
 ARCHIVE_URL = 'https://codeload.github.com/jerryfane/macserve/tar.gz/refs/tags/v0.1.16'
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+# By file path: python -I keeps this directory out of sys.path.
+BUDGET_SPEC = importlib.util.spec_from_file_location('native_budget', HERE / 'budget.py')
+budget = importlib.util.module_from_spec(BUDGET_SPEC)
+BUDGET_SPEC.loader.exec_module(budget)
 PYTHON = [sys.executable, '-I', '-S', '-B']
 EXPORT_NAMES = {'build-provenance.json', 'public-corpus.json', 'provenance.json', 'command-receipts.json', 'SHA256SUMS'}
 TOOLS = ['checks/native-history-fixture/public_contract.py',
@@ -32,21 +37,6 @@ PUBLIC_STAGES = frozenset({
     'go-version', 'runner-memory', 'download-archive', 'prepare-source',
     'download-modules', 'verify-modules', 'compile-history', 'compile-oracle',
     'native-corpus',
-})
-PUBLIC_FAILURE_CODES = frozenset({
-    'child_group_leftovers', 'cleanup_deadline_exceeded', 'cleanup_failure',
-    'cleanup_verification_failure', 'command_exit_nonzero', 'command_not_started',
-    'deadline_exceeded', 'descendant_escaped_owned_group', 'group_signal_failure',
-    'group_verification_failure', 'interrupted', 'invalid_arguments',
-    'invalid_budget', 'invalid_command', 'invalid_label', 'invalid_new_log_directory',
-    'invalid_ps_leader', 'invalid_ps_snapshot', 'leader_reap_failure',
-    'log_sync_failure', 'missing_command_separator', 'monitor_failure',
-    'noncanonical_output_path', 'output_drain_timeout', 'output_write_failure',
-    'owned_group_not_verified_gone', 'owned_group_remains', 'pipe_close_failure',
-    'ps_cleanup_failure', 'ps_deadline_exceeded', 'ps_failed',
-    'ps_output_limit_exceeded', 'receipt_unavailable', 'rss_budget_exceeded',
-    'rss_unmeasured', 'sampling_gap_exceeded', 'setup_failure',
-    'stdout_limit_exceeded', 'stderr_limit_exceeded', 'unsupported_python_version',
 })
 
 PUBLIC_TIMINGS = ('elapsed_seconds', 'deadline_overshoot_seconds',
@@ -81,7 +71,7 @@ def public_failure(work, label, monitor_exit):
         require(isinstance(failures, list) and len(failures) <= 64 and
                 all(isinstance(code, str) for code in failures), 'invalid failure codes')
         summary['reasons'] = [
-            code if code in PUBLIC_FAILURE_CODES else 'unclassified_failure'
+            code if code in budget.FAILURE_CODES else 'unclassified_failure'
             for code in failures] or ['unclassified_failure']
         exit_code = receipt.get('command_exit_code')
         if type(exit_code) is int and -255 <= exit_code <= 255:
