@@ -169,6 +169,46 @@ func TestAppJWTScopedCacheAndFreshRepositoryIdentity(t *testing.T) {
 	}
 }
 
+// #476: a caller waits for a token another caller is minting only until its
+// own context ends.
+func TestTokenWaitEndsWithTheCallersContext(t *testing.T) {
+	minting, release := make(chan struct{}), make(chan struct{})
+	mint := func(context.Context, string) (InstallationToken, error) {
+		close(minting)
+		<-release
+		return InstallationToken{}, errors.New("mint failed")
+	}
+	c, err := NewBrokered(BrokeredOptions{AppID: 12, Tokens: mint, Repositories: map[string]int64{testRepo: 56}, HTTP: HTTPOptions{BaseURL: "http://127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.SourceToken(context.Background(), testRepo)
+		first <- err
+	}()
+	<-minting
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() {
+		_, _, err := c.RegularFile(ctx, testRepo, testSHA, ".macserve.json", 1024)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("waiting read = %v, want its own deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the read still waits for another caller's token")
+	}
+	close(release)
+	if err := <-first; err == nil {
+		t.Error("the failed mint returned a token")
+	}
+}
+
 func TestAppConcurrentTokenRequestsMintOnce(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
