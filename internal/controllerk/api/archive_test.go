@@ -18,11 +18,19 @@ import (
 const archiveToken = "5555555555555555555555555555555555555555555555555555555555555555"
 
 // fakeHeads answers every resolution with head or err and records each
-// repository it resolved.
+// repository it resolved. file answers the file reads; nil fails them.
 type fakeHeads struct {
 	head  githubapi.BranchHead
 	err   error
 	repos []string
+	file  func(repo, sha, name string) ([]byte, bool, error)
+}
+
+func (f *fakeHeads) RegularFile(_ context.Context, repo, sha, name string, _ int) ([]byte, bool, error) {
+	if f.file == nil {
+		return nil, false, errors.New("file unavailable")
+	}
+	return f.file(repo, sha, name)
 }
 
 func (f *fakeHeads) DefaultBranchHead(_ context.Context, repo string) (githubapi.BranchHead, error) {
@@ -32,7 +40,7 @@ func (f *fakeHeads) DefaultBranchHead(_ context.Context, repo string) (githubapi
 
 // archiveSetup serves an ios_archive template and a build template for
 // themartianapp to a principal with scopes, resolving heads through heads.
-func archiveSetup(t *testing.T, heads BranchHeads, scopes ...string) (*fixture, model.Request) {
+func archiveSetup(t *testing.T, heads GitHub, scopes ...string) (*fixture, model.Request) {
 	t.Helper()
 	f := setup(t)
 	base := model.Template{Version: 1, Owners: []string{"themartianapp"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Example.app/Contents/Developer"}
@@ -46,7 +54,7 @@ func archiveSetup(t *testing.T, heads BranchHeads, scopes ...string) (*fixture, 
 	if err := f.db.ReplacePrincipals(context.Background(), []controllerconfig.Principal{f.owner, principal(archiveToken, "releaser", "themartianapp/*", scopes...)}); err != nil {
 		t.Fatal(err)
 	}
-	f.options.Profiles, f.options.BranchHeads = registry, heads
+	f.options.Profiles, f.options.GitHub = registry, heads
 	if f.handler, err = New(f.options); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +199,7 @@ func TestCapabilitiesListArchiveTemplate(t *testing.T) {
 
 // flutterArchiveSetup is archiveSetup with a Flutter archive template, the only
 // kind whose release may carry dart_defines.
-func flutterArchiveSetup(t *testing.T, heads BranchHeads) (*fixture, model.Request) {
+func flutterArchiveSetup(t *testing.T, heads GitHub) (*fixture, model.Request) {
 	t.Helper()
 	f := setup(t)
 	pin := &model.FlutterPin{Version: "3.41.9", SDKSHA256: strings.Repeat("1", 64), RubySHA256: strings.Repeat("2", 64), CocoaPodsVersion: "1.16.2", GemsSHA256: strings.Repeat("3", 64)}
@@ -203,7 +211,7 @@ func flutterArchiveSetup(t *testing.T, heads BranchHeads) (*fixture, model.Reque
 	if err := f.db.ReplacePrincipals(context.Background(), []controllerconfig.Principal{f.owner, principal(archiveToken, "releaser", "themartianapp/*", "jobs:submit", "jobs:read", "release:archive")}); err != nil {
 		t.Fatal(err)
 	}
-	f.options.Profiles, f.options.BranchHeads = registry, heads
+	f.options.Profiles, f.options.GitHub = registry, heads
 	if f.handler, err = New(f.options); err != nil {
 		t.Fatal(err)
 	}

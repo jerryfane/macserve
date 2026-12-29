@@ -400,13 +400,19 @@ request carries `build_for_testing`, and validation requires the expected flag. 
 build profile as a producer when a policy matrix entry names it as its `build`, and admits that entry's shards
 from its products ([Build once](receipts-and-github.md#build-once-shards-run-from-their-builds-test-products)).
 
+**Check at submission.** With a GitHub App configured, submitting an org template job reads the `.macserve.json` of
+its commit and refuses a job it cannot serve with `422 repo_config_mismatch`: the file is missing or invalid, or has
+no such shard (the message names the shards it has). When GitHub does not answer within 10 seconds, or the controller
+has no GitHub App, the job is admitted and the worker makes the same check before the first command.
+
 <a id="test-lists"></a>
 **Test lists.** A `unit_test` or `simulator_ui_test` template request may carry `"only": ["HerdrUITests/ChatTests",
 "HerdrUITests/PairingLinkTests/testX"]`, run in place of its shard's selectors (any other recipe refuses it; without
 it the request, its digest and its idempotency are as before). `shard` stays required and must exist in
 `.macserve.json`. Submission refuses as `400 invalid_request` a list that a shard could not hold: empty, more than 32
-selectors, a malformed or repeated selector, or one inside another; also one of more than 8192 bytes in all. Before
-the build the job fails when a selector names a test target that no shard of the section uses. The listed selectors
+selectors, a malformed or repeated selector, or one inside another; also one of more than 8192 bytes in all. A
+selector that names a test target no shard of the section uses is refused by the check at submission above, or
+fails the job before the build. The listed selectors
 are the job's required tests, so a run in which any of them executed no test fails. The list is in the job's
 `requested`, and in the signed receipt's `request`;
 receipt validation refuses a list's receipt where the shard's is expected, and the reverse. The `profile_digest` is

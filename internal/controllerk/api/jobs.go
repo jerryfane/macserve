@@ -40,7 +40,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, p controllercon
 			return
 		}
 		var replay bool
-		job, replay, err = Submit(r.Context(), h.Store, h.Profiles, h.BranchHeads, p, keys[0], request, h.Now())
+		job, replay, err = Submit(r.Context(), h.Store, h.Profiles, h.GitHub, p, keys[0], request, h.Now())
 		if !replay {
 			status = http.StatusAccepted
 		}

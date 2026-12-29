@@ -130,9 +130,10 @@ func serveController(parent context.Context, config controllerconfig.Config) err
 	}
 	apiOptions := api.Options{Store: db, Profiles: registry, Status: runtime.Status, Artifact: runtime.Artifact, Receipt: runtime.Receipt, ReceiptManifest: integrations.keyholder.Manifest, JobQoS: runtime.SetJobQoS, JobPause: runtime.PauseJob, JobResume: runtime.ResumeJob, ServiceVersion: buildVersion().Version}
 	// Only the GitHub App resolves the default-branch head an ios_archive
-	// job must build; without one, archive admission is refused.
+	// job must build (without one, archive admission is refused) and reads
+	// the .macserve.json a template job is checked against.
 	if integrations.app != nil {
-		apiOptions.BranchHeads = integrations.app
+		apiOptions.GitHub = integrations.app
 	}
 	if signerKey != nil {
 		apiOptions.Sign, apiOptions.SignerKey = runtime.Sign, signerKey
