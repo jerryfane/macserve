@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -38,31 +39,69 @@ func templateJob(t *testing.T) model.Job {
 
 // #269: a job refused before its workspace is given to the job account names
 // only the refusal, in its reason and in its log. The checks of job-owned
-// files must not run on the worker's own: here every file they would look at
-// appears hardlinked, which they refuse and cleanup does not.
+// files must not run on the worker's own: during finalization every regular
+// file appears hardlinked, which the workspace pass (lstatAt) and the lockfile
+// check (fstatFD) refuse and cleanup does not, and a required artifact is
+// missing, which the collection reports.
 func TestEarlyRefusalNamesOnlyItsCause(t *testing.T) {
-	saved := lstatAt
-	t.Cleanup(func() { lstatAt = saved })
-	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
-		err := saved(fd, name, st, flags)
-		if err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
-			st.Nlink = 2
-		}
-		return err
+	generated := fixtureJob(t, model.Build)
+	generated.Profile.GeneratedFiles = []model.GeneratedFile{{Path: "README.txt", Content: "overwrite"}}
+	generated.Profile.Artifacts = []model.ArtifactRule{{Path: "checkout/out", Required: true}}
+	resignJob(t, &generated)
+	for name, test := range map[string]struct {
+		job    model.Job
+		files  map[string]string
+		reason string
+	}{
+		"refused configuration": {templateJob(t), map[string]string{".macserve.json": `{"version":1,"bogus":true}`, "Package.resolved": "{}"}, "repository has no valid .macserve.json"},
+		"generated file exists": {generated, map[string]string{"README.txt": "hello\n", "Package.resolved": "{}"}, "README.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink := &finalizingStderrSink{}
+			savedLstat, savedFstat := lstatAt, fstatFD
+			t.Cleanup(func() { lstatAt, fstatFD = savedLstat, savedFstat })
+			hardlinked := func(st *unix.Stat_t, err error) error {
+				if err == nil && sink.finalizing.Load() && st.Mode&unix.S_IFMT == unix.S_IFREG {
+					st.Nlink = 2
+				}
+				return err
+			}
+			lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+				return hardlinked(st, savedLstat(fd, name, st, flags))
+			}
+			fstatFD = func(fd int, st *unix.Stat_t) error {
+				return hardlinked(st, savedFstat(fd, st))
+			}
+			engine := engineFixture(t, &fakeRunner{})
+			source, data := checkoutFixture(t, test.files)
+			result, err := engine.Execute(context.Background(), test.job, source, bytes.NewReader(data), nil, sink)
+			if err == nil || result.State != model.Failed || !result.CleanupOK {
+				t.Fatalf("refused job: %+v %v", result, err)
+			}
+			if !sink.finalizing.Load() {
+				t.Fatal("the job never reached finalization")
+			}
+			if !strings.Contains(result.Reason, test.reason) || strings.Contains(result.Reason, "\n") {
+				t.Fatalf("reason = %q, want only %q", result.Reason, test.reason)
+			}
+			if got := sink.text.String(); got != "macserve: "+result.Reason+"\n" {
+				t.Fatalf("log = %q, want the reason %q", got, result.Reason)
+			}
+		})
 	}
-	engine := engineFixture(t, &fakeRunner{})
-	source, data := checkoutFixture(t, map[string]string{".macserve.json": `{"version":1,"bogus":true}`, "Package.resolved": "{}"})
-	sink := &stderrSink{}
-	result, err := engine.Execute(context.Background(), templateJob(t), source, bytes.NewReader(data), nil, sink)
-	if err == nil || result.State != model.Failed || !result.CleanupOK {
-		t.Fatalf("refused job: %+v %v", result, err)
+}
+
+// finalizingStderrSink is a stderrSink that records the start of finalization.
+type finalizingStderrSink struct {
+	stderrSink
+	finalizing atomic.Bool
+}
+
+func (s *finalizingStderrSink) Stage(state model.State) error {
+	if state == model.Finalizing {
+		s.finalizing.Store(true)
 	}
-	if !strings.Contains(result.Reason, "repository has no valid .macserve.json") || strings.Contains(result.Reason, "\n") {
-		t.Fatalf("reason = %q, want only the refused configuration", result.Reason)
-	}
-	if got := sink.text.String(); got != "macserve: "+result.Reason+"\n" {
-		t.Fatalf("log = %q, want the reason %q", got, result.Reason)
-	}
+	return nil
 }
 
 // checkoutFixture is a git-archive-shaped tar of files (and directories, for

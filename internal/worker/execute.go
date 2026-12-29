@@ -1232,11 +1232,6 @@ func (x *execution) checkLockfiles(ctx context.Context) error {
 	}
 	flutter := flutterPin(x.job.Profile) != nil
 	after, err := lockfiles(ctx, x.root, owner, flutter)
-	if x.result.Observation.LockfileDigests == nil {
-		// The job failed before its lockfiles were first digested (a refused
-		// .macserve.json or Flutter preflight): nothing is tracked yet.
-		return err
-	}
 	for name, digest := range x.result.Observation.LockfileDigests {
 		if after[name] != digest {
 			err = errors.Join(err, fmt.Errorf("tracked dependency lockfile mutated: %s", name))
