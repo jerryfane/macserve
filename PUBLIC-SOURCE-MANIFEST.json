@@ -22,9 +22,9 @@
       "sha256": "856476af1c0a77d0ec42e0816e9eac3f0dca63a3455edbd687c94c92392871ea"
     },
     {
-      "bytes": 29142,
+      "bytes": 30268,
       "path": "checks/native-history-fixture/budget.py",
-      "sha256": "509fac81e4aa9c7646faf8766a75f932bdba72f08eb161dc113cdd65f606221f"
+      "sha256": "cbee3f28897060fe23fc60d98697fc289e87e8f6a8ca17700d7caad8c0bd7cb2"
     },
     {
       "bytes": 21835,
