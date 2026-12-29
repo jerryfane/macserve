@@ -41,6 +41,7 @@ type execution struct {
 	ranRecipe       bool
 	runOrdinaryExit bool
 	runnerLaunch    *runnerLaunchScanner
+	scriptErrors    *scriptErrors
 	// archiveSealed records that archiveEvidence wrote an ios_archive job's
 	// sealed archive and signing manifest into the protected evidence root.
 	archiveSealed bool
@@ -476,6 +477,9 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		if returned != nil {
 			result.Reason = PublicReason(returned)
 		}
+		if result.State == model.Failed && runErr != nil && x.scriptErrors != nil {
+			result.Reason = x.scriptErrors.appendTo(result.Reason)
+		}
 		if result.State == model.Failed && result.CleanupOK && !result.LogsTruncated &&
 			x.runOrdinaryExit && independentErr == nil && result.ExitCode != nil &&
 			x.runnerLaunch != nil &&
@@ -673,7 +677,17 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		runStdout = x.runnerLaunch.wrap(runStdout)
 		runStderr = x.runnerLaunch.wrap(runStderr)
 	}
+	var scriptOut, scriptErr *scriptErrorWriter
+	if job.Request.Kind == model.SimulatorScript {
+		x.scriptErrors = &scriptErrors{}
+		scriptOut, scriptErr = x.scriptErrors.wrap(runStdout), x.scriptErrors.wrap(runStderr)
+		runStdout, runStderr = scriptOut, scriptErr
+	}
 	x.runOrdinaryExit, runErr = x.recipe(ctx, x.job.Profile.Run, x.job.Profile.StallTimeout(), runStdout, runStderr, x.runEnvironment()...)
+	if x.scriptErrors != nil {
+		scriptOut.flush()
+		scriptErr.flush()
+	}
 	if runErr == nil && job.Request.Kind == model.IOSArchive {
 		var settingsErr error
 		archiveSettings, settingsErr = x.queryArchiveSettings(ctx)
