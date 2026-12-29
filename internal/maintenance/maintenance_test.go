@@ -158,20 +158,20 @@ func TestMutableAccountingDoesNotFollowLinksOrDoubleCountRoots(t *testing.T) {
 	if err = os.Symlink("/nonexistent-outside-accounted-tree", filepath.Join(nested, "outside")); err != nil {
 		t.Fatal(err)
 	}
-	before, _, err := accountBytes(context.Background(), []string{root}, "", 0)
+	before, _, err := hostCensus("", 0).account(context.Background(), []string{root})
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, _, err := accountBytes(context.Background(), []string{root, nested}, "", 0)
+	after, _, err := hostCensus("", 0).account(context.Background(), []string{root, nested})
 	if err != nil || after != before || after < 8192 {
 		t.Fatalf("overlap count %d %d: %v", before, after, err)
 	}
-	if _, _, err = accountBytes(context.Background(), []string{filepath.Join(nested, "outside")}, "", 0); err == nil {
+	if _, _, err = hostCensus("", 0).account(context.Background(), []string{filepath.Join(nested, "outside")}); err == nil {
 		t.Fatal("symlink mutable root accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if n, _, err := accountBytes(ctx, []string{root}, "", 0); err == nil || n != -1 {
+	if n, _, err := hostCensus("", 0).account(ctx, []string{root}); err == nil || n != -1 {
 		t.Fatalf("canceled census trusted: %d %v", n, err)
 	}
 }

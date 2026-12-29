@@ -68,7 +68,7 @@ func TestMutableAccountingChargesSparseFilesAllocatedBytes(t *testing.T) {
 		t.Skipf("filesystem does not keep sparse files: %d bytes allocated", st.Blocks*512)
 	}
 	want := censusFixtureBytes(t, root) + censusFixtureBytes(t, cache) + st.Blocks*512
-	n, _, err := accountBytes(context.Background(), []string{root}, "", 0)
+	n, _, err := hostCensus("", 0).account(context.Background(), []string{root})
 	if err != nil || n != want || n >= 1<<30 {
 		t.Fatalf("sparse file charged by logical size: bytes=%d want=%d err=%v", n, want, err)
 	}
@@ -327,7 +327,7 @@ func TestMutableAccountingFileGrowthUsesLiveObservations(t *testing.T) {
 		t.Fatalf("live file write invalidated observation: bytes=%d want=%d err=%v", n, before, err)
 	}
 	after := censusFixtureBytes(t, root) + censusFixtureBytes(t, payload)
-	n, _, err = accountBytes(context.Background(), []string{root}, "", 0)
+	n, _, err = hostCensus("", 0).account(context.Background(), []string{root})
 	if err != nil || n != after || n <= 32*1024 {
 		t.Fatalf("next observation lost budget excess: bytes=%d want=%d err=%v", n, after, err)
 	}
@@ -390,14 +390,14 @@ func TestMutableAccountingHardlinksAndAncestorSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := censusFixtureBytes(t, root) + censusFixtureBytes(t, payload)
-	n, _, err := accountBytes(context.Background(), []string{root}, "", 0)
+	n, _, err := hostCensus("", 0).account(context.Background(), []string{root})
 	if err != nil || n != want {
 		t.Fatalf("hardlink counted twice: bytes=%d want=%d err=%v", n, want, err)
 	}
 	if err := os.Symlink(base, filepath.Join(base, "linked-parent")); err != nil {
 		t.Fatal(err)
 	}
-	n, _, err = accountBytes(context.Background(), []string{filepath.Join(base, "linked-parent", "root")}, "", 0)
+	n, _, err = hostCensus("", 0).account(context.Background(), []string{filepath.Join(base, "linked-parent", "root")})
 	if err == nil || n != -1 {
 		t.Fatalf("followed ancestor symlink: bytes=%d err=%v", n, err)
 	}
