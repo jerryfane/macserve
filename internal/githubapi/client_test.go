@@ -209,6 +209,53 @@ func TestTokenWaitEndsWithTheCallersContext(t *testing.T) {
 	}
 }
 
+// #477 review: checking the learned ID of an owner-approved repository does
+// not wait for a token another caller began minting meanwhile.
+func TestRepositoryIdentityDoesNotWaitForAnotherMint(t *testing.T) {
+	const repo, other = "example-org/a", "example-org/b"
+	minting, release := make(chan struct{}), make(chan struct{})
+	mint := func(_ context.Context, name string) (InstallationToken, error) {
+		if name == other {
+			close(minting)
+			<-release
+			return InstallationToken{}, errors.New("mint failed")
+		}
+		return InstallationToken{Token: "scoped", ExpiresAt: time.Now().Add(time.Hour), RepositoryID: 56}, nil
+	}
+	var c *Client
+	first := make(chan error, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() {
+			_, err := c.SourceToken(context.Background(), other)
+			first <- err
+		}()
+		<-minting
+		writeJSON(t, w, Repository{ID: 56, FullName: repo, Owner: RepositoryOwner{Login: "example-org"}})
+	}))
+	defer s.Close()
+	c, err := NewBrokered(BrokeredOptions{AppID: 12, Tokens: mint, Owners: []string{"example-org"}, HTTP: HTTPOptions{BaseURL: s.URL, Client: s.Client()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := c.Repository(context.Background(), repo)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Errorf("repository = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the identity check waits for another repository's token")
+	}
+	close(release)
+	if err := <-first; err == nil {
+		t.Error("the failed mint returned a token")
+	}
+}
+
 func TestAppConcurrentTokenRequestsMintOnce(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
