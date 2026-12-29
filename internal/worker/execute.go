@@ -307,8 +307,10 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	var archiveSettings *archiveBuildSettings
 	// Only the job's deadline (ctx) and its preparation budget make it timed
 	// out. Any other expired deadline, such as a process cleanup's, is the
-	// worker's and fails the job (#233).
+	// worker's and fails the job (#233). prepareCtx is nil once preparation
+	// succeeded: a budget that expired as it ended stopped nothing (#385).
 	var prepareCtx context.Context
+	var prepareCancel context.CancelFunc
 	defer func() {
 		cut := func(step string, err error) {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -370,12 +372,14 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 				archiveCtx, archiveCancel = context.WithTimeout(context.Background(), ArchiveEvidenceTimeout)
 				defer archiveCancel()
 				start := time.Now()
-				returned = errors.Join(returned, evidence.Reread(archiveCtx, func() error {
+				archiveErr := evidence.Reread(archiveCtx, func() error {
 					if job.Request.BuildForTesting {
 						return x.exportTestProducts(archiveCtx)
 					}
 					return x.archiveEvidence(archiveCtx, archiveSettings)
-				}))
+				})
+				cut("archive evidence or test products", archiveErr)
+				returned = errors.Join(returned, archiveErr)
 				uncharge(time.Since(start))
 			}
 		}
@@ -533,7 +537,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	}
 	x.stdout = &logWriter{state: x.logs, file: stdout, stream: "stdout", sink: sink, cancel: cancel}
 	x.stderr = &logWriter{state: x.logs, file: stderr, stream: "stderr", sink: sink, cancel: cancel}
-	prepareCtx, prepareCancel := context.WithTimeout(ctx, prepareBudget(job.Request.Kind, flutterPin(job.Profile) != nil))
+	prepareCtx, prepareCancel = context.WithTimeout(ctx, prepareBudget(job.Request.Kind, flutterPin(job.Profile) != nil))
 	if job.Request.Products != nil {
 		// The sealed products are verified before any extraction and
 		// imported before any job command; a job that consumes none is
@@ -614,6 +618,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if err != nil {
 		return result, err
 	}
+	prepareCtx = nil
 	if err := x.checkLockfiles(ctx); err != nil {
 		return result, err
 	}
