@@ -30,14 +30,18 @@ import (
 const maxLogBytes = 256 << 20
 
 type execution struct {
-	engine          *Engine
-	job             model.Job
-	result          *Result
-	manifest        manifest
-	workspace       string
-	root            *os.Root
-	sink            Sink
-	evidenceRoot    *os.Root
+	engine       *Engine
+	job          model.Job
+	result       *Result
+	manifest     manifest
+	workspace    string
+	root         *os.Root
+	sink         Sink
+	evidenceRoot *os.Root
+	// jobOwned records that prepare gave the whole workspace to the job
+	// account. Before that no job command ran and the entries are the
+	// worker's own, so there is nothing of the job's to check or export.
+	jobOwned        bool
 	ranRecipe       bool
 	runOrdinaryExit bool
 	runnerLaunch    *runnerLaunchScanner
@@ -349,14 +353,14 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		cut("stop job processes", quietErr)
 		returned = errors.Join(returned, quietErr)
 		var evidenceErr error
-		if quietErr == nil && x.root != nil {
+		if quietErr == nil && x.jobOwned {
 			evidenceErr = e.workspacePass(finalCtx, job.ID, false, false)
 			cut("workspace pass", evidenceErr)
 			returned = errors.Join(returned, evidenceErr)
 		}
 		evidenceStatus := testEvidenceInvalid
 		var testErr error
-		if quietErr == nil && evidenceErr == nil && x.root != nil {
+		if quietErr == nil && evidenceErr == nil && x.jobOwned {
 			if lockErr := x.checkLockfiles(finalCtx); lockErr != nil {
 				cut("lockfile check", lockErr)
 				returned = errors.Join(returned, lockErr)
@@ -386,6 +390,13 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			}
 		}
 		if x.stdout != nil {
+			// A job refused before any output still says why in its log (#269).
+			x.logs.mu.Lock()
+			silent := x.logs.size == 0
+			x.logs.mu.Unlock()
+			if silent && returned != nil {
+				_, _ = io.WriteString(x.stderr, "macserve: "+PublicReason(returned)+"\n") // logs.err below
+			}
 			returned = errors.Join(returned, x.stdout.file.Close(), x.stderr.file.Close())
 		}
 		x.logs.mu.Lock()
@@ -766,6 +777,7 @@ func (x *execution) prepare(ctx context.Context) error {
 	if err := x.engine.workspacePass(ctx, x.job.ID, true, false); err != nil {
 		return err
 	}
+	x.jobOwned = true
 	if err := x.observe(ctx); err != nil {
 		return err
 	}
@@ -1310,8 +1322,10 @@ func (x *execution) collect(ctx, archiveCtx context.Context) (time.Duration, err
 	if err := x.engine.accountQuiesce(ctx, x.job.ID); err != nil {
 		return 0, x.engine.quarantine(err)
 	}
-	if err := x.engine.workspacePass(ctx, x.job.ID, false, false); err != nil {
-		return 0, err
+	if x.jobOwned {
+		if err := x.engine.workspacePass(ctx, x.job.ID, false, false); err != nil {
+			return 0, err
+		}
 	}
 	dest := filepath.Join(x.engine.options.ExportRoot, x.job.ID)
 	remaining := x.engine.options.MaxArtifactBytes
@@ -1368,7 +1382,7 @@ func (x *execution) collect(ctx, archiveCtx context.Context) (time.Duration, err
 			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.TestProductsArtifact, Required: true}})
 			spent = time.Since(start)
 		}
-	case len(x.job.Profile.Artifacts) > 0:
+	case x.jobOwned && len(x.job.Profile.Artifacts) > 0:
 		// Artifact rules are workspace-relative, including explicit
 		// checkout/... paths and a script job's output directory.
 		collect(ctx, x.workspace, x.job.Profile.Artifacts)
