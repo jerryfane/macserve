@@ -347,18 +347,37 @@ func (r *nativeRunner) appleAgents(samples []processSample, labelled map[process
 	}
 	var out []processSample
 	for _, p := range samples {
-		if labelled[processInstance{p.pid, p.start}] {
-			continue
-		}
-		started, ok := startTime(p.start)
-		if !ok || !slices.ContainsFunc(windows, func(w crashWindow) bool { return w.covers(started) }) {
-			continue
-		}
-		if r.scope.appleAgent(p, executables) {
+		if unlabelledWithin(p, labelled, windows) && r.scope.appleAgent(p, executables) {
 			out = append(out, p)
 		}
 	}
 	return out
+}
+
+// unlabelledWithin reports whether no job labels p and it started inside one
+// of windows.
+func unlabelledWithin(p processSample, labelled map[processInstance]bool, windows []crashWindow) bool {
+	if labelled[processInstance{p.pid, p.start}] {
+		return false
+	}
+	started, ok := startTime(p.start)
+	return ok && slices.ContainsFunc(windows, func(w crashWindow) bool { return w.covers(started) })
+}
+
+// maybeExitingCrashAgent reports whether samples list an exiting process that
+// could be a crash agent of windows but whose kernel facts can no longer be
+// read, so that crashAgents cannot name it (#433).
+func (r *nativeRunner) maybeExitingCrashAgent(samples []processSample, labelled map[processInstance]bool, windows []crashWindow) bool {
+	if r.scope == nil || r.scope.agents == nil || r.scope.baseline.Launchd == nil {
+		return false
+	}
+	return slices.ContainsFunc(samples, func(p processSample) bool {
+		if !p.exiting || p.zombie || p.uid != r.scope.uid || p.parent != 1 || !unlabelledWithin(p, labelled, windows) {
+			return false
+		}
+		_, err := r.scope.agents.kernel(p.pid)
+		return err != nil
+	})
 }
 
 // appleAgent reports whether the kernel's facts for p's instance prove a

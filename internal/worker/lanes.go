@@ -700,18 +700,20 @@ func (r *nativeRunner) unattributedCensus(ctx context.Context, samples []process
 // launchd relaunch of an audited process, a tolerated Apple-defined or
 // developer-tool launch, or a process that vanished before verification is
 // never a crash agent, whatever its executable. The census runs only when a
-// sample holds a candidate. exiting reports that a candidate vanished before
-// its verification (processCensus.vanished): it may still be listed, exiting.
+// sample holds a candidate. exiting reports that a crash agent may still be
+// listed, exiting: a candidate vanished before its verification
+// (processCensus.vanished), or maybeExitingCrashAgent.
 func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample, labelled map[processInstance]bool, windows []crashWindow) (agents []processSample, exiting bool, err error) {
+	exiting = r.maybeExitingCrashAgent(samples, labelled, windows)
 	candidates := r.crashAgents(samples, labelled, windows)
 	if len(candidates) == 0 {
-		return nil, false, nil
+		return nil, exiting, nil
 	}
 	c, labelled, err := r.unattributedCensus(ctx, samples)
 	if err != nil {
 		return nil, false, err
 	}
-	exiting = slices.ContainsFunc(c.vanished, func(p processSample) bool { return slices.Contains(candidates, p) })
+	exiting = exiting || slices.ContainsFunc(c.vanished, func(p processSample) bool { return slices.Contains(candidates, p) })
 	return r.crashAgents(c.residual, labelled, windows), exiting, nil
 }
 

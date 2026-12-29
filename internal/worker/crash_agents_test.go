@@ -167,6 +167,60 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgent(t *testing.T) {
 	}
 }
 
+// The same holds once the kernel no longer answers for the exiting agent,
+// whether it was already exiting or this quiesce signalled it (#433). An
+// exiting process from before the job is not waited for.
+func TestLaneQuiesceWaitsForAnExitingCrashAgentWithoutFacts(t *testing.T) {
+	for _, signalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("signalled=%v", signalled), func(t *testing.T) {
+			h := newCrashHost()
+			now := time.Now()
+			h.runner.lanes.begin("a", now.Add(-time.Minute))
+			h.add(100, 1, now.Add(-time.Second), problemReporter, true)
+			h.add(101, 1, now.Add(-2*time.Minute), problemReporter, true)
+			// exit marks pid exiting and unreadable; h.mu is held.
+			exit := func(pid int) {
+				p := h.live[pid]
+				p.exiting = true
+				h.live[pid] = p
+				delete(h.agents.procs, pid)
+			}
+			h.mu.Lock()
+			exit(101)
+			if !signalled {
+				exit(100)
+			}
+			h.mu.Unlock()
+			h.runner.scope.signal = func(_ context.Context, p processSample, _ syscall.Signal) error {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				h.signalled = append(h.signalled, p.pid)
+				exit(p.pid)
+				return nil
+			}
+			h.runner.lanes.update(h.samples())
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if err := h.runner.QuiesceJob(ctx, "a"); !errors.Is(err, ErrCleanup) {
+				t.Fatalf("QuiesceJob with a listed exiting agent = %v, want ErrCleanup", err)
+			}
+			var want []int
+			if signalled {
+				want = []int{100}
+			}
+			if !slices.Equal(h.signalled, want) {
+				t.Fatalf("signalled %v, want %v", h.signalled, want)
+			}
+			h.mu.Lock()
+			delete(h.live, 100)
+			h.mu.Unlock()
+			if err := h.runner.QuiesceJob(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // A job's lane quiesce stops the crash agents that started while it ran,
 // with the quiesce's signals, and none that started before it began: those
 // are an older job's to stop. One that starts after the lane quiesce of
