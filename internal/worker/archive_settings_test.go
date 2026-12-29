@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -1754,6 +1755,7 @@ func TestArchiveManifestDecoderFailure(t *testing.T) {
 	}{
 		"timeout":   {failure: fmt.Errorf("plutil: %w", context.DeadlineExceeded)},
 		"launch":    {failure: errors.New("plutil: fork/exec: resource temporarily unavailable")},
+		"missing":   {failure: fmt.Errorf("plutil: %w", &fs.PathError{Op: "fork/exec", Path: "/usr/bin/plutil", Err: fs.ErrNotExist})},
 		"malformed": {failure: fmt.Errorf("%w: bad", ErrMalformedPlist), unresolved: true},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -264,10 +264,11 @@ func unresolved(reason string) entitlementsResolution {
 // disagree, a row whose entitlements file the settings do not name exactly,
 // is missing from the checkout or holds a reference the worker cannot
 // expand exactly, or no producing row (with the failed queries, if any)
-// leave it unresolved. Resolution never fails the archive: only an unsafe,
-// oversized or malformed entitlements or Info.plist file a row names, or an
-// expansion past maxEntitlementsBytes, is an error, and a file that changed
-// while it was read is evidence.ErrChanged for the caller's Reread.
+// leave it unresolved. Resolution never fails the archive: only an unsafe
+// entitlements or Info.plist file a row names, a decoder that fails itself
+// (readCheckoutPlist) or an expansion past maxEntitlementsBytes is an error,
+// and a file that changed while it was read is evidence.ErrChanged for the
+// caller's Reread.
 func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	rows, schemeErr := s.producingRows(ctx, workspace, device, s.scheme, bundle, decode)
 	if schemeErr != nil && (len(rows) == 0 || errors.Is(schemeErr, evidence.ErrChanged)) {
@@ -337,7 +338,7 @@ func firstError(errs ...error) error {
 
 // unprovenFile is a checkout file the worker cannot read as evidence
 // without any safety violation: a path not below the checkout (never
-// opened), an unreadable, special, oversized or malformed file. It proves
+// opened), a missing, unreadable, special, oversized or malformed file. It proves
 // nothing; the caller skips the row or leaves the bundle unresolved.
 type unprovenFile struct{ err error }
 
@@ -348,17 +349,18 @@ func unprovenf(format string, args ...any) error {
 	return &unprovenFile{fmt.Errorf(format, args...)}
 }
 
-// isUnproven reports whether err is an unprovenFile or a missing file.
+// isUnproven reports whether err is an unprovenFile. A bare fs.ErrNotExist is
+// not: it may be the decoder's own executable that is missing.
 func isUnproven(err error) bool {
 	var unproven *unprovenFile
-	return errors.As(err, &unproven) || errors.Is(err, fs.ErrNotExist)
+	return errors.As(err, &unproven)
 }
 
 // openFailure classifies an open error below the checkout: a missing or
 // unreadable component proves nothing (unprovenFile); anything else, such
 // as a symlink (O_NOFOLLOW) or a mount point, is a refusal.
 func openFailure(err error, format string, args ...any) error {
-	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		return unprovenf(format, append(args, err)...)
 	}
 	return archiveRefusal(format, append(args, err)...)
@@ -419,7 +421,7 @@ func (s *archiveBuildSettings) producingRows(ctx context.Context, workspace *os.
 // checkout (a plist generated into DerivedData, never read), a missing,
 // unreadable, special, oversized or malformed file (isUnproven) and any
 // other identifier prove nothing; only an unsafe file (a symlink, hard
-// link or mount point on the way) is an error.
+// link or mount point on the way) and a decoder that fails itself are errors.
 func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (bool, error) {
 	name := settings["INFOPLIST_FILE"]
 	if name == "" || strings.ContainsRune(name, '$') {
@@ -475,8 +477,9 @@ func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace 
 // unreadable, special, oversized or malformed file (isUnproven) proves
 // nothing, and a file holding a reference the worker cannot expand exactly
 // (unexpandableReference) says not exactly what it requests: unresolved.
-// An unsafe path (a symlink, hard link or mount point) and an expansion
-// past maxEntitlementsBytes are errors, whatever else the plist holds.
+// An unsafe path (a symlink, hard link or mount point), a decoder that fails
+// itself and an expansion past maxEntitlementsBytes are errors, whatever else
+// the plist holds.
 func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	name := settings["CODE_SIGN_ENTITLEMENTS"]
 	if name == "" {
