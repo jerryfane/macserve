@@ -65,6 +65,9 @@ type Store struct {
 	runTiers   atomic.Pointer[func(TierQuery) string]
 	passesMu   sync.Mutex
 	tierPasses map[string]int
+	// passedHeld holds the queued simulator jobs a build has passed while
+	// the start stagger held them (passHeld); guarded by passesMu.
+	passedHeld map[string]bool
 }
 
 // OnCancel registers fn, told the id and lease of every active job whose

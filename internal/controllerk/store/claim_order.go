@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"maps"
+	"slices"
 
 	"github.com/jerryfane/macserve/internal/githubwire"
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/model"
 )
 
@@ -165,6 +168,51 @@ func claimable(order []model.Job, skipConcurrent bool) (model.Job, bool) {
 		}
 	}
 	return model.Job{}, false
+}
+
+// passHeld is the build a claim takes instead of held, the simulator job
+// heading order that the start stagger holds: the first build behind it, past
+// other simulator jobs, which are held alike. The build costs held nothing
+// but its turn in the fair order: it passes only when held would still fit
+// beside it (a free lane, the memory cap and the disk reserves), never past
+// an exclusive job, and never past a job in passed, those already passed
+// once, so no stream of builds can keep a simulator job waiting.
+func passHeld(order []model.Job, held model.Job, passed map[string]bool, running []model.Job, gate health.GateState, lanes int) (model.Job, bool) {
+	if passed[held.ID] || len(running)+2 > lanes {
+		return model.Job{}, false
+	}
+	for _, job := range order {
+		if job.Exclusive() {
+			break
+		}
+		if job.Request.Kind != model.Build {
+			continue
+		}
+		beside := append(slices.Clip(running), job)
+		return job, memoryAdmits(beside, held) && diskAdmits(beside, held, gate, lanes)
+	}
+	return model.Job{}, false
+}
+
+// heldPassed is a copy of the queued jobs a build has passed (passHeld).
+func (s *Store) heldPassed() map[string]bool {
+	s.passesMu.Lock()
+	defer s.passesMu.Unlock()
+	return maps.Clone(s.passedHeld)
+}
+
+// notePassed records a committed claim from fair that passed held, or no job
+// when held is empty, and forgets the jobs no longer queued.
+func (s *Store) notePassed(held string, fair []model.Job) {
+	s.passesMu.Lock()
+	defer s.passesMu.Unlock()
+	passed := make(map[string]bool)
+	for _, job := range fair {
+		if job.ID == held || s.passedHeld[job.ID] {
+			passed[job.ID] = true
+		}
+	}
+	s.passedHeld = passed
 }
 
 // countPass records a committed claim of job from fair, the fair order it
