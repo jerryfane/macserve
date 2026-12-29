@@ -494,6 +494,21 @@ func TestInterruptedCommandReturnsToTheInstaller(t *testing.T) {
 	}
 }
 
+// An interrupt caught since the account step withholds the token: whoever
+// pressed Ctrl-C may no longer be there to receive it (#463).
+func TestInterruptedInstallationWithholdsTheToken(t *testing.T) {
+	interrupts := make(chan os.Signal, 1)
+	var output bytes.Buffer
+	interrupts <- os.Interrupt
+	wantRefusal(t, reportInstalled(interrupts, &output, "/evidence", nil, "one-time"), "stopped: interrupted")
+	if output.Len() != 0 {
+		t.Fatalf("interrupted installation reported success: %s", output.String())
+	}
+	if err := reportInstalled(interrupts, &output, "/evidence", nil, "one-time"); err != nil || !strings.HasSuffix(output.String(), "\nAPI_BEARER_TOKEN=one-time\n") {
+		t.Fatalf("%v: %s", err, output.String())
+	}
+}
+
 func TestBootstrapWrongDigestNeverExecutesBinary(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/shasum"); err != nil {
 		t.Skip("bootstrap requires shasum")

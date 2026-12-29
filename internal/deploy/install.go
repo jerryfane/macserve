@@ -315,11 +315,10 @@ func apply(interrupts <-chan os.Signal, o Options, e Environment, envData []byte
 	if err := interrupted(interrupts); err != nil {
 		return fmt.Errorf("nothing was installed: %w", err)
 	}
-	tokenDelivery := false
 	defer func() {
 		if result != nil {
 			credential := "API token was not emitted"
-			if tokenDelivery {
+			if errors.Is(result, errTokenDelivery) {
 				credential = "one-time API token delivery failed; treat any partially delivered credential as sensitive and rotate it through reviewed configuration"
 			}
 			result = fmt.Errorf("PARTIAL FAILURE: %w; no rollback attempted; do not rerun. Keep services disabled and manually reconcile the named accounts, job home, /Library/macserve and the macserve launchd plists. %s", result, credential)
@@ -357,8 +356,16 @@ func apply(interrupts <-chan os.Signal, o Options, e Environment, envData []byte
 	if err := finish(); err != nil {
 		return fmt.Errorf("post-install coexistence: %w", err)
 	}
-	// Whoever pressed Ctrl-C since the account step may no longer be there to
-	// receive the token, for example when setup itself ended with it (#463).
+	return reportInstalled(interrupts, stdout, evidenceDir, controllerSection, m.Token)
+}
+
+var errTokenDelivery = errors.New("installation completed but one-time credential delivery failed; do not rerun; rotate the API credential through reviewed configuration")
+
+// reportInstalled ends a complete installation: it prints what was installed
+// and, last, the one-time API token. Whoever pressed Ctrl-C since the account
+// step may no longer be there to receive the token, for example when setup
+// itself ended with it (#463): then it prints nothing and returns an error.
+func reportInstalled(interrupts <-chan os.Signal, stdout io.Writer, evidenceDir string, controllerSection []byte, token string) error {
 	if err := interrupted(interrupts); err != nil {
 		return fmt.Errorf("every file is installed, but the installation was stopped: %w", err)
 	}
@@ -371,9 +378,8 @@ func apply(interrupts <-chan os.Signal, o Options, e Environment, envData []byte
 		}
 	}
 	// This is the sole token emission. No persistent file ever contains it.
-	tokenDelivery = true
-	if _, err := fmt.Fprintf(stdout, "API_BEARER_TOKEN=%s\n", m.Token); err != nil {
-		return errors.New("installation completed but one-time credential delivery failed; do not rerun; rotate the API credential through reviewed configuration")
+	if _, err := fmt.Fprintf(stdout, "API_BEARER_TOKEN=%s\n", token); err != nil {
+		return errTokenDelivery
 	}
 	return nil
 }
