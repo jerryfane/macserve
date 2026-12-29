@@ -78,6 +78,9 @@ func runTestflightUpload(args []string, stdout, stderr io.Writer) int {
 	}
 	summary := fmt.Sprintf("job_id=%s\nbundle_id=%s\nbuild_name=%s\nbuild_number=%s\nipa_sha256=%s\nipa_size=%d\nsigner_receipt_sha256=%s\napp_id=%s\nbuild_upload_id=%s\nresumed=%t\nfinal_state=%s\n",
 		ev.JobID, ev.BundleID, ev.BuildName, ev.BuildNumber, ev.IPASHA256, ev.IPASize, ev.SignerReceiptSHA256, ev.AppID, ev.BuildUploadID, ev.Resumed, ev.FinalState)
+	if ev.UploadSHA256 != "" {
+		summary += fmt.Sprintf("upload_sha256=%s\nupload_size=%d\n", ev.UploadSHA256, ev.UploadSize)
+	}
 	if _, err := io.WriteString(stdout, summary); err != nil {
 		return fail(errors.Join(runErr, err))
 	}

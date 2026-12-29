@@ -164,13 +164,33 @@ func fetchSignedIPA(ctx context.Context, api *apiClient, jobID, dir string, logf
 	}
 
 	// App.ipa by its content ID: exactly the receipt's size and SHA-256.
-	file, err := os.OpenFile(filepath.Join(dir, signer.IPAArtifact), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	file, md5Sum, err := fetchArtifact(ctx, api, jobID, dir, signer.IPAArtifact, payload.IPA, logf)
 	if err != nil {
 		return nil, err
 	}
+	size := payload.IPA.SizeBytes
+	info, err := readIPAInfo(file, size, path.Base(root))
+	if err == nil && (info.id != bundleID || info.shortVersion != payload.BuildName || info.version != payload.BuildNumber) {
+		err = fmt.Errorf("ipa Info.plist names %s %s (%s), the signer receipt %s %s (%s)", info.id, info.shortVersion, info.version, bundleID, payload.BuildName, payload.BuildNumber)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return &signedIPA{receipt: payload, receiptSHA256: receiptSHA, bundleID: bundleID, file: file, size: size, sha256: payload.IPA.SHA256, md5: md5Sum}, nil
+}
+
+// fetchArtifact downloads the job artifact the signer receipt names as want
+// by its content ID into dir/name, requiring want's size and SHA-256, and
+// returns the open file and its MD5.
+func fetchArtifact(ctx context.Context, api *apiClient, jobID, dir, name string, want signer.DigestRef, logf func(string, ...any)) (*os.File, string, error) {
+	file, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, "", err
+	}
 	var sha, sum hash.Hash
-	logf("downloading %s (%d bytes)", signer.IPAArtifact, payload.IPA.SizeBytes)
-	size, err := api.download(ctx, artifactPath(jobID, ipaArtifact), payload.IPA.SizeBytes, func() (io.Writer, error) {
+	logf("downloading %s (%d bytes)", name, want.SizeBytes)
+	size, err := api.download(ctx, artifactPath(jobID, signingArtifact{ID: want.SHA256}), want.SizeBytes, func() (io.Writer, error) {
 		sha, sum = sha256.New(), md5.New()
 		if err := file.Truncate(0); err != nil {
 			return nil, err
@@ -180,25 +200,17 @@ func fetchSignedIPA(ctx context.Context, api *apiClient, jobID, dir string, logf
 		}
 		return io.MultiWriter(file, sha, sum), nil
 	})
-	if err == nil && (size != payload.IPA.SizeBytes || hex.EncodeToString(sha.Sum(nil)) != payload.IPA.SHA256) {
-		err = fmt.Errorf("downloaded ipa (%d bytes, sha256 %s) differs from the signer receipt (%d bytes, sha256 %s)", size, hex.EncodeToString(sha.Sum(nil)), payload.IPA.SizeBytes, payload.IPA.SHA256)
+	if err == nil && (size != want.SizeBytes || hex.EncodeToString(sha.Sum(nil)) != want.SHA256) {
+		err = fmt.Errorf("downloaded %s (%d bytes, sha256 %s) differs from the signer receipt (%d bytes, sha256 %s)", name, size, hex.EncodeToString(sha.Sum(nil)), want.SizeBytes, want.SHA256)
 	}
 	if err == nil {
 		err = file.Sync()
 	}
 	if err != nil {
 		file.Close()
-		return nil, err
+		return nil, "", err
 	}
-	info, err := readIPAInfo(file, size, path.Base(root))
-	if err == nil && (info.id != bundleID || info.shortVersion != payload.BuildName || info.version != payload.BuildNumber) {
-		err = fmt.Errorf("ipa Info.plist names %s %s (%s), the signer receipt %s %s (%s)", info.id, info.shortVersion, info.version, bundleID, payload.BuildName, payload.BuildNumber)
-	}
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	return &signedIPA{receipt: payload, receiptSHA256: receiptSHA, bundleID: bundleID, file: file, size: size, sha256: payload.IPA.SHA256, md5: hex.EncodeToString(sum.Sum(nil))}, nil
+	return file, hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 // oneArtifact returns the single listed artifact called name; its content
