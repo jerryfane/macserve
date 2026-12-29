@@ -817,7 +817,12 @@ func expandBuildSettings(s string, lookup func(string) (string, bool), budget *e
 			refuse("build setting %s in %q is not defined", clip(name, 64), clip(s, 64))
 			continue
 		}
-		if strings.ContainsRune(value, '$') {
+		if j := strings.IndexByte(value, '$'); j >= 0 {
+			// Its text before the '$' is known, and charging it bounds how
+			// often a long value is scanned.
+			if err := write(value[:j]); err != nil {
+				return "", err
+			}
 			refuse("build setting %s in %q is not expanded", clip(name, 64), clip(s, 64))
 			continue
 		}
