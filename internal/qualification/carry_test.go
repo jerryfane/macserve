@@ -628,14 +628,18 @@ func TestAnchorHasOneWriter(t *testing.T) {
 				}
 				for _, arg := range call.Args {
 					if id, ok := arg.(*ast.Ident); ok && id.Name == "anchorPath" && !slices.Contains(readers, name) {
-						uses = append(uses, fn.Name.Name+" calls "+name)
+						first, _ := call.Args[0].(*ast.Ident)
+						if first == nil {
+							t.Fatalf("%s: %s writes the anchor with an unnamed first argument", fn.Name.Name, name)
+						}
+						uses = append(uses, fn.Name.Name+" calls "+name+"("+first.Name+")")
 					}
 				}
 				return true
 			})
 		}
 	}
-	if want := []string{"writeAnchor calls replaceStaged"}; !slices.Equal(uses, want) {
+	if want := []string{"writeAnchor calls replaceStaged(sessionParent)"}; !slices.Equal(uses, want) {
 		t.Fatalf("calls that can write the anchor: %q, want %q", uses, want)
 	}
 }
