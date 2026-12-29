@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"maps"
 	"slices"
 
 	"github.com/jerryfane/macserve/internal/githubwire"
@@ -21,7 +20,8 @@ import (
 // of its late jobs, or of its job while none of its late jobs is queued,
 // starts it afresh. The counts live in the Store handle: a restarted
 // controller may let MaxTierPasses more early jobs pass, never an unbounded
-// number.
+// number. A build that passes a late job held by the start stagger (passHeld)
+// may be one pass more: that job is then claimed next.
 const MaxTierPasses = 3
 
 // claimClass is how a queued job's GitHub tier bears on the claim order
@@ -119,18 +119,26 @@ func fairQueued(ctx context.Context, tx *sql.Tx) ([]model.Job, error) {
 
 // claimOrder is the order Claim takes the queued jobs in: the fair order
 // with the tiers applied (tierOrder) to every repository but those whose
-// queued late jobs were passed MaxTierPasses times.
+// queued late jobs were passed MaxTierPasses times. A simulator job a build
+// has passed (passHeld) goes before all of them until it is claimed: the pass
+// costs it nothing, not even its repository's turn in the fair order (#441).
 func (s *Store) claimOrder(fair []model.Job, classes map[string]claimClass) []model.Job {
-	if len(classes) == 0 {
-		return fair
-	}
 	s.passesMu.Lock()
+	passedHeld := s.passedHeld
 	exhausted := make(map[string]bool)
 	for repo, passes := range s.tierPasses {
 		exhausted[repo] = passes >= MaxTierPasses
 	}
 	s.passesMu.Unlock()
-	return tierOrder(fair, classes, exhausted)
+	order := fair
+	if len(classes) != 0 {
+		order = tierOrder(fair, classes, exhausted)
+	}
+	i := slices.IndexFunc(order, func(job model.Job) bool { return job.ID == passedHeld })
+	if i <= 0 {
+		return order
+	}
+	return slices.Concat(order[i:i+1], order[:i], order[i+1:])
 }
 
 // tierOrder reorders fair, the fair order, by GitHub tier: within each
@@ -172,13 +180,13 @@ func claimable(order []model.Job, skipConcurrent bool) (model.Job, bool) {
 
 // passHeld is the build a claim takes instead of held, the simulator job
 // heading order that the start stagger holds: the first build behind it, past
-// other simulator jobs, which are held alike. The build costs held nothing
-// but its turn in the fair order: it passes only when held would still fit
-// beside it (a free lane, the memory cap and the disk reserves), never past
-// an exclusive job, and never past a job in passed, those already passed
-// once, so no stream of builds can keep a simulator job waiting.
-func passHeld(order []model.Job, held model.Job, passed map[string]bool, running []model.Job, gate health.GateState, lanes int) (model.Job, bool) {
-	if passed[held.ID] || len(running)+2 > lanes {
+// other simulator jobs, which are held alike. The build costs held nothing:
+// held keeps its place (claimOrder), and the build passes only when held
+// would still fit beside it (a free lane, the memory cap and the disk
+// reserves), never past an exclusive job, and never when held is passed, the
+// job already passed once, so no stream of builds can keep it waiting.
+func passHeld(order []model.Job, held model.Job, passed string, running []model.Job, gate health.GateState, lanes int) (model.Job, bool) {
+	if passed == held.ID || len(running)+2 > lanes {
 		return model.Job{}, false
 	}
 	for _, job := range order {
@@ -194,25 +202,20 @@ func passHeld(order []model.Job, held model.Job, passed map[string]bool, running
 	return model.Job{}, false
 }
 
-// heldPassed is a copy of the queued jobs a build has passed (passHeld).
-func (s *Store) heldPassed() map[string]bool {
+// heldPassed is the ID of the queued job a build has passed (passHeld), or "".
+func (s *Store) heldPassed() string {
 	s.passesMu.Lock()
 	defer s.passesMu.Unlock()
-	return maps.Clone(s.passedHeld)
+	return s.passedHeld
 }
 
-// notePassed records a committed claim from fair that passed held, or no job
-// when held is empty, and forgets the jobs no longer queued.
-func (s *Store) notePassed(held string, fair []model.Job) {
+// notePassed records a committed claim that passed held, or no job when held
+// is empty. One ID is enough: a passed job heads the claim order, so while it
+// is queued the next claim takes it.
+func (s *Store) notePassed(held string) {
 	s.passesMu.Lock()
 	defer s.passesMu.Unlock()
-	passed := make(map[string]bool)
-	for _, job := range fair {
-		if job.ID == held || s.passedHeld[job.ID] {
-			passed[job.ID] = true
-		}
-	}
-	s.passedHeld = passed
+	s.passedHeld = held
 }
 
 // countPass records a committed claim of job from fair, the fair order it

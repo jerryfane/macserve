@@ -770,7 +770,8 @@ comes first; one whose source is still being prepared, or that waits for the wor
 however long that takes. While one is starting, a simulator job at the head of the queue waits; a `build` at the head
 is claimed beside it as usual. The first `build` behind a waiting head passes it when the head would still fit beside
 that build (a free lane, the memory cap and the disk reserves), no job that runs alone is ahead of it, and no build
-has passed that head before. Nothing else behind the head is claimed. Six queued simulator jobs fill six lanes over
+has passed that head before. Nothing else behind the head is claimed, and a passed head stays the head until it is
+claimed, also ahead of other repositories' jobs. Six queued simulator jobs fill six lanes over
 about five minutes instead of in one burst: on the Studio
 four simulator jobs claimed within 8 s (2026-11-13) slowed every maintenance probe past its deadline for about 50 s,
 until the last valid health expired and readiness cancelled them, while jobs started one at a time did not; booting

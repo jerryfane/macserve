@@ -189,6 +189,51 @@ func TestHeldSimulatorHeadLetsOneBuildPass(t *testing.T) {
 	claim(10*time.Second, false, third)
 }
 
+// A passed head stays the head until it is claimed, although the build moved
+// its repository behind the others in the fair order: neither another
+// repository's build nor its archive, which runs alone, goes first (#441, #442).
+func TestPassedHeadKeepsItsPlaceAheadOfOtherRepositories(t *testing.T) {
+	ctx := context.Background()
+	for _, waiting := range []string{"build", "archive"} {
+		t.Run(waiting, func(t *testing.T) {
+			s, _ := newStore(t, Options{})
+			enqueue := func(key string, admission model.Admission, at time.Duration) model.Job {
+				t.Helper()
+				job, _, err := s.Enqueue(ctx, "principal", key, admission, testNow.Add(at))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job
+			}
+			claim := func(at time.Duration, hold bool, want model.Job) {
+				t.Helper()
+				if job, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, hold, testGate); err != nil || job.ID != want.ID {
+					t.Fatalf("hold=%t claimed %s %v, want %s", hold, job.ID, err, want.ID)
+				}
+			}
+			starting := enqueue("ui-starting", repoAdmission("example-org/example-tool", true), 0)
+			claim(time.Second, false, starting)
+			head := enqueue("ui", repoAdmission("example-org/example-library", true), 2*time.Second)
+			build := enqueue("build", repoAdmission("example-org/example-library", false), 3*time.Second)
+			other := repoAdmission("example-org/example-app", false)
+			if waiting == "archive" {
+				other = archiveAdmission(t)
+			}
+			next := enqueue("other", other, 4*time.Second)
+			claim(5*time.Second, true, build)
+			for _, at := range []time.Duration{6 * time.Second, 7 * time.Second} {
+				_, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, true, testGate)
+				requireError(t, err, ErrNoJob)
+			}
+			view, err := s.QueueView(ctx)
+			if err != nil || len(view.Queued) != 2 || view.Queued[0].ID != head.ID || view.Queued[1].ID != next.ID {
+				t.Fatalf("queue view %+v %v, want the passed head first", view.Queued, err)
+			}
+			claim(8*time.Second, false, head)
+		})
+	}
+}
+
 // A build passes a held simulator head only while the head would still fit
 // beside it, and never passes a job that runs alone.
 func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
@@ -222,7 +267,7 @@ func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
 		"before a job run alone":  {[]model.Job{held, build, archive}, testGate, 3, true},
 		"behind another held job": {[]model.Job{held, job("ui", true, 32<<10), build}, testGate, 3, true},
 	} {
-		if got, ok := passHeld(tc.order, held, nil, []model.Job{starting}, tc.gate, tc.lanes); ok != tc.want || ok && got.Request.Kind != model.Build {
+		if got, ok := passHeld(tc.order, held, "", []model.Job{starting}, tc.gate, tc.lanes); ok != tc.want || ok && got.Request.Kind != model.Build {
 			t.Errorf("%s: passes %t (%s), want %t", name, ok, got.ID, tc.want)
 		}
 	}
