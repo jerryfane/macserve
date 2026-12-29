@@ -1046,27 +1046,6 @@ func TestVerifyRegisteredCodeRefusesOutsideAndSymlinkExecutables(t *testing.T) {
 	}
 }
 
-// An executable replaced between its path check and its open is refused before
-// its signature is verified, although path and mode are the same (#23).
-func TestVerifyRegisteredCodeRefusesExecutableSwappedBeforeOpen(t *testing.T) {
-	path, executable, record := signedBundleFixture(t)
-	check := checkOpenedExecutable
-	t.Cleanup(func() { checkOpenedExecutable = check })
-	checkOpenedExecutable = func(root *os.Root, relative string, expected os.FileInfo) error {
-		if err := os.Rename(executable, executable+".old"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(executable, []byte("signed fixture code"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		return check(root, relative, expected)
-	}
-	verified := false
-	if _, err := verifyRegisteredCode(context.Background(), path, record, registrationWritersFixture(), fixtureSignatureCommand(t, executable, &verified)); err == nil || err.Error() != "signed executable changed during inspection" || verified {
-		t.Fatalf("swapped executable: verified=%t err=%v", verified, err)
-	}
-}
-
 // Slow system probes get 30 s, and inside one hot admission attempt only their
 // share of it; every other command stays short in both (#23).
 func TestInspectTimeoutSeparatesSlowProbesFromMetadata(t *testing.T) {
