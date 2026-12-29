@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -166,6 +167,28 @@ func TestResetFailsWhenGUIAnchorExits(t *testing.T) {
 			s, _, h := resetWorld()
 			if _, err := runReset(s, resetSelection, func(context.Context) error { h.exit(pid); return nil }); err == nil {
 				t.Fatal("reset accepted a changed GUI session")
+			}
+		})
+	}
+}
+
+// Guard: exec keeps an anchor's PID and start, so the audit also compares the
+// program it runs with the selected one.
+func TestResetFailsWhenGUIAnchorRunsAnotherProgram(t *testing.T) {
+	for name, change := range map[string]func(*agentProcess){
+		"another path":          func(p *agentProcess) { p.executable = "/bin/bash" },
+		"not a platform binary": func(p *agentProcess) { p.platform = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, agents, _ := resetWorld()
+			_, err := runReset(s, resetSelection, func(context.Context) error {
+				p := agents.procs[54]
+				change(&p)
+				agents.procs[54] = p
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "anchor PID 54 (/bin/zsh) now runs") {
+				t.Fatalf("reset = %v, want the exchanged shell refused", err)
 			}
 		})
 	}

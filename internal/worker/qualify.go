@@ -136,6 +136,14 @@ func (s *processScope) auditReset(ctx context.Context, anchors, paths map[int]st
 			if live[pid] != start {
 				return result, fmt.Errorf("audited GUI anchor PID %d (%s) exited during reset: the job GUI session changed; audit it again", pid, paths[pid])
 			}
+			// PID and start survive exec, so the program is compared too.
+			facts, err := s.agents.kernel(pid)
+			if err != nil {
+				return result, fmt.Errorf("audited GUI anchor PID %d (%s) cannot be inspected: %w", pid, paths[pid], err)
+			}
+			if facts.start != start || !facts.platform || facts.executable != paths[pid] {
+				return result, fmt.Errorf("audited GUI anchor PID %d (%s) now runs %s: audit the job GUI session again", pid, paths[pid], facts.executable)
+			}
 		}
 		result = s.published(c, live, paths)
 	}
