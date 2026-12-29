@@ -73,7 +73,7 @@ type Poller struct {
 	// paths, kept while the head is still observed. An owner-form template
 	// is selected from the file against the governing policy on every use.
 	discovered map[int64]string
-	configs    map[string]*model.RepoConfig
+	configs    map[string]headConfig
 	scopes     map[string]matrixScope
 	// When each owner-form repository was last polled without an open pull
 	// request (see quiet).
@@ -136,7 +136,7 @@ func New(options Options) (*Poller, error) {
 	if options.PollInterval == 0 {
 		options.PollInterval = 45 * time.Second
 	}
-	p := &Poller{options: options, policies: make(map[string]githubwire.Policy), owners: make(map[string]githubwire.Policy), pinned: make(map[int64]bool), recipes: make(map[string]model.Profile), tmpls: make(map[string]model.Template), discovered: make(map[int64]string), configs: make(map[string]*model.RepoConfig), scopes: make(map[string]matrixScope), idle: make(map[int64]time.Time)}
+	p := &Poller{options: options, policies: make(map[string]githubwire.Policy), owners: make(map[string]githubwire.Policy), pinned: make(map[int64]bool), recipes: make(map[string]model.Profile), tmpls: make(map[string]model.Template), discovered: make(map[int64]string), configs: make(map[string]headConfig), scopes: make(map[string]matrixScope), idle: make(map[int64]time.Time)}
 	for _, profile := range options.Profiles.List() {
 		p.recipes[profile.ID] = profile
 	}
@@ -647,21 +647,37 @@ func (p *Poller) recipe(policy githubwire.Policy, id string) (model.Profile, boo
 	return profiles.TemplateSnapshot(template, policy.Repository), true
 }
 
-// repoConfig is the head's parsed .macserve.json, nil when it is missing or
-// invalid. A head's file is immutable within its repository, so the parsed
-// file is cached while the head is observed.
-func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha string, observed map[string]bool) (*model.RepoConfig, error) {
+// headConfig is what a head's .macserve.json says: config is nil when the
+// file is missing or invalid, and problem says why an existing file is invalid.
+type headConfig struct {
+	config  *model.RepoConfig
+	problem string
+}
+
+// maxConfigProblem bounds the part of a check's text that a head's file
+// determines, well within store.MaxReasonBytes.
+const maxConfigProblem = 1024
+
+// repoConfig is the head's parsed .macserve.json. A head's file is immutable
+// within its repository, so the result is cached while the head is observed.
+func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha string, observed map[string]bool) (headConfig, error) {
 	key := strconv.FormatInt(policy.RepositoryID, 10) + "/" + sha
 	observed[key] = true
 	config, cached := p.configs[key]
 	if !cached {
 		data, found, err := p.options.Client.RegularFile(ctx, policy.Repository, sha, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
 		if err != nil {
-			return nil, err
+			return headConfig{}, err
 		}
 		if found {
 			if parsed, err := profiles.ParseRepoConfig(data); err == nil {
-				config = &parsed
+				config.config = &parsed
+			} else {
+				problem := err.Error()
+				if len(problem) > maxConfigProblem {
+					problem = problem[:maxConfigProblem] + "…"
+				}
+				config.problem = strings.ToValidUTF8(problem, "")
 			}
 		}
 		p.configs[key] = config
@@ -671,23 +687,28 @@ func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha s
 
 // selectProfile is the first owner-form policy template whose snapshot the
 // head's .macserve.json derives a recipe for, exactly as the worker will; ""
-// when the file is missing, invalid or admits none. The selection always uses
+// when the file is missing or admits none. For an invalid file it is the first
+// template the repository may use, and problem says what is wrong: the head
+// gets that template's check, blocked, and no job. The selection always uses
 // the governing policy, which a transfer or rename may change.
-func (p *Poller) selectProfile(ctx context.Context, policy githubwire.Policy, sha string, observed map[string]bool) (string, error) {
-	config, err := p.repoConfig(ctx, policy, sha, observed)
-	if err != nil || config == nil {
-		return "", err
+func (p *Poller) selectProfile(ctx context.Context, policy githubwire.Policy, sha string, observed map[string]bool) (profile, problem string, err error) {
+	head, err := p.repoConfig(ctx, policy, sha, observed)
+	if err != nil || head.config == nil && head.problem == "" {
+		return "", "", err
 	}
 	for _, id := range policy.Profiles {
 		snapshot, ok := p.recipe(policy, id)
 		if !ok {
 			continue
 		}
-		if _, err := profiles.Derive(snapshot, *config); err == nil {
-			return id, nil
+		if head.config == nil {
+			return id, "PR head's .macserve.json is invalid: " + head.problem, nil
+		}
+		if _, err := profiles.Derive(snapshot, *head.config); err == nil {
+			return id, "", nil
 		}
 	}
-	return "", nil
+	return "", "", nil
 }
 
 // matrixTemplate reports a recipe that runs only as policy matrix entries: a
@@ -830,7 +851,8 @@ func (p *Poller) verifyRepository(ctx context.Context, policy githubwire.Policy)
 
 // pollOwnerRepository enrolls the eligible heads of one owner-form
 // repository. Pull mode only: no machine comments are read, and heads that
-// are ineligible or that no template admits get no run and no check.
+// are ineligible or that no template admits get no run and no check. A head
+// whose .macserve.json is invalid gets a blocked run whose check says why.
 func (p *Poller) pollOwnerRepository(ctx context.Context, policy githubwire.Policy, observed map[string]bool) error {
 	delete(p.idle, policy.RepositoryID)
 	cursor, pulls, reconcile, now, err := p.pulls(ctx, policy)
@@ -850,7 +872,7 @@ func (p *Poller) pollOwnerRepository(ctx context.Context, policy githubwire.Poli
 		if !allowed {
 			continue
 		}
-		profile, err := p.selectProfile(ctx, policy, pull.HeadSHA, observed)
+		profile, problem, err := p.selectProfile(ctx, policy, pull.HeadSHA, observed)
 		if err != nil {
 			return atHead(pull, githubwire.MatrixEntry{}, err)
 		}
@@ -861,8 +883,13 @@ func (p *Poller) pollOwnerRepository(ctx context.Context, policy githubwire.Poli
 		if err != nil {
 			return atHead(pull, githubwire.MatrixEntry{Profile: profile}, err)
 		}
-		currentKeys[input.Run.Key] = true
-		if _, err = p.options.Store.AdmitGitHub(ctx, input, now); err != nil {
+		currentKeys[input.Run.Key] = problem == ""
+		if problem != "" {
+			err = p.options.Store.BlockGitHub(ctx, input.Run, problem, now)
+		} else {
+			_, err = p.options.Store.AdmitGitHub(ctx, input, now)
+		}
+		if err != nil {
 			failures = append(failures, atHead(pull, githubwire.MatrixEntry{Profile: profile}, err))
 		}
 	}
@@ -1491,11 +1518,14 @@ func scopeSummary(paths githubwire.SkipPaths, field string, files []githubapi.Ch
 // whose parsed .macserve.json is config (nil: missing or invalid), "" when the
 // worker derives its recipe. profiles.Derive, which the worker repeats, is
 // the one authority on which shards a file declares.
-func shardProblem(config *model.RepoConfig, snapshot model.Profile) string {
-	if config == nil {
-		return fmt.Sprintf("PR head has no valid .macserve.json, so template %s cannot run shard %q", snapshot.ID, snapshot.Shard)
+func shardProblem(head headConfig, snapshot model.Profile) string {
+	if head.problem != "" {
+		return fmt.Sprintf("PR head's .macserve.json is invalid, so template %s cannot run shard %q: %s", snapshot.ID, snapshot.Shard, head.problem)
 	}
-	if _, err := profiles.Derive(snapshot, *config); err != nil {
+	if head.config == nil {
+		return fmt.Sprintf("PR head has no .macserve.json, so template %s cannot run shard %q", snapshot.ID, snapshot.Shard)
+	}
+	if _, err := profiles.Derive(snapshot, *head.config); err != nil {
 		return fmt.Sprintf("PR head's .macserve.json does not admit template %s shard %q: %v", snapshot.ID, snapshot.Shard, err)
 	}
 	return ""

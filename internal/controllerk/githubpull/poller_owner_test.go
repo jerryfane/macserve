@@ -449,6 +449,42 @@ func TestOwnerPolicyAdmitsOnlyListedAuthorsSameRepositoryPullsIntoMain(t *testin
 	}
 }
 
+// In a repository of an owner policy, a head whose .macserve.json is invalid
+// gets one check that says what is wrong and no job; a corrected head builds.
+func TestOwnerPolicyReportsInvalidConfig(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "themartianapp/app"
+	f.remote.install(app, 501, martianID, "themartianapp")
+	pull := githubapi.PullRequest{Number: 1, HeadSHA: headSHA('1'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}
+	f.pull(app, pull, `{"version":2}`)
+	pull.Number, pull.HeadSHA = 2, headSHA('2')
+	f.pull(app, pull, `{"`+strings.Repeat("é", 4000)+`":1}`)
+	f.poll(t)
+	for sha, want := range map[string]string{headSHA('1'): "version must be 1", headSHA('2'): "unknown field"} {
+		checks := f.checksOf(sha)
+		if len(checks) != 1 {
+			t.Fatalf("head %s: checks %v", sha, checks)
+		}
+		for name, check := range checks {
+			if check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, want) {
+				t.Fatalf("%s: %+v", name, check)
+			}
+		}
+	}
+	if runs := f.active(t, 501); len(runs) != 0 {
+		t.Fatalf("invalid heads run: %+v", runs)
+	}
+	pull.Number, pull.HeadSHA = 3, headSHA('3')
+	f.pull(app, pull, nativeConfig)
+	f.poll(t)
+	if runs := f.active(t, 501); len(runs) != 1 || runs[0].SHA != headSHA('3') || runs[0].JobID == "" {
+		t.Fatalf("corrected head: %+v", runs)
+	}
+}
+
 // Owner identity is the pinned account ID, not the login: after the login is
 // renamed and re-registered by another account, its repositories are no
 // longer governed, unfinished jobs are cancelled and nothing new is admitted.

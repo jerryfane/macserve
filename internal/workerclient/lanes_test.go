@@ -30,6 +30,9 @@ type laneController struct {
 	epochs   []string
 	lanes    []int
 	complete map[string]worker.Result
+	// stale names the jobs leased with a profile digest the worker's registry
+	// no longer has.
+	stale map[string]bool
 	// conflicts is how many registrations of an epoch after the first are
 	// refused with 409, as while the controller still holds a lease of the
 	// earlier epoch.
@@ -67,7 +70,11 @@ func (f *laneController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.queue = f.queue[1:]
 		f.events = append(f.events, "lease "+id)
 		deadline := time.Now().Add(time.Minute)
-		json.NewEncoder(w).Encode(protocol.Lease{Job: admittedJob(f.t, id, r.Header.Get(protocol.EpochHeader), &deadline, fixtureRequest), Token: "lease-" + id})
+		job := admittedJob(f.t, id, r.Header.Get(protocol.EpochHeader), &deadline, fixtureRequest)
+		if f.stale[id] {
+			job.ProfileDigest = strings.Repeat("9", 64)
+		}
+		json.NewEncoder(w).Encode(protocol.Lease{Job: job, Token: "lease-" + id})
 	case strings.HasSuffix(path, "/source"):
 		w.Write([]byte("source"))
 	case strings.HasSuffix(path, "/complete"):
@@ -136,6 +143,66 @@ func newLaneExecutor(ids ...string) *laneExecutor {
 		return worker.Result{State: model.Succeeded, CleanupOK: ok, StartedAt: time.Now(), FinishedAt: time.Now()}, nil
 	}
 	return e
+}
+
+// A lease refused before anything ran fails cleanly while another lane works:
+// that lane keeps the engine busy but proves nothing against the refused job,
+// so the worker keeps its epoch and the service is not quarantined (#184).
+func TestRefusedLeaseBesideRunningJobIsClean(t *testing.T) {
+	controller := &laneController{t: t, queue: []string{"j_one"}, stale: map[string]bool{"j_stale": true}, complete: map[string]worker.Result{}}
+	cfg, _ := unixController(t, controller)
+	cfg.MaxConcurrentJobs = 2
+	engine := newLaneExecutor("j_one")
+	engine.fakeExecutor.recover = func(context.Context) error {
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		if engine.live != 0 {
+			return worker.ErrBusy
+		}
+		return nil
+	}
+	client, err := NewWithChecks(cfg, engine, testChecks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.Run(ctx) }()
+	select {
+	case <-engine.started:
+	case <-ctx.Done():
+		t.Fatalf("the first lease did not run: %v", controller.snapshot())
+	}
+	controller.mu.Lock()
+	controller.queue = append(controller.queue, "j_stale")
+	controller.mu.Unlock()
+	for ctx.Err() == nil && !slices.Contains(controller.snapshot(), "complete j_stale") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if events := controller.snapshot(); slices.Contains(events, "complete j_one") {
+		t.Fatalf("the running job ended first: %v", events)
+	}
+	close(engine.gates["j_one"])
+	for ctx.Err() == nil && !slices.Contains(controller.snapshot(), "complete j_one") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	if got := controller.complete["j_stale"]; got.State != model.Failed || !got.CleanupOK || !strings.Contains(got.Reason, "submit the job again") || strings.Contains(got.Reason, worker.ErrBusy.Error()) {
+		t.Fatalf("refused lease: %+v", got)
+	}
+	if got := controller.complete["j_one"]; got.State != model.Succeeded || !got.CleanupOK {
+		t.Fatalf("running job: %+v", got)
+	}
+	if len(slices.Compact(slices.Clone(controller.epochs))) != 1 {
+		t.Fatalf("the worker gave up its epoch: %v", controller.epochs)
+	}
 }
 
 // Two lanes execute two leases at once under one epoch: the second /next
