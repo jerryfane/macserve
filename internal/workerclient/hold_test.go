@@ -52,6 +52,9 @@ type holdWorld struct {
 	// retire are jobs whose completion the controller answers as having
 	// retired the epoch (protocol.CompletionReply, #214).
 	retire map[string]bool
+	// loseReply is a retire job whose answer is lost: the completion sent
+	// again finds its lease gone (410).
+	loseReply string
 	// recoverGate, when set, holds the first Recover after a completion
 	// answered as retiring the epoch until it is closed.
 	recoverGate chan struct{}
@@ -197,6 +200,9 @@ func (w *holdWorld) serve(rw http.ResponseWriter, r *http.Request, path, id stri
 	case strings.HasSuffix(path, "/complete") && w.window != 0 && !w.heldAcked[id] && time.Since(w.finalizing[id]) > w.window:
 		w.events = append(w.events, "gone "+id)
 		rw.WriteHeader(http.StatusGone)
+	case strings.HasSuffix(path, "/complete") && id == w.loseReply && w.refused[id] != "":
+		w.events = append(w.events, "gone "+id)
+		rw.WriteHeader(http.StatusGone)
 	case strings.HasSuffix(path, "/complete"):
 		var completion protocol.Completion
 		json.NewDecoder(r.Body).Decode(&completion)
@@ -208,6 +214,9 @@ func (w *holdWorld) serve(rw http.ResponseWriter, r *http.Request, path, id stri
 		w.events = append(w.events, "complete "+id)
 		if w.retire[id] {
 			w.gateArmed = w.recoverGate != nil
+			if id == w.loseReply {
+				panic(http.ErrAbortHandler) // the connection is lost
+			}
 			// protocol.CompletionReply, on the wire.
 			rw.Write([]byte(`{"epoch_retired":true}`))
 			return
@@ -527,6 +536,28 @@ func TestDrainRefusalJudgedOtherwiseKeepsEpoch(t *testing.T) {
 	}
 	if got := len(slices.Compact(slices.Clone(w.epochs))); got != 1 {
 		t.Fatalf("epoch replaced although the controller kept it: %v", w.epochs)
+	}
+}
+
+// #479: the controller requeued the refused job and retired the epoch, but
+// its answer was lost. The refusal sent again finds the lease gone: the
+// worker recovers and registers a new epoch as if it had read the answer.
+func TestLostDrainRefusalReplyStillRecovers(t *testing.T) {
+	w := newHoldWorld(t, "j_draining")
+	w.retire["j_draining"] = true
+	w.loseReply = "j_draining"
+	w.recoverGate = make(chan struct{})
+	close(w.recoverGate)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done, _ := w.run(ctx)
+	w.wait(ctx, "register 2")
+	if events := w.snapshot(); !before(events, "gone j_draining", "recovered") || !before(events, "recovered", "register 2") {
+		t.Fatalf("order: %v", events)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

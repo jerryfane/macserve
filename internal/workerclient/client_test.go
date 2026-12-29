@@ -12,7 +12,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,6 +35,7 @@ type fakeExecutor struct {
 	artifacts   map[string]string
 	removeMu    sync.Mutex // guards removed: lanes deliver at the same time
 	removed     []string
+	removeErr   error
 	recoverErr  error
 	recover     func(context.Context) error
 	laneReady   func(context.Context) error
@@ -66,7 +71,7 @@ func (e *fakeExecutor) RemoveExport(id string) error {
 	e.removeMu.Lock()
 	defer e.removeMu.Unlock()
 	e.removed = append(e.removed, id)
-	return nil
+	return e.removeErr
 }
 func (e *fakeExecutor) RemoveAllExports() error {
 	e.removeMu.Lock()
@@ -192,14 +197,30 @@ func TestHeartbeatCancellationCompletesWithoutAnotherExecution(t *testing.T) {
 }
 
 // #210: a completion the controller did not take at once is sent again by the
-// same worker, which keeps its epoch and runs the job once.
+// same worker, which keeps its epoch and runs the job once. An artifact is
+// sent again whole, and not once the controller acknowledged it.
 func TestFailedCompletionDeliveryIsSentAgain(t *testing.T) {
+	content := []byte("evidence")
+	digest := sha256.Sum256(content)
+	id := hex.EncodeToString(digest[:])
 	var mu sync.Mutex
 	completions := 0
+	var uploads []string
 	cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case protocol.Prefix + "/jobs/j_again/source":
 			w.Write([]byte("source"))
+		case protocol.Prefix + "/jobs/j_again/artifacts/" + id:
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploads = append(uploads, string(data))
+			n := len(uploads)
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case protocol.Prefix + "/jobs/j_again/complete":
 			mu.Lock()
 			completions++
@@ -219,10 +240,14 @@ func TestFailedCompletionDeliveryIsSentAgain(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
+	path := filepath.Join(cfg.Root, "artifact")
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
 	executions := 0
-	engine := &fakeExecutor{execute: func(context.Context, model.Job, worker.Source, io.Reader, worker.Sink) (worker.Result, error) {
+	engine := &fakeExecutor{artifacts: map[string]string{id: path}, execute: func(context.Context, model.Job, worker.Source, io.Reader, worker.Sink) (worker.Result, error) {
 		executions++
-		return worker.Result{State: model.Succeeded, CleanupOK: true}, nil
+		return worker.Result{State: model.Succeeded, CleanupOK: true, Artifacts: []evidence.Artifact{{ID: id, Name: "evidence.txt", SHA256: id, SizeBytes: int64(len(content)), ExpiresAt: time.Now().Add(time.Hour)}}}, nil
 	}}
 	client, err := NewWithChecks(cfg, engine, testChecks)
 	if err != nil {
@@ -240,8 +265,63 @@ func TestFailedCompletionDeliveryIsSentAgain(t *testing.T) {
 	if completions != 4 || executions != 1 {
 		t.Fatalf("completions=%d executions=%d, want 4 and 1", completions, executions)
 	}
+	if want := []string{string(content), string(content)}; !slices.Equal(uploads, want) {
+		t.Fatalf("uploads=%q, want %q", uploads, want)
+	}
 	if pendings, err := client.loadPendings(); err != nil || len(pendings) != 0 || len(engine.removed) != 1 {
 		t.Fatalf("delivered completion kept: %v %v removed=%v", pendings, err, engine.removed)
+	}
+}
+
+// #478: a local file failure is no failed delivery: it ends the delivery at
+// once, and an accepted completion is not sent again.
+func TestLocalFailureEndsDeliveryAtOnce(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	for name, c := range map[string]struct {
+		artifacts   []evidence.Artifact
+		removeErr   error
+		completions int
+	}{
+		"missing artifact": {artifacts: []evidence.Artifact{{ID: id, Name: "evidence.txt", SHA256: id, SizeBytes: 1, ExpiresAt: time.Now().Add(time.Hour)}}},
+		"export removal":   {removeErr: &os.PathError{Op: "unlinkat", Path: "j_local", Err: syscall.EIO}, completions: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var completions atomic.Int32
+			cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case protocol.Prefix + "/jobs/j_local/source":
+					w.Write([]byte("source"))
+					return
+				case protocol.Prefix + "/jobs/j_local/complete":
+					completions.Add(1)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			engine := &fakeExecutor{artifacts: map[string]string{id: filepath.Join(cfg.Root, "missing")}, removeErr: c.removeErr, execute: func(context.Context, model.Job, worker.Source, io.Reader, worker.Sink) (worker.Result, error) {
+				return worker.Result{State: model.Succeeded, CleanupOK: true, Artifacts: c.artifacts}, nil
+			}}
+			client, err := NewWithChecks(cfg, engine, testChecks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			deadline := time.Now().Add(time.Minute)
+			lease := protocol.Lease{Job: admittedJob(t, "j_local", client.epoch, &deadline, fixtureRequest), Token: "lease"}
+			done := make(chan error, 1)
+			go func() {
+				_, err := client.execute(context.Background(), lease)
+				done <- err
+			}()
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the delivery is still tried again after %d completions", completions.Load())
+			}
+			var local *os.PathError
+			if !errors.As(err, &local) || int(completions.Load()) != c.completions {
+				t.Fatalf("err=%v completions=%d, want a file error and %d", err, completions.Load(), c.completions)
+			}
+		})
 	}
 }
 
