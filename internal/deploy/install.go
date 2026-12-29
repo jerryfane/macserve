@@ -309,7 +309,10 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	}()
 	args := append([]string{script}, CreateUsersArgs(e)...)
 	args = append(append(append(args, signerArgs(e)...), KeyholderArgs(e)...), "--apply")
-	if err := nativeCommand(2*time.Minute, stderr, "/bin/bash", args...); err != nil {
+	// No deadline: sysadminctl waits here for the administrator to type the job
+	// password. Killing bash would orphan it with the account half created
+	// (#17); Ctrl-C at the terminal reaches both.
+	if err := runNative(context.Background(), stderr, "/bin/bash", args...); err != nil {
 		return err
 	}
 	if err := installBinary(BinaryName, stagedBinary, o.SHA256); err != nil {
@@ -383,6 +386,12 @@ func writeInstallEvidence(path string, value any) error {
 func nativeCommand(timeout time.Duration, output io.Writer, path string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	return runNative(ctx, output, path, args...)
+}
+
+// runNative runs path with the installer's stdin and minimal environment until
+// it ends or ctx does.
+func runNative(ctx context.Context, output io.Writer, path string, args ...string) error {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = "/"
 	cmd.Env = nativeEnv()

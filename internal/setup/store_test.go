@@ -25,7 +25,8 @@ func TestStagingDirectoryRefusesLinkAndWrongMode(t *testing.T) {
 	if err := os.Remove(s.Staging); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(s.Staging, 0o755); err != nil {
+	// Chmod: under umask 077 the directory would be created private.
+	if err := errors.Join(os.Mkdir(s.Staging, 0o755), os.Chmod(s.Staging, 0o755)); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.EnsureStaging(); err == nil {
