@@ -167,9 +167,10 @@ func TestLaneQuiesceWaitsForAnExitingCrashAgent(t *testing.T) {
 	}
 }
 
-// An exiting crash agent the quiesce identified but never signalled is waited
-// for beyond the settle bound too once its kernel facts are gone (#444).
-func TestLaneQuiesceWaitsForAnIdentifiedExitingCrashAgentWithoutFacts(t *testing.T) {
+// An exiting process with a crash agent's executable that the census never
+// verified may be a launch it protects: once its kernel facts are gone it is
+// waited for only until the settle bound and does not fail the cleanup (#447).
+func TestLaneQuiesceBoundsAnUnverifiedExitingCrashAgentWithoutFacts(t *testing.T) {
 	h := newCrashHost()
 	now := time.Now()
 	h.runner.lanes.begin("a", now.Add(-time.Minute))
@@ -189,13 +190,53 @@ func TestLaneQuiesceWaitsForAnIdentifiedExitingCrashAgentWithoutFacts(t *testing
 		}
 		return sample(ctx)
 	}
+	settle := quiesceSettleGraces * h.runner.scope.grace
+	ctx, cancel := context.WithTimeout(context.Background(), 5*settle)
+	defer cancel()
+	began := time.Now()
+	if err := h.runner.QuiesceJob(ctx, "a"); err != nil || time.Since(began) < settle {
+		t.Fatalf("QuiesceJob with a listed unverified process = %v after %s, want nil after %s", err, time.Since(began), settle)
+	}
+	if len(h.signalled) != 0 {
+		t.Fatalf("signalled %v", h.signalled)
+	}
+}
+
+// A crash agent that loses its kernel facts right after the census refused it
+// is still signalled, and waited for while it stays listed (#448).
+func TestLaneQuiesceKeepsACrashAgentThatLosesItsFactsAfterTheCensus(t *testing.T) {
+	h := newCrashHost()
+	now := time.Now()
+	h.runner.lanes.begin("a", now.Add(-time.Minute))
+	h.add(100, 1, now.Add(-time.Second), problemReporter, true)
+	h.runner.lanes.update(h.samples())
+	sample, taken := h.runner.scope.sample, 0
+	h.runner.scope.sample = func(ctx context.Context) ([]processSample, error) {
+		out, err := sample(ctx)
+		// The second sample is the first census's fresh snapshot.
+		if taken++; taken == 2 {
+			h.mu.Lock()
+			delete(h.agents.procs, 100)
+			p := h.live[100]
+			p.exiting = true
+			h.live[100] = p
+			h.mu.Unlock()
+		}
+		return out, err
+	}
+	h.runner.scope.signal = func(_ context.Context, p processSample, _ syscall.Signal) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.signalled = append(h.signalled, p.pid)
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*quiesceSettleGraces*h.runner.scope.grace)
 	defer cancel()
 	if err := h.runner.QuiesceJob(ctx, "a"); !errors.Is(err, ErrCleanup) {
-		t.Fatalf("QuiesceJob with a listed identified agent = %v, want ErrCleanup", err)
+		t.Fatalf("QuiesceJob with a listed crash agent = %v, want ErrCleanup", err)
 	}
-	if taken <= 3 || len(h.signalled) != 0 {
-		t.Fatalf("%d samples, signalled %v; want the facts lost and no signal", taken, h.signalled)
+	if !slices.Equal(h.signalled, []int{100}) {
+		t.Fatalf("signalled %v, want 100 once", h.signalled)
 	}
 }
 
