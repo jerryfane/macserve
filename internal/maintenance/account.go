@@ -349,7 +349,7 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		unix.Close(fd)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				return -1, -1, fmt.Errorf("mutable census %s: %w after %v (%d entries walked)", root, err, formatCensusDuration(now().Sub(started)), entries)
+				return -1, -1, fmt.Errorf("mutable census %s: %w after %v (%d entries accounted)", root, err, formatCensusDuration(now().Sub(started)), entries)
 			}
 			return -1, -1, fmt.Errorf("mutable census %s: %w", root, err)
 		}
@@ -368,7 +368,7 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 	}
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return -1, -1, fmt.Errorf("mutable census %s: %w after %v (%d entries walked)", strings.Join(roots, ", "), err, formatCensusDuration(now().Sub(started)), entries)
+			return -1, -1, fmt.Errorf("mutable census %s: %w after %v (%d entries accounted)", strings.Join(roots, ", "), err, formatCensusDuration(now().Sub(started)), entries)
 		}
 		return -1, -1, err
 	}
