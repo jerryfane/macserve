@@ -76,9 +76,10 @@ func TestNativeRunnerHelper(t *testing.T) {
 	default:
 		os.Exit(93)
 	}
-	for {
-		time.Sleep(time.Hour)
-	}
+	// Longer than any test needs it, but bounded: a test binary that dies or
+	// times out before it stops the helper leaves no process behind (#153).
+	time.Sleep(time.Minute)
+	os.Exit(94)
 }
 
 func helperRunner(t *testing.T, mode string) (*nativeRunner, Command) {

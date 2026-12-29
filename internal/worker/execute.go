@@ -509,7 +509,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if err != nil {
 		return result, err
 	}
-	dirs := []string{"checkout", "home", "tmp", "caches", "derived-data"}
+	dirs := []string{"checkout", jobHomeDir, "tmp", "caches", "derived-data"}
 	if job.Request.Kind == model.SimulatorScript {
 		// Created before prepare's workspace pass makes it job-owned.
 		dirs = append(dirs, profiles.ScriptOutputDir)
