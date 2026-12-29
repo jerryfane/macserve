@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"text/template"
 )
@@ -405,6 +406,32 @@ main "$@"`
 	}
 	if _, err := os.Stat(filepath.Join(cmd.Dir, "host-inspected")); !os.IsNotExist(err) {
 		t.Fatalf("noninteractive apply reached host inspection: %v", err)
+	}
+}
+
+// Ctrl-C or a hangup at the job password prompt signals the whole foreground
+// process group. The script then reports the accounts it leaves behind; the
+// EXIT trap alone sees status 0 there and stays silent.
+func TestInterruptedAccountCreationReportsPartialFailure(t *testing.T) {
+	data, err := os.ReadFile("create-users.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(data), "report_partial_failure() {")
+	traps, _, ended := strings.Cut(rest, "if [ \"$signer_only\" = false ]")
+	if !found || !ended {
+		t.Fatal("create-users.sh layout changed")
+	}
+	for signal, status := range map[string]int{"INT": 130, "HUP": 129} {
+		t.Run(signal, func(t *testing.T) {
+			program := "set -euo pipefail\nreport_partial_failure() {" + traps + "/bin/sh -c 'kill -" + signal + " 0; sleep 5'\n"
+			cmd := exec.Command("/bin/bash", "-c", program)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != status || strings.Count(string(out), "PARTIAL FAILURE") != 1 {
+				t.Fatalf("want exit %d and one report: %v: %s", status, err, out)
+			}
+		})
 	}
 }
 
