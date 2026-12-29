@@ -52,7 +52,7 @@ type processSample struct {
 	// exiting reports a process the kernel is already tearing down (Darwin's
 	// P_WEXIT): still listed, but its facts can no longer be read. It may
 	// still hold resources, so it only makes a check sample again
-	// (stillRunning, maybeExitingCrashAgent).
+	// (stillRunning, unreadableExiting).
 	exiting bool
 	start   string
 }

@@ -342,41 +342,46 @@ func (r *nativeRunner) sharedAgents(samples []processSample, labelled map[proces
 // inside one of windows, whose kernel facts prove one of executables
 // (appleAgent).
 func (r *nativeRunner) appleAgents(samples []processSample, labelled map[processInstance]bool, windows []crashWindow, executables map[string]bool) []processSample {
-	if r.scope == nil || r.scope.agents == nil || r.scope.baseline.Launchd == nil || len(windows) == 0 {
-		return nil
-	}
 	var out []processSample
-	for _, p := range samples {
-		if unlabelledWithin(p, labelled, windows) && r.scope.appleAgent(p, executables) {
+	for _, p := range r.agentCandidates(samples, labelled, windows) {
+		if r.scope.appleAgent(p, executables) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-// unlabelledWithin reports whether no job labels p and it started inside one
-// of windows.
-func unlabelledWithin(p processSample, labelled map[processInstance]bool, windows []crashWindow) bool {
-	if labelled[processInstance{p.pid, p.start}] {
-		return false
+// agentCandidates returns the instances among samples that may be Apple
+// agents by their samples alone, before any kernel fact is read: children of
+// launchd (launchdChild) that no job labels and that started inside one of
+// windows.
+func (r *nativeRunner) agentCandidates(samples []processSample, labelled map[processInstance]bool, windows []crashWindow) []processSample {
+	if r.scope == nil || r.scope.agents == nil || r.scope.baseline.Launchd == nil {
+		return nil
 	}
-	started, ok := startTime(p.start)
-	return ok && slices.ContainsFunc(windows, func(w crashWindow) bool { return w.covers(started) })
+	var out []processSample
+	for _, p := range samples {
+		if labelled[processInstance{p.pid, p.start}] || !r.scope.launchdChild(p) {
+			continue
+		}
+		started, ok := startTime(p.start)
+		if ok && slices.ContainsFunc(windows, func(w crashWindow) bool { return w.covers(started) }) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
-// maybeExitingCrashAgent reports whether samples list an exiting process that
-// could be a crash agent of windows but whose kernel facts can no longer be
-// read, so that crashAgents cannot name it (#433).
-func (r *nativeRunner) maybeExitingCrashAgent(samples []processSample, labelled map[processInstance]bool, windows []crashWindow) bool {
-	if r.scope == nil || r.scope.agents == nil || r.scope.baseline.Launchd == nil {
-		return false
-	}
-	return slices.ContainsFunc(samples, func(p processSample) bool {
-		if !p.exiting || p.zombie || p.uid != r.scope.uid || p.parent != 1 || !unlabelledWithin(p, labelled, windows) {
-			return false
+// unreadableExiting returns the agentCandidates that are exiting and whose
+// kernel facts can no longer be read: any of them may be a crash agent, which
+// crashAgents can then no longer name (#433), or another process.
+func (r *nativeRunner) unreadableExiting(samples []processSample, labelled map[processInstance]bool, windows []crashWindow) []processSample {
+	return slices.DeleteFunc(r.agentCandidates(samples, labelled, windows), func(p processSample) bool {
+		if !p.exiting {
+			return true
 		}
 		_, err := r.scope.agents.kernel(p.pid)
-		return err != nil
+		return err == nil
 	})
 }
 
@@ -388,11 +393,17 @@ func (s *processScope) appleAgent(p processSample, executables map[string]bool) 
 	return ok && executables[exe] && s.agents.restricted(exe) == nil
 }
 
+// launchdChild reports whether p's sample is a live process of the job
+// account whose parent is launchd (PPID 1).
+func (s *processScope) launchdChild(p processSample) bool {
+	return p.uid == s.uid && !p.zombie && p.parent == 1 && p.pid > 1
+}
+
 // platformAgent returns the executable the kernel names for p's instance
 // when its facts prove a valid platform binary of the job account whose
 // current parent is launchd (PPID 1).
 func (s *processScope) platformAgent(p processSample) (string, bool) {
-	if p.uid != s.uid || p.zombie || p.parent != 1 || p.pid <= 1 {
+	if !s.launchdChild(p) {
 		return "", false
 	}
 	facts, err := s.agents.kernel(p.pid)
