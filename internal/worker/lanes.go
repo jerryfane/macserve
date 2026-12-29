@@ -687,12 +687,12 @@ func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample
 	if len(candidates) == 0 {
 		return nil, false, nil
 	}
-	c, labelled, err := r.unattributedCensus(ctx, samples)
+	c, _, err := r.unattributedCensus(ctx, samples)
 	if err != nil {
 		return nil, false, err
 	}
 	for _, p := range c.residual {
-		if slices.Contains(candidates, p) && !labelled[processInstance{p.pid, p.start}] {
+		if slices.Contains(candidates, p) {
 			agents = append(agents, p)
 		}
 	}

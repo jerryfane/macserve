@@ -73,7 +73,7 @@ func TestSignedOwnServicesAreAttributedIncludingStaleUnsignedContainer(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, problems := registrationPaths(census); len(problems) != 0 {
+	if _, problems := filteredRegistrationPaths(census); len(problems) != 0 {
 		t.Fatalf("signed own services not attributable: %v", problems)
 	}
 	verified := map[string]bool{}
@@ -106,7 +106,7 @@ func TestSignedOwnServicesAreAttributedIncludingStaleUnsignedContainer(t *testin
 			if err != nil {
 				return
 			}
-			if _, problems := registrationPaths(changed); len(problems) == 0 {
+			if _, problems := filteredRegistrationPaths(changed); len(problems) == 0 {
 				t.Fatal("unattributable own-service container accepted")
 			}
 		})

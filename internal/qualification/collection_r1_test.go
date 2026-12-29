@@ -205,7 +205,10 @@ func TestCollectionLockRefusesUnsafeObjects(t *testing.T) {
 			case "directory":
 				err = os.Mkdir(path, 0700)
 			case "shared-file":
-				err = os.WriteFile(path, nil, 0644)
+				// Chmod: under umask 077 the file would be created private.
+				if err = os.WriteFile(path, nil, 0644); err == nil {
+					err = os.Chmod(path, 0644)
+				}
 			default:
 				target := filepath.Join(dir, "target")
 				if err := os.WriteFile(target, []byte("retain"), 0600); err != nil {

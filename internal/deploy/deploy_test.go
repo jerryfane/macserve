@@ -121,6 +121,7 @@ func TestEnvironmentJobRealName(t *testing.T) {
 	}
 	for _, entry := range []string{
 		"JOB_REAL_NAME=\n",
+		"JOB_REAL_NAME=-admin\n",
 		"JOB_REAL_NAME= Studio Build User\n",
 		"JOB_REAL_NAME=Studio Build User \n",
 		"JOB_REAL_NAME=\"Studio Build User\"\n",

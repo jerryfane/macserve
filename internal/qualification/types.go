@@ -264,6 +264,19 @@ func protectedRead(p string) ([]byte, error) {
 	}
 	return readArtifact(p, 0)
 }
+
+// publicDirectory gives the directory p, whose ancestors only root can change,
+// mode 0755 whatever the umask: the owner's and the job's probes read the
+// challenge below it (#26). Nothing in it changes.
+func publicDirectory(p string) error {
+	f, e := os.OpenFile(p, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if e != nil {
+		return e
+	}
+	return errors.Join(f.Chmod(0755), f.Close())
+}
+
+// saveNew creates p with exactly mode, whatever the umask (#26).
 func saveNew(p string, b []byte, mode os.FileMode) error {
 	if len(b) > maxArtifact {
 		return errors.New("artifact exceeds 4 MiB")
@@ -272,7 +285,10 @@ func saveNew(p string, b []byte, mode os.FileMode) error {
 	if e != nil {
 		return e
 	}
-	_, e = f.Write(b)
+	e = f.Chmod(mode)
+	if e == nil {
+		_, e = f.Write(b)
+	}
 	if e == nil {
 		e = f.Sync()
 	}

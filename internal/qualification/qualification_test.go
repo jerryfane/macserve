@@ -3,6 +3,7 @@ package qualification
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -167,6 +168,44 @@ func TestMissingAutomaticAndLifecycleCategoriesNeverPass(t *testing.T) {
 	homes := homeTargets(c)
 	if !slices.Contains(homes, "/Users/example-owner") || !slices.Contains(homes, c.OwnerCanary) {
 		t.Fatal("owner home itself or canary omitted")
+	}
+}
+
+// Begin's public directories and challenge keep their modes under umask 077,
+// also below a parent an earlier version left at 0700; private evidence stays
+// private (#26).
+func TestPublicModesDoNotDependOnUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	parent := filepath.Join(t.TempDir(), "qualification")
+	session := filepath.Join(parent, "session")
+	for _, dir := range []string{parent, session} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := publicDirectory(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	challenge, private := filepath.Join(session, "challenge.json"), filepath.Join(session, "before.json")
+	if err := errors.Join(saveNew(challenge, []byte("{}"), 0644), saveNew(private, []byte("{}"), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{parent: 0755, session: 0755, challenge: 0644, private: 0600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s: mode %o, want %o", filepath.Base(path), got, want)
+		}
+	}
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(session, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := publicDirectory(link); err == nil {
+		t.Error("symlink accepted as a public directory")
 	}
 }
 func TestArtifactSnapshotsRefuseSymlinksAndReplacement(t *testing.T) {

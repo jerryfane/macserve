@@ -27,6 +27,22 @@ func TestOwnedServiceACLRejectsEvenDenyEntries(t *testing.T) {
 	}
 }
 
+// The exported checks differ only in their deny-only policy: owned service
+// inputs refuse a deny entry that ordinary protected paths tolerate (#20).
+func TestProtectedPathWrappersKeepTheirDenyPolicy(t *testing.T) {
+	command := aclCommand
+	t.Cleanup(func() { aclCommand = command })
+	aclCommand = func(context.Context, string) ([]byte, error) {
+		return []byte("drwxr-xr-x  20 root  wheel  640 Oct 11 00:00 /\n 0: group:everyone deny delete\n"), nil
+	}
+	if err := CheckProtectedPathContext(context.Background(), "/", true); err != nil {
+		t.Fatalf("deny-only ACL refused on an ordinary protected path: %v", err)
+	}
+	if err := CheckProtectedPathNoACL(context.Background(), "/", true); err == nil {
+		t.Fatal("deny-only ACL accepted on an owned service input")
+	}
+}
+
 func TestProtectedPathCanceledObservationDoesNotInspect(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

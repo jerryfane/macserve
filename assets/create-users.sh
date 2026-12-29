@@ -258,6 +258,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ -n "$job_real_name" ] || fail 'job real name must not be empty'
+case "$job_real_name" in -*) fail 'job real name must not start with a dash' ;; esac
 case "$job_real_name" in *[$'\001'-$'\037'$'\177']*) fail 'job real name must not contain control characters' ;; esac
 for name in "$controller_user" "$job_user" "$owner_user"; do
     [[ "$name" =~ ^[a-z][a-z0-9_]{0,30}$ ]] || fail 'names must be 1..31 lowercase ASCII letters/digits/underscores, starting with a letter'
