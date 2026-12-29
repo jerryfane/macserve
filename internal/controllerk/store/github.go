@@ -352,8 +352,10 @@ func scanGitHubRun(row scanner) (GitHubRun, error) {
 	return run, err
 }
 
+// githubDirty records new content to publish for a run. Failures of older
+// content do not count against it, but a retry deadline (next_at) stays.
 func githubDirty(ctx context.Context, tx *sql.Tx, key string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key) VALUES(?) ON CONFLICT(run_key) DO UPDATE SET generation=generation+1`, key)
+	_, err := tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key) VALUES(?) ON CONFLICT(run_key) DO UPDATE SET generation=generation+1,failures=0`, key)
 	return err
 }
 
@@ -1107,7 +1109,7 @@ func (s *Store) FinishGitHubPublication(ctx context.Context, p GitHubPublication
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE github_outbox SET lease_token='',lease_until=0,failures=0,next_at=0 WHERE run_key=?", p.Run.Key)
 	} else {
-		_, err = tx.ExecContext(ctx, "UPDATE github_outbox SET lease_token='',lease_until=0,failures=failures+1,next_at=? WHERE run_key=?", retryAt.UnixNano(), p.Run.Key)
+		_, err = tx.ExecContext(ctx, "UPDATE github_outbox SET lease_token='',lease_until=0,failures=failures+(generation=?),next_at=? WHERE run_key=?", p.Generation, retryAt.UnixNano(), p.Run.Key)
 	}
 	if err != nil {
 		return err
@@ -1193,8 +1195,7 @@ const supersededRun = "This run stopped being current before a job started: its 
 // A jobless run whose check may still show it queued is retired only after a
 // last publication was tried (#137): one that still waits is blocked as
 // supersededRun, and one already blocked or skipped keeps its pending
-// publication. The publisher tries a blocked one once; a skipped one, which it
-// would retry, is dropped here after a failure.
+// publication until that failed once.
 func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map[string]bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1224,7 +1225,7 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 	obsolete := `repository_id=? AND run_key NOT IN (SELECT run_key FROM github_current_runs WHERE repository_id=?)`
 	waiting := obsolete + ` AND current_job='' AND blocked='' AND skipped='' AND check_id<>0`
 	if _, err = tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key) SELECT run_key FROM github_runs WHERE `+waiting+`
- ON CONFLICT(run_key) DO UPDATE SET generation=generation+1`, repositoryID, repositoryID); err != nil {
+ ON CONFLICT(run_key) DO UPDATE SET generation=generation+1,failures=0`, repositoryID, repositoryID); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE github_runs SET blocked=?,awaits='' WHERE `+waiting, supersededRun, repositoryID, repositoryID); err != nil {
@@ -1232,7 +1233,7 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM github_outbox WHERE lease_until<=? AND run_key IN
  (SELECT run_key FROM github_runs WHERE `+obsolete+` AND
- (current_job='' AND (check_id=0 OR blocked='' AND github_outbox.failures>0) OR current_job<>'' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
+ (current_job='' AND (check_id=0 OR github_outbox.failures>0) OR current_job<>'' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
  OR current_job IN (SELECT id FROM jobs WHERE state IN (`+terminalStates+`) AND finished_at<=?)))`,
 		now.UnixNano(), repositoryID, repositoryID, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err

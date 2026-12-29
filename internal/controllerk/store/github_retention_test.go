@@ -211,6 +211,57 @@ func TestGitHubRetirementTriesASkipOverAQueuedCheckOnce(t *testing.T) {
 	}
 }
 
+// A failed try of older content does not count as the try of the last one,
+// also when it fails after the run was superseded.
+func TestGitHubRetirementIgnoresFailuresOfOlderContent(t *testing.T) {
+	ctx := context.Background()
+	later := testNow.Add(time.Minute)
+	for name, tc := range map[string]struct {
+		end  func(*Store, GitHubRun) error
+		want GitHubRun
+	}{
+		"blocked": {func(s *Store, r GitHubRun) error { return s.BlockGitHub(ctx, r, "refused", testNow) }, GitHubRun{Blocked: "refused"}},
+		"skipped": {func(s *Store, r GitHubRun) error { return s.SkipGitHub(ctx, r, 1, "not needed", testNow) }, GitHubRun{Skipped: "not needed"}},
+		"waiting": {func(*Store, GitHubRun) error { return nil }, GitHubRun{Blocked: supersededRun}},
+		"superseded during a try": {func(s *Store, _ GitHubRun) error {
+			publication, err := s.NextGitHubPublication(ctx, later)
+			if err != nil {
+				return err
+			}
+			if err = s.MaintainGitHub(ctx, 123, nil, later); err != nil {
+				return err
+			}
+			return s.FinishGitHubPublication(ctx, publication, 71, later)
+		}, GitHubRun{Blocked: supersededRun}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := githubStore(t)
+			run := githubFixture().Run
+			run.Shard = "ipad"
+			if err := s.AwaitGitHub(ctx, run, "producer", 1, testNow); err != nil {
+				t.Fatal(err)
+			}
+			publication, err := s.NextGitHubPublication(ctx, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.FinishGitHubPublication(ctx, publication, 71, later); err != nil {
+				t.Fatal(err)
+			}
+			if err = tc.end(s, run); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.MaintainGitHub(ctx, 123, nil, later); err != nil {
+				t.Fatal(err)
+			}
+			publication, err = s.NextGitHubPublication(ctx, later)
+			if err != nil || publication.Run.CheckID != 71 || publication.Run.Blocked != tc.want.Blocked || publication.Run.Skipped != tc.want.Skipped {
+				t.Fatalf("last content was not tried: %+v %v", publication, err)
+			}
+		})
+	}
+}
+
 func TestGitHubBlockedRetirementWaitsForPublisherLease(t *testing.T) {
 	ctx := context.Background()
 	s, _ := githubStore(t)
