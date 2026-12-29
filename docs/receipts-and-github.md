@@ -111,8 +111,9 @@ controller's limit of 30 unfinished (queued or running) jobs per principal, 100 
 jobs across all of its heads and runs (six heads of a five-run matrix such as herdrup's). A run admitted while the
 queue is at a limit is recorded waiting: no job, and a `queued` check titled "Waiting for queue space", which is not
 evidence. Each later poll retries it, open pull requests in least-recently-updated order, so a slot freed by an
-ended job goes to the first waiting run in that order, and its check becomes that job's. If the head is superseded or
-its pull request closes first, the check is completed as `action_required` (one attempt). A comment request or rerun
+ended job goes to the first waiting run in that order, and its check becomes that job's. If the head is superseded, or
+its pull request closes or is no longer eligible first, the check is completed as `action_required` (one attempt). A
+comment request or rerun
 refused for queue space records nothing. The controller logs every failure of a poll cycle, one line each
 (`GitHub poll: GitHub repository <owner/name>: pull=<n> head=<sha> check=<name>: queue full` for a waiting run on
 each poll); a failure that ends a repository's poll names the head it stopped at.

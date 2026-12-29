@@ -162,6 +162,55 @@ func TestGitHubRetirementPublishesABlockOverAQueuedCheck(t *testing.T) {
 	}
 }
 
+// So does an obsolete run skipped over its queued check, but only until one
+// try: the publisher retries a skipped run's failures. Its repository stays
+// tracked until it is retired, so a departed one is maintained again.
+func TestGitHubRetirementTriesASkipOverAQueuedCheckOnce(t *testing.T) {
+	for name, retryAt := range map[string]time.Time{"published": {}, "failed": testNow.Add(time.Minute)} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s, _ := githubStore(t)
+			run := githubFixture().Run
+			run.Shard = "ipad"
+			if err := s.AwaitGitHub(ctx, run, "producer", 1, testNow); err != nil {
+				t.Fatal(err)
+			}
+			publication, err := s.NextGitHubPublication(ctx, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.FinishGitHubPublication(ctx, publication, 71, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.SkipGitHub(ctx, run, 1, "not needed", testNow); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.MaintainGitHub(ctx, 123, nil, testNow); err != nil {
+				t.Fatal(err)
+			}
+			publication, err = s.NextGitHubPublication(ctx, testNow)
+			if err != nil || publication.Run.CheckID != 71 || publication.Run.Skipped != "not needed" {
+				t.Fatalf("skip of a queued check was not published: %+v %v", publication, err)
+			}
+			if tracked, err := s.GitHubTrackedRepositories(ctx); err != nil || len(tracked[123]) != 1 {
+				t.Fatalf("repository of an unretired run is not tracked: %v %v", tracked, err)
+			}
+			if err = s.FinishGitHubPublication(ctx, publication, 71, retryAt); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.MaintainGitHub(ctx, 123, nil, testNow); err != nil {
+				t.Fatal(err)
+			}
+			if runs, err := s.GitHubRuns(ctx, 123); err != nil || len(runs) != 0 {
+				t.Fatalf("obsolete run survived its last publication: %+v %v", runs, err)
+			}
+			if tracked, err := s.GitHubTrackedRepositories(ctx); err != nil || len(tracked) != 0 {
+				t.Fatalf("tracked after retirement: %v %v", tracked, err)
+			}
+		})
+	}
+}
+
 func TestGitHubBlockedRetirementWaitsForPublisherLease(t *testing.T) {
 	ctx := context.Background()
 	s, _ := githubStore(t)

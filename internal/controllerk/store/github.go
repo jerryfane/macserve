@@ -740,12 +740,13 @@ func (s *Store) GitHubActiveRuns(ctx context.Context, repoID int64) ([]GitHubRun
 }
 
 // GitHubTrackedRepositories maps each repository ID that still has a current
-// run or a run with an unfinished job to the names its runs were admitted
-// under: the durable set a departure reconciliation must consider, also after
-// a restart.
+// run, a run with an unfinished job or a jobless run to the names its runs
+// were admitted under: the durable set a departure reconciliation must
+// consider, also after a restart. An obsolete jobless run needs another
+// MaintainGitHub once its last publication was tried.
 func (s *Store) GitHubTrackedRepositories(ctx context.Context) (map[int64][]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT repository_id,repository FROM github_runs
- WHERE run_key IN (SELECT run_key FROM github_current_runs)
+ WHERE run_key IN (SELECT run_key FROM github_current_runs) OR current_job=''
  OR current_job IN (SELECT id FROM jobs WHERE state NOT IN (`+terminalStates+`))
  ORDER BY repository_id,repository`)
 	if err != nil {
@@ -1181,7 +1182,7 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 // supersededRun is the blocked reason of a run that stopped being current
 // while it waited. Blocked, not skipped: a skipped run's neutral check would
 // pass branch protection if its commit became current again.
-const supersededRun = "This run was superseded, or its pull request closed, before a job started. Nothing was tested."
+const supersededRun = "This run stopped being current before a job started: its head was superseded, or its pull request closed or is no longer eligible. Nothing was tested."
 
 // MaintainGitHub replaces the current-head snapshot (key to eligibility) and retires obsolete work.
 // Active jobs, live publisher leases, and provenance for retained jobs survive.
@@ -1191,7 +1192,9 @@ const supersededRun = "This run was superseded, or its pull request closed, befo
 // obsolete terminal publications get 24 hours to drain before being retired.
 // A jobless run whose check may still show it queued is retired only after a
 // last publication was tried (#137): one that still waits is blocked as
-// supersededRun, and one already blocked keeps its pending publication.
+// supersededRun, and one already blocked or skipped keeps its pending
+// publication. The publisher tries a blocked one once; a skipped one, which it
+// would retry, is dropped here after a failure.
 func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map[string]bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1229,7 +1232,7 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM github_outbox WHERE lease_until<=? AND run_key IN
  (SELECT run_key FROM github_runs WHERE `+obsolete+` AND
- (current_job='' AND (blocked='' OR check_id=0) OR current_job<>'' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
+ (current_job='' AND (check_id=0 OR blocked='' AND github_outbox.failures>0) OR current_job<>'' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
  OR current_job IN (SELECT id FROM jobs WHERE state IN (`+terminalStates+`) AND finished_at<=?)))`,
 		now.UnixNano(), repositoryID, repositoryID, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err
