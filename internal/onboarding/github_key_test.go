@@ -462,7 +462,7 @@ func TestPrepareRefusals(t *testing.T) {
 		}, "keyholder section"},
 		"existing key": {func(h *Host, k KeyTarget) {
 			_ = os.WriteFile(k.Path(), []byte("old"), 0o600)
-		}, "/var/keyholder/secrets/github-app.pem and run connect-github again"},
+		}, "/var/keyholder/secrets/github-app.pem, delete the GitHub App that run created"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, target := hostFixture(t)

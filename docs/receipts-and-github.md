@@ -31,7 +31,7 @@ attempts and accepts them only when the signed template snapshot sets `retry_fai
 names the same `retry_iterations`: a retry claim without a failing earlier attempt and a passing last one, a forged
 label, count or mark, or one on a template without the field is refused. A receipt without retries omits all of them and keeps
 its bytes, so the schema is unchanged. A verified success check summary names the retried tests (at most 8, then a
-count).
+count). A failed job's check summary shows the reason its published receipt states.
 An org-template job's admitted snapshot carries no recipe; its success is checked against the recipe derived
 from the reported `.macserve.json`, which must equal the reported recipe and whose executable must have exited 0.
 A Flutter template job's receipt has `request.flutter.version` equal to the template's pin and

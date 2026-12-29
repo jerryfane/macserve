@@ -172,7 +172,7 @@ var syncConfigDir = func(dir string) error {
 // ErrConfigNotSynced reports that controller.json and the App key are
 // installed, but the directory could not be synced: the App is connected and
 // must not be deleted.
-var ErrConfigNotSynced = errors.New("the App is connected, but its configuration may not survive a power loss right now")
+var ErrConfigNotSynced = errors.New("the App is connected, but its configuration may not survive a power loss yet: run sync, and do not delete the App or run connect-github again")
 
 // WriteGitHub installs the App key pem at key and adds e's github section,
 // naming that key, to controller.json. The repository must already be
