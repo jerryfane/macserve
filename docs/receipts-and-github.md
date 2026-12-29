@@ -302,8 +302,9 @@ in branch protection, from the configured App. Before admitting an entry the con
 `.macserve.json` and requires the entry's shard in the section of the template's kind (`ui_test.shards`,
 `unit_test.shards` or `script.shards`) and a recipe the worker can derive from it; a head that lacks it gets an
 `action_required` check for that entry and no job, never success. If the file is invalid, too large or not a regular
-file, every template check of the head, a build template's included, is `action_required` without a job, and its
-summary says what is wrong with the file. Fork, author and base rules, supersession (a new
+file, every template check of the head that skip paths do not skip, a build template's included, is `action_required`
+without a job, its summary says what is wrong with the file, and the owner rerun API answers 409 `not_eligible`. Fork,
+author and base rules, supersession (a new
 head cancels every unfinished job of the old head, matrix jobs included), automatic reruns of service-ended
 attempts and the owner rerun API apply per entry. `/mac-evidence` comments cannot name a matrix template: their
 grammar has no shard.

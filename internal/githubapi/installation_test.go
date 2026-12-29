@@ -105,8 +105,10 @@ func TestInstallationRepositoriesBound(t *testing.T) {
 	}
 }
 
-// RegularFile returns a root regular file at a commit and reports a missing
-// path, a directory, a symlink and an oversized file as absent.
+// RegularFile returns a root regular file at a commit, reports a missing path
+// as absent and refuses a directory, a symlink and an oversized file. GitHub
+// answers for a symlink to a file of the repository with that file's content
+// and the link's object ID ("link to file").
 func TestRegularFile(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	content := []byte(`{"version":1}`)
@@ -125,10 +127,12 @@ func TestRegularFile(t *testing.T) {
 				writeJSON(t, w, []any{map[string]any{"type": "file"}})
 			case "symlink":
 				writeJSON(t, w, map[string]any{"type": "symlink", "size": 3, "encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("../"))})
+			case "link to file":
+				writeJSON(t, w, map[string]any{"type": "file", "sha": BlobSHA([]byte("other.json")), "size": len(content), "encoding": "base64", "content": base64.StdEncoding.EncodeToString(content)})
 			case "large":
 				writeJSON(t, w, map[string]any{"type": "file", "size": 1 << 20, "encoding": "base64", "content": ""})
 			default:
-				writeJSON(t, w, map[string]any{"type": "file", "size": len(content), "encoding": "base64", "content": base64.StdEncoding.EncodeToString(content)})
+				writeJSON(t, w, map[string]any{"type": "file", "sha": BlobSHA(content), "size": len(content), "encoding": "base64", "content": base64.StdEncoding.EncodeToString(content)})
 			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -143,7 +147,11 @@ func TestRegularFile(t *testing.T) {
 	if err != nil || !found || string(data) != string(content) {
 		t.Fatalf("file: %q %v %v", data, found, err)
 	}
-	for name, want := range map[string]error{"missing": nil, "directory": ErrNotRegularFile, "symlink": ErrNotRegularFile, "large": ErrFileTooLarge} {
+	// The object ID `git hash-object` gives a file holding "hello\n".
+	if got := BlobSHA([]byte("hello\n")); got != "ce013625030ba8dba906f756967f9e9ca394464a" {
+		t.Fatalf("blob ID %s", got)
+	}
+	for name, want := range map[string]error{"missing": nil, "directory": ErrUnusableFile, "symlink": ErrUnusableFile, "link to file": ErrUnusableFile, "large": ErrUnusableFile} {
 		mode = name
 		if data, found, err := c.RegularFile(context.Background(), "themartianapp/app", sha, ".macserve.json", 16384); !errors.Is(err, want) || found {
 			t.Fatalf("%s: %q %v %v", mode, data, found, err)

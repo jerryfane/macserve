@@ -188,11 +188,11 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		kind := "file"
+		sha := githubapi.BlobSHA([]byte(content))
 		if content == symlinkConfig {
-			kind = "symlink"
+			sha = githubapi.BlobSHA([]byte("other.json"))
 		}
-		encode(map[string]any{"type": kind, "size": len(content), "encoding": "base64", "content": base64Std(content)})
+		encode(map[string]any{"type": "file", "sha": sha, "size": len(content), "encoding": "base64", "content": base64Std(content)})
 	case strings.HasPrefix(rest, "commits/") && strings.HasSuffix(rest, "/check-runs"):
 		sha := strings.TrimSuffix(strings.TrimPrefix(rest, "commits/"), "/check-runs")
 		runs := make([]any, 0)
@@ -348,8 +348,9 @@ func newOrgFixture(t *testing.T, templates []model.Template, policies ...githubw
 	return &ownerFixture{p: p, s: s, path: path, remote: remote, options: options}, nil
 }
 
-// symlinkConfig as a head's config makes its .macserve.json a symlink.
-const symlinkConfig = "../other.json"
+// symlinkConfig as a head's config makes its .macserve.json a symlink to a
+// file with this content: GitHub returns the content, but the link's object ID.
+const symlinkConfig = " " + nativeConfig
 
 func (f *ownerFixture) pull(repo string, pr githubapi.PullRequest, config string) {
 	f.remote.mu.Lock()

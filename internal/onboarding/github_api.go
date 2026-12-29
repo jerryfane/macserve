@@ -487,6 +487,7 @@ func objectID(sha string) bool {
 // missing. It is bytes only: nothing from the repository is executed.
 func (a *API) file(ctx context.Context, token string, repo Repository, commit, name string, limit int) ([]byte, bool, error) {
 	var reply struct {
+		SHA      string `json:"sha"`
 		Type     string `json:"type"`
 		Size     int    `json:"size"`
 		Encoding string `json:"encoding"`
@@ -508,6 +509,9 @@ func (a *API) file(ctx context.Context, token string, repo Repository, commit, n
 	data, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(reply.Content, "\n", ""))
 	if err != nil || len(data) != reply.Size {
 		return nil, true, fmt.Errorf("%s has an invalid encoding", name)
+	}
+	if reply.SHA != githubapi.BlobSHA(data) {
+		return nil, true, fmt.Errorf("%s is a symlink, not a regular file", name)
 	}
 	return data, true, nil
 }

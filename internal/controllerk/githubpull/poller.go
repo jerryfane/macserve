@@ -647,9 +647,6 @@ func (p *Poller) recipe(policy githubwire.Policy, id string) (model.Profile, boo
 	return profiles.TemplateSnapshot(template, policy.Repository), true
 }
 
-// refusedHead is the check text of a head the repository policy refuses.
-const refusedHead = "PR head does not satisfy repository admission policy"
-
 // headConfig is what a head's .macserve.json says: config is nil when the
 // file is missing or invalid, and problem is the check text that says why an
 // existing file is invalid.
@@ -669,22 +666,31 @@ func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha s
 	observed[key] = true
 	config, cached := p.configs[key]
 	if !cached {
-		data, found, err := p.options.Client.RegularFile(ctx, policy.Repository, sha, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
-		invalid := errors.Is(err, githubapi.ErrNotRegularFile) || errors.Is(err, githubapi.ErrFileTooLarge)
-		if err != nil && !invalid {
+		var err error
+		if config, err = p.readRepoConfig(ctx, policy, sha); err != nil {
 			return headConfig{}, err
 		}
-		if found {
-			var parsed model.RepoConfig
-			if parsed, err = profiles.ParseRepoConfig(data); err == nil {
-				config.config = &parsed
-			}
-		}
-		if err != nil {
-			problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
-			config.problem = "PR head's .macserve.json is invalid: " + store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxConfigProblem)
-		}
 		p.configs[key] = config
+	}
+	return config, nil
+}
+
+// readRepoConfig is repoConfig without the cache, for callers that do not
+// hold mu.
+func (p *Poller) readRepoConfig(ctx context.Context, policy githubwire.Policy, sha string) (config headConfig, err error) {
+	data, found, err := p.options.Client.RegularFile(ctx, policy.Repository, sha, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
+	if err != nil && !errors.Is(err, githubapi.ErrUnusableFile) {
+		return headConfig{}, err
+	}
+	if found {
+		var parsed model.RepoConfig
+		if parsed, err = profiles.ParseRepoConfig(data); err == nil {
+			config.config = &parsed
+		}
+	}
+	if err != nil {
+		problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
+		config.problem = "PR head's .macserve.json is invalid: " + store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxConfigProblem)
 	}
 	return config, nil
 }
@@ -1061,15 +1067,18 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 			}
 			if !allowed && run.Shard != "" && policy.HoldsBack(run.Tier, pull.Draft, pull.Labels) {
 				// A draft gets no check of a held-back entry, so no refusal
-				// either: it would outlive a retarget to an allowed base. A run
-				// the head already has is still blocked.
-				if _, err = p.options.Store.GitHubRun(ctx, input.Run.Key); errors.Is(err, store.ErrNotFound) {
-					continue
-				} else if err != nil {
+				// either: it would outlive a retarget to an allowed base. A
+				// check the head already has, whichever policy revision or
+				// pins its run had, is still replaced by the refusal.
+				runs, err := p.options.Store.GitHubRunsByHead(ctx, policy.RepositoryID, "", pull.HeadSHA, run.Profile, run.Shard)
+				if err != nil {
 					return atHead(pull, run, err)
 				}
+				if len(runs) == 0 {
+					continue
+				}
 			}
-			problem := refusedHead
+			problem := "PR head does not satisfy repository admission policy"
 			if allowed {
 				if problem, err = p.templateProblem(ctx, policy, input, observed); err != nil {
 					return atHead(pull, run, err)
@@ -1250,10 +1259,9 @@ type heldEntry struct {
 // is skipped at once (it needs no job), and any other run the head already has
 // stays current, except a skipped one that is no longer skipped (its base
 // changed): its neutral check would pass branch protection, so it is blocked
-// until a trigger admits it. A run refused before the head became eligible
-// stays blocked, but says that the draft holds it back. A failed comparison
-// says nothing about the files:
-// it changes no run and is asked again next cycle.
+// until a trigger admits it. A run blocked for any reason stays blocked, but
+// says that the draft holds it back. A failed comparison says nothing about
+// the files: it unskips no run and is asked again next cycle.
 func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []heldEntry, observed, currentKeys map[string]bool, holdbacks map[string]holdbackOutcome, now time.Time) (failures []error, err error) {
 	unskipped, unknown := make(map[string]bool), make(map[string]bool)
 	for _, h := range held {
@@ -1298,21 +1306,14 @@ func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []
 		if err != nil {
 			return failures, atHead(h.pull, h.entry, err)
 		}
-		if existing.Skipped != "" && unskipped[key] {
-			currentKeys[key] = false
-			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "The changed files no longer allow skipping this check, and it does not run while the pull request is a draft.", now); err != nil {
-				failures = append(failures, atHead(h.pull, h.entry, err))
-			}
-			continue
-		}
-		if existing.Blocked == refusedHead {
+		if existing.Blocked != "" || existing.Skipped != "" && unskipped[key] {
 			currentKeys[key] = false
 			if err = p.options.Store.BlockGitHub(ctx, h.input.Run, "This check does not run while the pull request is a draft.", now); err != nil {
 				failures = append(failures, atHead(h.pull, h.entry, err))
 			}
 			continue
 		}
-		currentKeys[key] = currentKeys[key] || existing.Blocked == ""
+		currentKeys[key] = true
 	}
 	return failures, nil
 }
@@ -1613,12 +1614,13 @@ func (p *Poller) acceptComment(ctx context.Context, policy githubwire.Policy, co
 // requested reruns are bounded at two per run in any hour. A matrix run that
 // matrix_skip_drafts holds back at its draft head (Policy.HoldsBack) gets no
 // new attempt (its current attempt is left alone). A skipped matrix run
-// (matrix_skip_paths or its entry's skip_paths) starts its first attempt.
+// (matrix_skip_paths or its entry's skip_paths) starts its first attempt. A
+// template's run at a head whose .macserve.json cannot run it gets none.
 // The new attempt publishes to the run's check name. It returns the run and
 // whether a new attempt started (false: the latest attempt is still queued or
 // active). An unknown run is store.ErrNotFound, a head no longer eligible (or
-// a draft, as above)
-// ErrIneligible, the bound store.ErrRerunLimit. A matrix run whose entry
+// a draft or .macserve.json, as above) ErrIneligible, the bound
+// store.ErrRerunLimit. A matrix run whose entry
 // has a build reruns from its producer's retained test products:
 // ErrNoProducts while the producer has none (unfinished, failed or evicted).
 func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha, profile, shard string, now time.Time) (store.GitHubRun, bool, error) {
@@ -1666,6 +1668,15 @@ func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha,
 			}
 			if input.Run.Key != run.Key {
 				continue
+			}
+			if snapshot := input.Admission.Profile; snapshot.Template != nil {
+				head, err := p.readRepoConfig(ctx, policy, run.SHA)
+				if err != nil {
+					return store.GitHubRun{}, false, err
+				}
+				if head.problem != "" || run.Shard != "" && shardProblem(head, snapshot) != "" {
+					return store.GitHubRun{}, false, ErrIneligible
+				}
 			}
 			input.Mode = "rerun"
 			admitted, err := p.options.Store.AdmitGitHub(ctx, input, now)
