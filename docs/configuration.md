@@ -127,7 +127,8 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   prepare checks, monitor samples and the final deferred check, persisted in the same lease-bound completion
   transaction; store schema version 11). Jobs before schema version 11, or not yet executed, omit it; receipts
   never carry `peak_workspace_bytes` and are byte-identical with or without it.
-- `PUT /v1/admin/pause` accepts `{"reason":"benchmark","mode":"drain"}` or `cancel_active`.
+- `PUT /v1/admin/pause` accepts `{"reason":"benchmark-20261229-a1","mode":"drain"}` or `cancel_active`. Use a reason
+  no other pause has: a later pause with the same reason cannot be told from yours.
   Poll `GET /v1/admin/state` until `quiescent=true` before benchmarking; acceptance of pause is not quiescence.
   `DELETE /v1/admin/pause` clears only manual pause. An optional owner-controlled pause marker also blocks dispatch.
 - With GitHub pull mode, `GET /v1/admin/state` also reports `github_poll`, kept in memory since the controller
@@ -142,12 +143,13 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   `pause_precondition_failed` and the current state as `service`. A value that is not canonical decimal digits
   from 0 to 2^63-1 (sign, leading zero, fraction, exponent, string, `null`), a repeated query value, or a DELETE
   query that does not parse is `400 invalid_request`. Without `if_generation` both routes behave as before.
-  Every write of the service state bumps `generation`, not only pauses: a quarantine, a quiescence
+  Not only pauses bump `generation`: so do a quarantine, a new worker's registration, a quiescence
   acknowledgement, and each job's controller source-cleanup intent being recorded and confirmed (at dispatch and
   after it ends). So a `409` can be spurious, especially while jobs run or a drain completes: re-read
   `GET /v1/admin/state`, check that the pause is still the one you mean (`pause_reason`), and retry with the new
   generation. A resume of a service that is not paused, at the current generation, succeeds and changes nothing.
-  Check `features` first: a controller without it refuses the PUT field (`400`, unknown field) but ignores the
+  Check `features` in `GET /v1/capabilities` first (it needs the scope `jobs:read`; `service:admin` alone gets
+  `403`): a controller without it refuses the PUT field (`400`, unknown field) but ignores the
   DELETE query parameter, so its resume would be unconditional.
 - Per-job admin QoS (v0.1.87, feature `admin_job_qos`): `POST /v1/admin/jobs/{id}/qos` (scope `service:admin`)
   with strict JSON body `{"mode":"background"|"normal"}` adjusts Darwin background QoS (`PRIO_DARWIN_BG`) on a

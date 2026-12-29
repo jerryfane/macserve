@@ -343,8 +343,9 @@ func checkOnlyTargets(key string, section *model.TestShards, only []string) erro
 // Derive returns the effective recipe of a template job snapshot for a
 // repository configuration. Only the work directory, the project or workspace,
 // the scheme, the two optional fixed steps, a test template's shard selectors,
-// a script template's shard script path and a Flutter template's app
-// directory and prepare_ruby script paths come from the repository; the
+// a script template's shard script path and whether that shard is built first
+// (prebuild), and a Flutter template's app directory and prepare_ruby script
+// paths come from the repository; the
 // executables, flags, destination and environment are fixed here and by the
 // worker.
 //
@@ -357,8 +358,9 @@ func checkOnlyTargets(key string, section *model.TestShards, only []string) erro
 // products' ${PRODUCTS}/macserve.xctestrun on the job's simulator with the
 // same selectors (see testWithoutBuildingRun).
 //
-// A script template builds the scheme for the job's own simulator in prepare
-// and runs the snapshot shard's script with /bin/bash; it has no required
+// A script template builds the scheme for the job's own simulator in prepare,
+// unless the snapshot's shard sets prebuild to false, and runs that shard's
+// script with /bin/bash; it has no required
 // tests, and its one required artifact is the workspace output directory
 // (exported as output.tar.gz).
 //

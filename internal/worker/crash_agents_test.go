@@ -784,6 +784,7 @@ func idleBurstHost() (h *crashHost, signals map[int][]syscall.Signal) {
 	}
 	h.forkedBy = map[int]int{}
 	launchdLineage(h.runner.scope, h.agents, h.forkedBy)
+	h.live[1] = processSample{pid: 1, start: "1:0"}
 	signals = map[int][]syscall.Signal{}
 	h.runner.scope.signal = func(_ context.Context, p processSample, sig syscall.Signal) error {
 		h.mu.Lock()
@@ -798,12 +799,12 @@ func idleBurstHost() (h *crashHost, signals map[int][]syscall.Signal) {
 }
 
 // launchdLineage gives scope the kernel lineage of agents' processes:
-// launchd (PID 1, start "1:0") has unique ID 1 and every other process
+// launchd (PID 1, start "1:0", which the caller's samples list; its kernel
+// facts are unreadable) has unique ID 1 and every other process
 // 1000+PID, and a process's parent at fork is its PPID in agents unless
 // forkedBy names another: the job process that forked it, which exited, so
 // that the kernel now lists PPID 1 (darwin p_puniqueid, processLineage).
 func launchdLineage(scope *processScope, agents *fakeAgents, forkedBy map[int]int) {
-	agents.procs[1] = agentProcess{start: "1:0", executable: "/sbin/launchd", platform: true}
 	unique := func(pid int) uint64 {
 		if pid == 1 {
 			return 1
@@ -811,6 +812,9 @@ func launchdLineage(scope *processScope, agents *fakeAgents, forkedBy map[int]in
 		return 1000 + uint64(pid)
 	}
 	scope.lineage = func(pid int, start string) (uint64, uint64, error) {
+		if pid == 1 && start == "1:0" {
+			return 1, 0, nil
+		}
 		p, ok := agents.procs[pid]
 		if !ok || p.start != start {
 			return 0, 0, syscall.ESRCH
@@ -1010,6 +1014,31 @@ func TestIdleRecoverRefusesUnrelatedProcessThatAppearsDuringTheCleanup(t *testin
 	}
 }
 
+// An idle agent is verified again right before its own signal: once the first
+// signal has gone out, the other agent's PID no longer proves an idle agent,
+// so it is not signalled and the next snapshot refuses the cleanup.
+func TestIdleRecoverVerifiesEachAgentRightBeforeItsSignal(t *testing.T) {
+	h, signals := idleBurstHost()
+	now := time.Now()
+	h.add(100, 1, now, gmsIngestor, true)
+	h.add(101, 1, now, gmsIngestor, true)
+	signal := h.runner.scope.signal
+	h.runner.scope.signal = func(ctx context.Context, p processSample, sig syscall.Signal) error {
+		h.mu.Lock()
+		delete(h.agents.procs, 201-p.pid)
+		h.mu.Unlock()
+		return signal(ctx, p, sig)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.runner.scope.quiesceIdleAgents(ctx); !errors.Is(err, errIdleAgentsRefused) {
+		t.Fatalf("cleanup: %v, want a refusal", err)
+	}
+	if len(signals[100])+len(signals[101]) != 1 {
+		t.Fatalf("signals %v, want exactly one", signals)
+	}
+}
+
 // #230 review F1, probe 2: the cleanup signals idle agents alone. The
 // Apple-defined launches the census tolerates beside them (heard, and the
 // cloud pairing agent), which refused nothing, are never signalled, though
@@ -1025,6 +1054,7 @@ func TestIdleRecoverLeavesToleratedLaunchesAlone(t *testing.T) {
 		rows = append(rows, processSample{pid: pid, group: pid, parent: 1, uid: testJobUID, start: "60:0"})
 	}
 	launchdLineage(scope, agents, nil)
+	rows = append(rows, processSample{pid: 1, start: "1:0"})
 	var mu sync.Mutex
 	live := map[int]processSample{}
 	for _, p := range rows {
