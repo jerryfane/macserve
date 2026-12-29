@@ -52,9 +52,20 @@ stdout gets a `key=value` summary. The exit status is `0` only when the build up
    bundle ID as `CFBundleIdentifier` and its `build_name`/`build_number` as `CFBundleShortVersionString`/
    `CFBundleVersion`. The signed receipt is authoritative (the worker bound every bundle's versions into the signing
    manifest, which the receipt binds); the plist read is an independent check that needs no macOS tools.
-7. `GET /v1/apps/<app id>` has that bundle ID.
+7. If the receipt lists Swift runtime libraries in the app (`Frameworks/libswift*.dylib`, embedded for older iOS
+   versions): `App.xcarchive.tar`, downloaded with the receipt's size and SHA-256, has each of them in
+   `SwiftSupport/iphoneos/`.
+8. `GET /v1/apps/<app id>` has that bundle ID.
 
 Any mismatch stops the run with nothing sent to App Store Connect.
+
+### Swift runtime libraries
+
+App Store Connect refuses an app that embeds Swift runtime libraries without Apple's own copies beside `Payload/`
+(error `90426`, "The SwiftSupport folder is missing"). For such an app the tool uploads the signed ipa with the
+archive's `SwiftSupport/iphoneos/` added. The app's own files are copied unchanged, so its signature stays valid.
+`ipa_sha256` stays the signed ipa's; the summary then also prints `upload_sha256` and `upload_size`, those of the
+uploaded file.
 
 ### Upload (App Store Connect Build Upload API)
 

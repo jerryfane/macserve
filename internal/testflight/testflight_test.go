@@ -40,6 +40,9 @@ func TestUploadRunsEveryOperationAndCommits(t *testing.T) {
 	if len(a.parts) != 3 || a.partCalls[0] != 1 || a.partCalls[1] != 1 || a.partCalls[2] != 1 {
 		t.Fatalf("parts %d, calls %v", len(a.parts), a.partCalls)
 	}
+	if !bytes.Equal(a.received, f.ipa) || ev.UploadSHA256 != "" || ev.UploadSize != 0 {
+		t.Fatalf("an app without Swift libraries was not uploaded as signed: %+v", ev)
+	}
 	if f.keyringCalls != 1 || a.unauthorized != 0 {
 		t.Fatalf("keyring calls %d, 401s %d", f.keyringCalls, a.unauthorized)
 	}

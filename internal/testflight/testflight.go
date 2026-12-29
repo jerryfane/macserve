@@ -51,21 +51,25 @@ type Options struct {
 // Evidence binds the verified signer receipt and ipa to the App Store
 // Connect build upload and its final state.
 type Evidence struct {
-	JobID               string        `json:"job_id"`
-	SignerReceiptSHA256 string        `json:"signer_receipt_sha256"`
-	IPASHA256           string        `json:"ipa_sha256"`
-	IPASize             int64         `json:"ipa_size"`
-	AppID               string        `json:"app_id"`
-	BundleID            string        `json:"bundle_id"`
-	BuildName           string        `json:"build_name"`
-	BuildNumber         string        `json:"build_number"`
-	BuildUploadID       string        `json:"build_upload_id"`
-	Resumed             bool          `json:"resumed"`
-	FinalState          string        `json:"final_state"`
-	StateErrors         []StateDetail `json:"state_errors,omitempty"`
-	Error               string        `json:"error,omitempty"`
-	StartedAt           time.Time     `json:"started_at"`
-	FinishedAt          time.Time     `json:"finished_at"`
+	JobID               string `json:"job_id"`
+	SignerReceiptSHA256 string `json:"signer_receipt_sha256"`
+	IPASHA256           string `json:"ipa_sha256"`
+	IPASize             int64  `json:"ipa_size"`
+	// UploadSHA256 and UploadSize are the uploaded file's when it is the
+	// signed ipa with SwiftSupport added (withSwiftSupport), else unset.
+	UploadSHA256  string        `json:"upload_sha256,omitempty"`
+	UploadSize    int64         `json:"upload_size,omitempty"`
+	AppID         string        `json:"app_id"`
+	BundleID      string        `json:"bundle_id"`
+	BuildName     string        `json:"build_name"`
+	BuildNumber   string        `json:"build_number"`
+	BuildUploadID string        `json:"build_upload_id"`
+	Resumed       bool          `json:"resumed"`
+	FinalState    string        `json:"final_state"`
+	StateErrors   []StateDetail `json:"state_errors,omitempty"`
+	Error         string        `json:"error,omitempty"`
+	StartedAt     time.Time     `json:"started_at"`
+	FinishedAt    time.Time     `json:"finished_at"`
 }
 
 // StateDetail is one App Store Connect state error or warning.
@@ -116,6 +120,15 @@ func Run(ctx context.Context, o Options) (Evidence, error) {
 	ev.SignerReceiptSHA256, ev.IPASHA256, ev.IPASize = signed.receiptSHA256, signed.sha256, signed.size
 	ev.BundleID, ev.BuildName, ev.BuildNumber = signed.bundleID, signed.receipt.BuildName, signed.receipt.BuildNumber
 	o.logf("verified job %s: %s %s (%s), ipa sha256 %s, %d bytes", o.JobID, signed.bundleID, ev.BuildName, ev.BuildNumber, ev.IPASHA256, ev.IPASize)
+	content, err := withSwiftSupport(ctx, api, o.JobID, dir, signed, o.logf)
+	if err != nil {
+		return finish(err)
+	}
+	if content != signed {
+		defer content.file.Close()
+		ev.UploadSHA256, ev.UploadSize = content.sha256, content.size
+		o.logf("added SwiftSupport: uploading sha256 %s, %d bytes", content.sha256, content.size)
+	}
 
 	tokens := &tokenSource{url: keyringBase.JoinPath(o.KeyringRole, "_keyring", "sign", "appstoreconnect").String(), http: o.HTTPClient, now: o.Now, retry: retry}
 	asc := &ascClient{base: ascBase, http: o.HTTPClient, tokens: tokens, retry: retry, logf: o.logf}
@@ -141,7 +154,7 @@ func Run(ctx context.Context, o Options) (Evidence, error) {
 	} else {
 		o.logf("created build upload %s", upload.ID)
 	}
-	if err := asc.deliver(ctx, upload, signed); err != nil {
+	if err := asc.deliver(ctx, upload, content); err != nil {
 		if errors.Is(err, errUnbound) {
 			// Another ipa's state is no evidence for this one.
 			ev.FinalState, ev.StateErrors = "", nil

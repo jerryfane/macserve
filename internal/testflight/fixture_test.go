@@ -74,6 +74,8 @@ type fixture struct {
 	// the signing record's App.ipa size.
 	served     []byte
 	listedSize int64
+	// archive is the job's App.xcarchive.tar; nil serves none.
+	archive []byte
 
 	macserve, keyring, asc *httptest.Server
 	ascState               *fakeASC
@@ -168,6 +170,12 @@ func (f *fixture) serveMacserve(w http.ResponseWriter, r *http.Request) {
 		w.Write(ipa)
 	case job + "/artifacts/" + receiptID:
 		w.Write(signed)
+	case job + "/artifacts/" + f.payload.Archive.SHA256:
+		if f.archive == nil {
+			http.Error(w, "gone", http.StatusNotFound)
+			return
+		}
+		w.Write(f.archive)
 	default:
 		http.Error(w, `{"error":{"code":"not_found","message":"not found"}}`, http.StatusNotFound)
 	}
@@ -215,6 +223,8 @@ type fakeASC struct {
 	nextID  int
 	// parts are the bytes received per operation offset.
 	parts map[int64][]byte
+	// received is the committed file, reassembled from its parts.
+	received []byte
 	// partStatus queues statuses for an operation index before 200.
 	partStatus map[int][]int
 	partCalls  map[int]int
@@ -359,7 +369,7 @@ func (a *fakeASC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parent, _ := dig(data, "relationships", "buildUpload", "data").(map[string]any)
 		size, _ := attrs["fileSize"].(float64)
 		u, _ := parent["id"].(string)
-		if data["type"] != "buildUploadFiles" || attrs["fileName"] != "App.ipa" || attrs["uti"] != "com.apple.ipa" || attrs["assetType"] != "ASSET" || int64(size) != int64(len(a.f.ipa)) || parent["type"] != "buildUploads" || a.upload(u) == nil {
+		if data["type"] != "buildUploadFiles" || attrs["fileName"] != "App.ipa" || attrs["uti"] != "com.apple.ipa" || attrs["assetType"] != "ASSET" || size <= 0 || parent["type"] != "buildUploads" || a.upload(u) == nil {
 			a.error(w, 422, "ENTITY_ERROR", "bad file")
 			return
 		}
@@ -379,11 +389,6 @@ func (a *fakeASC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.error(w, 409, "STATE_ERROR", "already committed")
 			return
 		}
-		md5sum := md5.Sum(a.f.ipa)
-		if sum["algorithm"] != "MD5" || sum["hash"] != hex.EncodeToString(md5sum[:]) {
-			a.error(w, 409, "ENTITY_ERROR.CHECKSUM", "checksum")
-			return
-		}
 		var offsets []int64
 		for _, op := range file.ops {
 			offsets = append(offsets, op["offset"].(int64))
@@ -393,10 +398,16 @@ func (a *fakeASC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, offset := range offsets {
 			got = append(got, a.parts[offset]...)
 		}
-		if !bytes.Equal(got, a.f.ipa) {
-			a.error(w, 409, "ENTITY_ERROR.INCOMPLETE", "parts differ")
+		if int64(len(got)) != file.size {
+			a.error(w, 409, "ENTITY_ERROR.INCOMPLETE", "parts missing")
 			return
 		}
+		md5sum := md5.Sum(got)
+		if sum["algorithm"] != "MD5" || sum["hash"] != hex.EncodeToString(md5sum[:]) {
+			a.error(w, 409, "ENTITY_ERROR.CHECKSUM", "checksum")
+			return
+		}
+		a.received = got
 		file.state, file.checksum, u.state = fileUploadComplete, sum, stateProcessing
 		writeJSON(w, map[string]any{"data": file.resource()})
 	default:
@@ -436,7 +447,7 @@ func (a *fakeASC) servePart(w http.ResponseWriter, r *http.Request, index string
 		}
 	}
 	offset, length := op["offset"].(int64), op["length"].(int64)
-	if int64(len(body)) != length || r.ContentLength != length || !bytes.Equal(body, a.f.ipa[offset:offset+length]) {
+	if int64(len(body)) != length || r.ContentLength != length {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
