@@ -129,8 +129,9 @@ const AdmissionACLCensusUnavailable AdmissionRefusal = "acl_census_unavailable"
 // AdmissionRelaunchUnverified is an admission, beside running jobs or alone,
 // that found an audited GUI process exited beside an unattributed process it
 // could not verify as its launchd relaunch (worker.ErrRelaunchRefusal):
-// inconclusive, never contamination. No job starts until the idle check;
-// the job is returned to the queue rather than failed (#206).
+// inconclusive, never contamination. Every later job takes its own
+// admission first; the job is returned to the queue rather than failed
+// (#206, #147).
 const AdmissionRelaunchUnverified AdmissionRefusal = "relaunch_unverified"
 
 // AdmissionWorkerDraining is a job refused before it started because the

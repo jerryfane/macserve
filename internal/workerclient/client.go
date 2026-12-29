@@ -819,8 +819,8 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	if executed && result.State == model.Failed && result.CleanupOK && errors.Is(err, worker.ErrACLCensusUnavailable) {
 		saved.AdmissionRefused = protocol.AdmissionACLCensusUnavailable
 	}
-	// The engine refused the job before it ran because its lane admission
-	// drained the worker for an unverifiable relaunch (#206).
+	// The engine refused the job before it ran because its admission, beside
+	// running jobs or alone, could not verify a relaunch (#206, #147).
 	if executed && result.State == model.Failed && result.CleanupOK && errors.Is(err, worker.ErrRelaunchRefusal) {
 		saved.AdmissionRefused = protocol.AdmissionRelaunchUnverified
 	}

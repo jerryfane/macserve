@@ -42,7 +42,7 @@ var (
 	// running jobs or alone (errRelaunchUnverified,
 	// inconclusive, never contamination): the service, not the job, caused
 	// the refusal, and the client reports it as one (#206).
-	ErrRelaunchRefusal = errors.New("job refused before it ran; no job starts until the idle check")
+	ErrRelaunchRefusal = errors.New("job refused before it ran; no job starts without an admission of its own")
 	// ErrDrainRefusal is a job refused before it started because the
 	// worker drains (another job's cleanup is unverified, or an
 	// unattributed process remains) until its idle check: nothing of the

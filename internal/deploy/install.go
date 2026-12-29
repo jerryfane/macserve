@@ -114,7 +114,9 @@ func Install(o Options, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
-	return apply(o, e, envData, assets, rendered, stdout, stderr)
+	return catchInterrupts(func(interrupts <-chan os.Signal) error {
+		return apply(interrupts, o, e, envData, assets, rendered, stdout, stderr)
+	})
 }
 func validDigest(s string) bool {
 	b, err := hex.DecodeString(s)
@@ -173,7 +175,19 @@ func requireAbsent(paths []string) error {
 	}
 	return nil
 }
-func apply(o Options, e Environment, envData []byte, assets, rendered map[string][]byte, stdout, stderr io.Writer) (result error) {
+
+// catchInterrupts runs run with Ctrl-C and hangups caught until it has
+// returned, its deferred cleanups and reports included: a second Ctrl-C, or
+// the hangup that follows when the terminal's session ends, must not cut them
+// short. run learns of a caught signal only by asking interrupted.
+func catchInterrupts(run func(interrupts <-chan os.Signal) error) error {
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGHUP)
+	defer signal.Stop(interrupts)
+	return run(interrupts)
+}
+
+func apply(interrupts <-chan os.Signal, o Options, e Environment, envData []byte, assets, rendered map[string][]byte, stdout, stderr io.Writer) (result error) {
 	targets := []string{Prefix, "/Users/" + e.JobUser, "/Library/LaunchDaemons/org.macserve.controller.plist", "/Library/LaunchDaemons/org.macserve.worker.plist", "/Library/LaunchDaemons/org.macserve.maintenance.plist", KeyholderPlist}
 	if e.Signer() {
 		targets = append(targets, SignerPlist)
@@ -197,12 +211,6 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	if err != nil {
 		return fmt.Errorf("pre-install coexistence: %w", err)
 	}
-	// Caught until every cleanup and report below has run: a second Ctrl-C, or
-	// the hangup that follows when the terminal's session ends, must not cut
-	// them short.
-	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt, syscall.SIGHUP)
-	defer signal.Stop(interrupts)
 	// This root-private journal survives success and partial failure. Preserve the
 	// before-state durably before staging, account creation, or installed writes.
 	evidenceDir, err := os.MkdirTemp("/private/var/root", ".macserve-install-evidence-")
@@ -348,6 +356,11 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	}
 	if err := finish(); err != nil {
 		return fmt.Errorf("post-install coexistence: %w", err)
+	}
+	// Whoever pressed Ctrl-C since the account step may no longer be there to
+	// receive the token, for example when setup itself ended with it (#463).
+	if err := interrupted(interrupts); err != nil {
+		return fmt.Errorf("every file is installed, but the installation was stopped: %w", err)
 	}
 	if _, err := fmt.Fprintf(stdout, "Installed with every service disabled; no PF writes; network isolation not enforced in phase 1. Empty profiles and owner.pause require reviewed qualification. Read-only coexistence evidence: %s\nPublic verification pins: %s/config/deployment-pins.json\n", evidenceDir, Prefix); err != nil {
 		return err
