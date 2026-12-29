@@ -570,7 +570,7 @@ class Monitor:
             if not self.group_gone:
                 self.fail('owned_group_not_verified_gone')
 
-    def receipt(self):
+    def receipt(self, interrupted):
         end = self.finished if self.finished is not None else time.monotonic()
         elapsed = None if self.started is None else end - self.started
         return {
@@ -612,7 +612,7 @@ class Monitor:
             'stdout': self.streams['stdout'].copy(),
             'stderr': self.streams['stderr'].copy(),
             'command_exit_code': self.leader_exit,
-            'interrupted_signal': self.interrupted,
+            'interrupted_signal': interrupted,
             'cleanup': {
                 'owned_pgid': self.pgid,
                 'term_sent': self.term_sent,
@@ -686,8 +686,8 @@ def main():
         outputs.sync_logs()
     except BaseException:
         monitor.fail('log_sync_failure')
-    # Read once: a signal arriving from here on must not set an exit status
-    # without its recorded reason.
+    # Read once: a signal arriving from here on must not set an exit status or
+    # a receipt field without its recorded reason.
     interrupted = monitor.interrupted
     if interrupted is not None:
         monitor.fail('interrupted')
@@ -699,7 +699,7 @@ def main():
     try:
         if outputs.receipt is None:
             raise MonitorProblem('receipt_unavailable')
-        receipt = monitor.receipt()
+        receipt = monitor.receipt(interrupted)
         receipt['monitor_exit_code'] = result
         outputs.save_receipt(receipt)
     except BaseException:
