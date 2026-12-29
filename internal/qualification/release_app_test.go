@@ -189,7 +189,7 @@ func (w *appWorld) host() releaseAppHost {
 			}
 			panic(crashed{w.crash})
 		}
-		if err := swapFile(w.path(stage), w.path(p), b, 0600); err != nil {
+		if err := swapFile(w.path(stage), w.path(p), b); err != nil {
 			return err
 		}
 		die("after", p)

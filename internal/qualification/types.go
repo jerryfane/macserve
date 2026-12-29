@@ -322,19 +322,19 @@ func replaceStaged(stage, p string, b []byte) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	return swapFile(stage, p, b, 0600)
+	return swapFile(stage, p, b)
 }
 
 // swapFile writes b to a new file in stage, syncs it and renames it to p,
 // so p is always either the old file or the complete new one.
-func swapFile(stage, p string, b []byte, mode os.FileMode) error {
+func swapFile(stage, p string, b []byte) error {
 	f, e := os.CreateTemp(stage, ".qualification-")
 	if e != nil {
 		return e
 	}
 	name := f.Name()
 	defer os.Remove(name)
-	if e = f.Chmod(mode); e == nil {
+	if e = f.Chmod(0600); e == nil {
 		_, e = f.Write(b)
 	}
 	if e == nil {
