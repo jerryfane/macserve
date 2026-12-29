@@ -1156,30 +1156,24 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 	if err != nil {
 		return nil, err
 	}
-	var candidates []GitHubRun
-	for rows.Next() {
+	var keys []string
+	for len(keys) < limit && rows.Next() {
 		run, err := scanGitHubRun(rows)
 		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		candidates = append(candidates, run)
+		if publishable(run) {
+			keys = append(keys, run.Key)
+		}
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	var keys []string
-	for _, run := range candidates {
-		if len(keys) == limit {
-			break
-		}
-		if !publishable(run) {
-			continue
-		}
-		if err = githubDirty(ctx, tx, run.Key); err != nil {
+	for _, key := range keys {
+		if err = githubDirty(ctx, tx, key); err != nil {
 			return nil, err
 		}
-		keys = append(keys, run.Key)
 	}
 	return keys, tx.Commit()
 }

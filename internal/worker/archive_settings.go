@@ -3,8 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -530,15 +528,12 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 	if budget.unexpandable != nil {
 		return unresolved(fmt.Sprintf("entitlements %s: %v", strconv.Quote(rel), budget.unexpandable)), nil
 	}
-	// json.Marshal of the decoded object (sorted keys, json.Number verbatim)
-	// is its canonical JSON, and the budget kept it within
-	// maxEntitlementsBytes.
-	canonical, err := json.Marshal(expanded)
+	// The budget kept the canonical JSON within maxEntitlementsBytes.
+	canonical, digest, err := encodeEntitlements(expanded)
 	if err != nil {
 		return entitlementsResolution{}, err
 	}
-	digest := sha256.Sum256(canonical)
-	return entitlementsResolution{request: entitlementsRequest{canonical, hex.EncodeToString(digest[:])}, source: EntitlementsFromBuildSettings}, nil
+	return entitlementsResolution{request: entitlementsRequest{canonical, digest}, source: EntitlementsFromBuildSettings}, nil
 }
 
 // openCheckoutFile opens the kind file at the absolute slash path name,

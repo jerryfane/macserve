@@ -53,7 +53,6 @@ func TestInspectCensusCountsJobTempDir(t *testing.T) {
 			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
 			mid: func(_ context.Context, obs *Observation) error {
-				obs.BaselineValid = true
 				return nil
 			},
 			census:     accountBytes,

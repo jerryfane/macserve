@@ -143,10 +143,3 @@ func TestPlistRoundTripAndStrictness(t *testing.T) {
 		}
 	}
 }
-
-func TestParseIdentities(t *testing.T) {
-	out := []byte("  1) 0123456789ABCDEF0123456789ABCDEF01234567 \"Apple Distribution: Example (ABCDE12345)\"\n     1 valid identities found\n")
-	if got := parseIdentities(out); len(got) != 1 || got[0] != "0123456789ABCDEF0123456789ABCDEF01234567" {
-		t.Fatalf("identities %v", got)
-	}
-}

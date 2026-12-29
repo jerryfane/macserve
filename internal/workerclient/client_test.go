@@ -29,6 +29,7 @@ type fakeExecutor struct {
 	products    []byte
 	productsErr error
 	artifacts   map[string]string
+	removeMu    sync.Mutex // guards removed: lanes deliver at the same time
 	removed     []string
 	recoverErr  error
 	recover     func(context.Context) error
@@ -61,8 +62,13 @@ func (e *fakeExecutor) ArtifactPath(job, id string) (string, error) {
 	}
 	return path, nil
 }
-func (e *fakeExecutor) RemoveExport(id string) error { e.removed = append(e.removed, id); return nil }
-func (e *fakeExecutor) VerifiedTree(string) string   { return "" }
+func (e *fakeExecutor) RemoveExport(id string) error {
+	e.removeMu.Lock()
+	defer e.removeMu.Unlock()
+	e.removed = append(e.removed, id)
+	return nil
+}
+func (e *fakeExecutor) VerifiedTree(string) string { return "" }
 
 func unixController(t *testing.T, handler http.Handler) (Config, func()) {
 	t.Helper()

@@ -200,7 +200,6 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		},
 		mid: func(midCtx context.Context, obs *Observation) error {
 			var err error
-			obs.BaselineValid = true
 			obs.Persistence, err = midPersistenceStatus(midCtx, opts, worker.PersistenceAttestationStatus)
 			if err != nil {
 				return err
@@ -262,10 +261,9 @@ type protectedInputs struct {
 // broker identity before touching the job home, run the byte census first under
 // syncCensusBudget derived from the caller's ctx, and then run the readiness
 // pass with per-stage budgets derived from the caller's ctx: ObserveGUIBaseline
-// gets inspectProbeBudget, PersistenceAttestationStatus keeps its own 5 s cap,
+// gets syncBaselineBudget, PersistenceAttestationStatus keeps its own 5 s cap,
 // and ObserveCoexistence applies its own 8 s / 2 s command budgets.
 type inspectPhase struct {
-	probeBudget   time.Duration
 	censusBudget  time.Duration
 	identity      func() error
 	jobTempDir    func(context.Context) (string, error)
@@ -291,10 +289,6 @@ func (p inspectPhase) run(
 	}
 	if bg == nil && (p.baseline == nil || p.census == nil) {
 		return CoexistenceState{}, errors.New("synchronous inspection phase missing baseline or census callback")
-	}
-	probeBudget := p.probeBudget
-	if probeBudget <= 0 {
-		probeBudget = inspectProbeBudget
 	}
 	censusBudget := p.censusBudget
 	if censusBudget <= 0 {
@@ -323,6 +317,7 @@ func (p inspectPhase) run(
 		if err != nil {
 			return CoexistenceState{}, err
 		}
+		o.BaselineValid = true
 		if err = p.mid(ctx, o); err != nil {
 			return CoexistenceState{}, err
 		}
@@ -354,12 +349,13 @@ func (p inspectPhase) run(
 		return CoexistenceState{}, err
 	}
 	o.BaselineSHA256 = digest(inputs.baseline)
-	baseCtx, baseCancel := context.WithTimeout(ctx, probeBudget)
+	baseCtx, baseCancel := context.WithTimeout(ctx, syncBaselineBudget)
 	o.Boot, o.BaselineExited, err = p.baseline(baseCtx)
 	baseCancel()
 	if err != nil {
 		return CoexistenceState{}, err
 	}
+	o.BaselineValid = true
 	if err = ctx.Err(); err != nil {
 		return CoexistenceState{}, fmt.Errorf("inspection readiness: %w", err)
 	}

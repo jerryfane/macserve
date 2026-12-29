@@ -30,7 +30,6 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		return protectedInputs{baseline: []byte("baseline-bytes"), persistence: []byte("persistence-bytes")}, nil
 	}
 	noopMid := func(_ context.Context, obs *Observation) error {
-		obs.BaselineValid = true
 		return nil
 	}
 
@@ -106,8 +105,8 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		if censusRemaining <= inspectProbeBudget || censusRemaining > syncCensusBudget || censusRemaining < syncCensusBudget-time.Second {
 			t.Fatalf("synchronous census remaining = %v, want > %v and ~%v", censusRemaining, inspectProbeBudget, syncCensusBudget)
 		}
-		if baseRemaining <= inspectProbeBudget-time.Second || baseRemaining > inspectProbeBudget {
-			t.Fatalf("baseline remaining = %v, want (~%v)", baseRemaining, inspectProbeBudget)
+		if baseRemaining <= syncBaselineBudget-time.Second || baseRemaining > syncBaselineBudget {
+			t.Fatalf("baseline remaining = %v, want (~%v)", baseRemaining, syncBaselineBudget)
 		}
 		if !midDeadline.Equal(callerDeadline) {
 			t.Fatalf("mid deadline %v != caller deadline %v", midDeadline, callerDeadline)
@@ -199,8 +198,8 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 			if !baseLive || !postLive {
 				t.Fatalf("readiness context expired after slow census: baseLive=%v postLive=%v", baseLive, postLive)
 			}
-			if got := baseDeadline.Sub(censusEnd); got != inspectProbeBudget {
-				t.Fatalf("baseline deadline after censusEnd = %v, want %v", got, inspectProbeBudget)
+			if got := baseDeadline.Sub(censusEnd); got != syncBaselineBudget {
+				t.Fatalf("baseline deadline after censusEnd = %v, want %v", got, syncBaselineBudget)
 			}
 			if !postDeadline.Equal(callerDeadline) {
 				t.Fatalf("post-census deadline = %v, want caller deadline %v", postDeadline, callerDeadline)
@@ -268,7 +267,6 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 		readinessCalled := false
 		var o Observation
 		phase := inspectPhase{
-			probeBudget:  10 * time.Millisecond,
 			censusBudget: 20 * time.Millisecond,
 			identity:     noopIdentity,
 			console: func() bool {
@@ -493,7 +491,6 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 				return "boot-1", exited, nil
 			},
 			mid: func(_ context.Context, obs *Observation) error {
-				obs.BaselineValid = true
 				obs.Persistence = state.persistence
 				return nil
 			},
@@ -640,7 +637,6 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
 			mid: func(_ context.Context, obs *Observation) error {
-				obs.BaselineValid = true
 				// Simulate cancellation arriving while native samplers run without ctx.
 				cancel()
 				return nil
@@ -673,7 +669,6 @@ func TestInspectSynchronousPostCensusReadiness(t *testing.T) {
 			},
 			baseline: func(context.Context) (string, []worker.ProcessIdentity, error) { return "boot-1", nil, nil },
 			mid: func(_ context.Context, obs *Observation) error {
-				obs.BaselineValid = true
 				return nil
 			},
 			census: func(context.Context, []string, string, uint32) (int64, int64, error) { return 1024, 0, nil },
@@ -766,7 +761,6 @@ func TestInspectSynchronousReadinessPerStageBudgets(t *testing.T) {
 					return "boot-1", nil, nil
 				},
 				mid: func(ctx context.Context, obs *Observation) error {
-					obs.BaselineValid = true
 					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
 					defer statusCancel()
 					return sleepCtx(statusCtx, 3500*time.Millisecond)
@@ -814,7 +808,6 @@ func TestInspectSynchronousReadinessPerStageBudgets(t *testing.T) {
 					return "boot-1", nil, nil
 				},
 				mid: func(ctx context.Context, obs *Observation) error {
-					obs.BaselineValid = true
 					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
 					defer statusCancel()
 					return sleepCtx(statusCtx, 4*time.Second)
@@ -858,7 +851,6 @@ func TestInspectSynchronousReadinessPerStageBudgets(t *testing.T) {
 					return "boot-1", nil, nil
 				},
 				mid: func(ctx context.Context, obs *Observation) error {
-					obs.BaselineValid = true
 					statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
 					defer statusCancel()
 					return sleepCtx(statusCtx, 3500*time.Millisecond)

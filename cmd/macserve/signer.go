@@ -161,7 +161,7 @@ func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	csr, err := signer.GenerateKey(ctx, config, signer.ExecTools{Home: config.StateDir}, opts)
+	csr, err := signer.GenerateKey(ctx, config, signer.ExecTools{Home: config.StateDir}, opts, time.Now())
 	if err != nil {
 		fmt.Fprintf(stderr, "macserve signer-keygen: %v\n", err)
 		return 1
@@ -172,9 +172,6 @@ func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
-
-// maxCertificateFile bounds a certificate file read for signer-import-cert.
-const maxCertificateFile = 1 << 20
 
 // runSignerImportCert imports an Apple-issued distribution certificate for
 // the team's pending key and prints the identity for signer-policy.json.
@@ -203,12 +200,10 @@ func runSignerImportCert(args []string, stdin io.Reader, stdout, stderr io.Write
 		defer file.Close()
 		reader = file
 	}
-	raw, err := io.ReadAll(io.LimitReader(reader, maxCertificateFile+1))
+	// One byte more than allowed, so ImportCertificate refuses a larger file.
+	raw, err := io.ReadAll(io.LimitReader(reader, signer.MaxCertificateLen+1))
 	if err != nil {
 		return fail(err)
-	}
-	if len(raw) > maxCertificateFile {
-		return fail(errors.New("certificate file is too large"))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
