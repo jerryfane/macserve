@@ -350,7 +350,7 @@ func verifyRegisteredCode(ctx context.Context, path string, record BTMRecord, wr
 	if err != nil || !os.SameFile(ancestry[0].info, openedRoot) {
 		return code, errors.New("registered tree root changed during open")
 	}
-	if err := checkOpenedExecutable(root, relative, executableAncestry[0].info); err != nil {
+	if err := checkOpenedRegisteredExecutable(root, relative, executableAncestry[0].info); err != nil {
 		return code, err
 	}
 	if _, err := command(ctx, "--verify", "--strict", "--deep", "--test-requirement", "=anchor apple generic", "--verbose=0", "--", path); err != nil {
@@ -361,9 +361,6 @@ func verifyRegisteredCode(ctx context.Context, path string, record BTMRecord, wr
 	}
 	return code, recheckRegistrationPath(ancestry, writers)
 }
-
-// checkOpenedExecutable lets a test swap the executable just before it opens.
-var checkOpenedExecutable = checkOpenedRegisteredExecutable
 
 // Pin the descriptor actually opened beneath the verified root, not just the
 // pathname observed before open. A replacement may preserve all mode metadata.

@@ -270,8 +270,6 @@ func (e *Engine) checkQuarantine() error {
 // command budgets or exposing a timeout override to callers.
 type persistenceAdmissionContextKey struct{}
 
-// Only these fixed, read-only commands are used. They do not use the job Runner,
-// which permits recipes; probes have fixed environments, output bounds and deadlines.
 // inspectTimeout allocates fixed shares of each 30s hot admission attempt:
 // cron and metadata 5s each, six membership probes 5s each, login items 6s and
 // BTM 8s. Until v0.1.56 cron and metadata had 2s and each membership probe 1s;
@@ -296,6 +294,8 @@ func inspectTimeout(hot bool, executable string, args []string) time.Duration {
 	return 30 * time.Second
 }
 
+// Only these fixed, read-only commands are used. They do not use the job Runner,
+// which permits recipes; probes have fixed environments, output bounds and deadlines.
 func inspectCommand(ctx context.Context, credential *syscall.Credential, executable string, args ...string) (string, string, error) {
 	hot, _ := ctx.Value(persistenceAdmissionContextKey{}).(bool)
 	ctx, cancel := context.WithTimeout(ctx, inspectTimeout(hot, executable, args))
