@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -164,25 +165,27 @@ func TestScopeToleratesSelfExitedAuditedProcess(t *testing.T) {
 }
 
 func TestScopeRechecksEmptySnapshot(t *testing.T) {
-	s := scopeFixture()
-	samples, signalled := 0, 0
-	s.sample = func(context.Context) ([]processSample, error) {
-		samples++
-		rows := []processSample{trustedGUI()}
-		if samples == 2 {
-			rows = append(rows, processSample{pid: 201, uid: testJobUID, start: "late-writer"})
+	synctest.Test(t, func(t *testing.T) {
+		s := scopeFixture()
+		samples, signalled := 0, 0
+		s.sample = func(context.Context) ([]processSample, error) {
+			samples++
+			rows := []processSample{trustedGUI()}
+			if samples == 2 {
+				rows = append(rows, processSample{pid: 201, uid: testJobUID, start: "late-writer"})
+			}
+			return rows, nil
 		}
-		return rows, nil
-	}
-	s.signal = func(context.Context, processSample, syscall.Signal) error { signalled++; return nil }
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := s.quiesce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if samples != 4 || signalled != 1 {
-		t.Fatalf("late writer escaped settled barrier: samples=%d signals=%d", samples, signalled)
-	}
+		s.signal = func(context.Context, processSample, syscall.Signal) error { signalled++; return nil }
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := s.quiesce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if samples != 4 || signalled != 1 {
+			t.Fatalf("late writer escaped settled barrier: samples=%d signals=%d", samples, signalled)
+		}
+	})
 }
 
 func TestBaselineNeverAdoptsCurrentProcesses(t *testing.T) {
