@@ -83,7 +83,7 @@ func runSignerInit(stderr io.Writer, e Environment) ([]byte, error) {
 	cmd.Env = nativeEnv()
 	var stdout bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &limitedWriter{w: &stdout, n: 4096}, stderr
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = 30 * time.Second // a loaded host closes output late (#271)
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("signer-init failed: %w", err)
 	}

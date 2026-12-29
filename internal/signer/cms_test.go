@@ -95,7 +95,7 @@ func TestDecodeProfileCMSRefusals(t *testing.T) {
 		"content not data": {cmsBuild(cmsParts{outerType: oidSignedData, innerType: oidSignedData, content: plist}), "not data"},
 		"empty content":    {cmsWrap(nil), "empty"},
 		"detached content": {cmsBuild(cmsParts{outerType: oidSignedData, innerType: oidData, detached: true}), "profile CMS content"},
-		"BER indefinite":   {indefinite, "profile CMS"},
+		"BER indefinite":   {indefinite, "BER-encoded"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

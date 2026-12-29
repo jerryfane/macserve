@@ -58,6 +58,10 @@ const (
 	codesignPath = "/usr/bin/codesign"
 	securityPath = "/usr/bin/security"
 	maxToolBytes = 8 << 20
+	// toolOutputDelay bounds the wait for a tool's output to close after the
+	// tool exited: a child that inherited it can take seconds to end on a
+	// loaded host (#271).
+	toolOutputDelay = 30 * time.Second
 )
 
 var (
@@ -88,7 +92,7 @@ func (t ExecTools) runOutputs(ctx context.Context, stdin []byte, name string, ar
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C", "LC_ALL=C", "HOME=" + t.Home}
 	cmd.Dir = t.Home
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = toolOutputDelay
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

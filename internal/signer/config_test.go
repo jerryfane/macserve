@@ -61,7 +61,6 @@ func TestLoadPolicyStrict(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"unknown key":          strings.Replace(good, `"apps"`, `"extra":1,"apps"`, 1),
-		"old identity_sha1":    strings.Replace(good, `"identities":{"ABCDE12345":"`+strings.Repeat("a", 40)+`"}`, `"identity_sha1":"`+strings.Repeat("a", 40)+`"`, 1),
 		"bad identity":         strings.Replace(good, strings.Repeat("a", 40), "abc", 1),
 		"bad identity team":    strings.Replace(good, `"identities":{"ABCDE12345"`, `"identities":{"abcde"`, 1),
 		"bad app team":         strings.Replace(good, `"team_id":"ABCDE12345"`, `"team_id":"abc"`, 1),
@@ -73,13 +72,35 @@ func TestLoadPolicyStrict(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := LoadPolicy(path)
-		if err == nil {
+		if _, err := LoadPolicy(path); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
-		if name == "old identity_sha1" && !strings.Contains(err.Error(), `replace it with "identities"`) {
-			t.Fatalf("%s: %v does not say how to migrate", name, err)
-		}
+	}
+}
+
+// A policy in the format before per-team identities is refused with the way
+// to migrate it.
+func TestLoadPolicyNamesIdentityMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.json")
+	old := `{"identity_sha1":"` + strings.Repeat("a", 40) + `","apps":{"com.example.app":{"profile_path":"/Library/macserve/signer-profiles/app.mobileprovision","team_id":"ABCDE12345"}}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPolicy(path); err == nil || !strings.Contains(err.Error(), `replace it with "identities"`) {
+		t.Fatalf("%v does not say how to migrate", err)
+	}
+}
+
+// A tool that exited successfully succeeds although a child it left behind
+// holds its output open for a moment (#271).
+func TestToolOutputHeldOpenAfterExit(t *testing.T) {
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nsleep 2 &\necho done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := (ExecTools{Home: dir}).run(t.Context(), nil, tool, "--force"); err != nil || string(out) != "done\n" {
+		t.Fatalf("output %q, %v", out, err)
 	}
 }
 
