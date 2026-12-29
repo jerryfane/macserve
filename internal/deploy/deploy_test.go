@@ -509,6 +509,28 @@ func TestInterruptedInstallationWithholdsTheToken(t *testing.T) {
 	}
 }
 
+// failingWriter fails every write that contains marker.
+type failingWriter struct{ marker string }
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.marker)) {
+		return 0, errors.New("write failed")
+	}
+	return len(p), nil
+}
+
+// Only a failed token write is errTokenDelivery, on which apply tells the
+// owner to treat the token as sensitive and rotate it. A failure before it
+// leaves the token unprinted.
+func TestFailedTokenWriteIsATokenDeliveryFailure(t *testing.T) {
+	for marker, delivery := range map[string]bool{"API_BEARER_TOKEN=": true, "Installed with": false} {
+		err := reportInstalled(make(chan os.Signal), failingWriter{marker}, "/evidence", nil, "one-time")
+		if err == nil || errors.Is(err, errTokenDelivery) != delivery {
+			t.Errorf("failed write of %q: %v", marker, err)
+		}
+	}
+}
+
 func TestBootstrapWrongDigestNeverExecutesBinary(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/shasum"); err != nil {
 		t.Skip("bootstrap requires shasum")
