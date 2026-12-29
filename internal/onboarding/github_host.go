@@ -101,7 +101,8 @@ func Prepare(h Host) (Prepared, error) {
 	if exists, err := p.Key.KeyInstalled(); err != nil {
 		return p, err
 	} else if exists {
-		return p, ErrKeyExists
+		// Config.Check found no github section, so no configuration uses it.
+		return p, fmt.Errorf("%w; controller.json does not use it, so an interrupted connect-github may have left it: if you did not put it there yourself, delete %s and run connect-github again", ErrKeyExists, p.Key.Path())
 	}
 	if p.Profiles, err = profiles.Load(p.Controller.ProfilesFile); err != nil {
 		return p, fmt.Errorf("profiles.json: %w", err)

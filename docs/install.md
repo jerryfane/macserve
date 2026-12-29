@@ -30,6 +30,7 @@ The tag workflow builds Darwin arm64 with `checks/release-build.sh` (CGO disable
 For releases that contain `checks/release-build.sh`, you can check the digest independently of the release workflow. Rebuild from a separate clean clone of the tag (the tag must be present: Go stamps the module version from it, and any untracked file marks the build modified) with the Go version pinned in `go.mod`, then confirm the attestation names this repository's release workflow at that tag:
 
 ```sh
+cd ..   # beside macserve-deploy-kit, which holds the downloaded binary
 git clone --depth 1 --branch "$RELEASE_TAG" https://github.com/jerryfane/macserve.git macserve-rebuild
 macserve-rebuild/checks/release-build.sh "$PWD/macserve-rebuild-out"   # prints the sha256
 gh attestation verify macserve-deploy-kit/macserve-darwin-arm64 --repo jerryfane/macserve \

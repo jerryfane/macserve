@@ -160,6 +160,20 @@ func (f ConfigFile) Check() (controllerconfig.Config, error) {
 // renameConfig is os.Rename; tests make the final replace fail.
 var renameConfig = os.Rename
 
+// syncConfigDir makes the replace durable; tests make it fail.
+var syncConfigDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// ErrConfigNotSynced reports that controller.json and the App key are
+// installed, but the directory could not be synced: the App is connected and
+// must not be deleted.
+var ErrConfigNotSynced = errors.New("the App is connected, but its configuration may not survive a power loss right now")
+
 // WriteGitHub installs the App key pem at key and adds e's github section,
 // naming that key, to controller.json. The repository must already be
 // pinned in receipt.repositories with the same numeric ID (deploy-install
@@ -226,9 +240,8 @@ func (f ConfigFile) WriteGitHub(e Enrollment, key KeyTarget, pem []byte) error {
 		return fmt.Errorf("controller.json was not updated, the new App key was removed again: %w", err)
 	}
 	committed = true
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	if err := syncConfigDir(dir); err != nil {
+		return fmt.Errorf("%w: %w", ErrConfigNotSynced, err)
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return nil
 }
