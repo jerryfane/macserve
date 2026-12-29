@@ -296,25 +296,24 @@ func replaceJSON(p string, v any) error {
 	}
 	return replace(p, b)
 }
-func replace(p string, b []byte) error { return replaceMode(p, b, 0600) }
-func replaceMode(p string, b []byte, mode os.FileMode) error {
-	return replaceStaged(filepath.Dir(p), p, b, mode)
-}
+func replace(p string, b []byte) error { return replaceStaged(filepath.Dir(p), p, b) }
 
-// replaceStaged is replaceMode with its temporary file in the protected
-// directory stage, on p's filesystem: a crash then leaves nothing in p's
-// directory, which matters where every file is configuration identity.
-func replaceStaged(stage, p string, b []byte, mode os.FileMode) error {
+// writeAnchor replaces the activation anchor. Every writer of it goes through
+// here: every file in configDir is configuration identity, so the temporary
+// file, which a crash leaves behind, is in sessionParent, on the same filesystem.
+func writeAnchor(b []byte) error { return replaceStaged(sessionParent, anchorPath, b) }
+
+// replaceStaged replaces p atomically, with its temporary file in stage. Both
+// directories and an existing p must be root-protected.
+func replaceStaged(stage, p string, b []byte) error {
 	if len(b) > maxArtifact {
 		return errors.New("artifact exceeds 4 MiB")
 	}
 	if e := protectedDirectory(filepath.Dir(p)); e != nil {
 		return e
 	}
-	if stage != filepath.Dir(p) {
-		if e := protectedDirectory(stage); e != nil {
-			return e
-		}
+	if e := protectedDirectory(stage); e != nil {
+		return e
 	}
 	if _, e := os.Lstat(p); e == nil {
 		if _, e = protectedRead(p); e != nil {
@@ -323,7 +322,7 @@ func replaceStaged(stage, p string, b []byte, mode os.FileMode) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	return swapFile(stage, p, b, mode)
+	return swapFile(stage, p, b, 0600)
 }
 
 // swapFile writes b to a new file in stage, syncs it and renames it to p,

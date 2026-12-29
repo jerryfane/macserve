@@ -99,10 +99,11 @@ type releaseAppHost struct {
 	health   func() error
 	makeDir  func(dir string) error
 	list     func(dir string) ([]string, error)
-	// write replaces path atomically, staging in releaseAppDir.
-	write   func(path string, b []byte) error
-	profile func(policy signer.Policy, bundleID string, raw []byte, now time.Time) error
-	now     func() time.Time
+	// write replaces a file of releaseAppDir atomically, writeAnchor the anchor.
+	write       func(path string, b []byte) error
+	writeAnchor func(b []byte) error
+	profile     func(policy signer.Policy, bundleID string, raw []byte, now time.Time) error
+	now         func() time.Time
 }
 
 // RebindReleaseApp keeps the owner's approval over a configuration to which
@@ -139,9 +140,10 @@ func systemReleaseAppHost(ctx context.Context) releaseAppHost {
 			}
 			return directoryNames(dir)
 		},
-		write:   func(path string, b []byte) error { return replaceStaged(releaseAppDir, path, b, 0600) },
-		profile: signer.Policy.CheckProfile,
-		now:     time.Now,
+		write:       replace,
+		writeAnchor: writeAnchor,
+		profile:     signer.Policy.CheckProfile,
+		now:         time.Now,
 	}
 }
 
@@ -298,7 +300,7 @@ func (h releaseAppHost) rebind(o ReleaseAppOptions, ledger ReleaseAppLedger) (Re
 			return fmt.Errorf("the configuration changed during the rebind: %v", drift)
 		}
 		return nil
-	}, func(b []byte) error { return h.write(anchorPath, b) })
+	}, h.writeAnchor)
 	if err != nil {
 		return ReleaseAppResult{}, fmt.Errorf("release app rebind not completed (the anchor is the old or the complete new one; re-run it): %w", err)
 	}

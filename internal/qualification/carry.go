@@ -607,7 +607,7 @@ func Carry(ctx context.Context, dir, proofPath string) error {
 			return fmt.Errorf("carry already attempted for this sitting: %w", err)
 		}
 		return saveNew(filepath.Join(dir, carryIntentFile), nextRaw, 0600)
-	}, func(b []byte) error { return replace(anchorPath, b) })
+	}, writeAnchor)
 	if err != nil {
 		return err
 	}
