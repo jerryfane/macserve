@@ -264,7 +264,8 @@ func unresolved(reason string) entitlementsResolution {
 // expand exactly, or no producing row (with the failed queries, if any)
 // leave it unresolved. Resolution never fails the archive: only an unsafe,
 // oversized or malformed entitlements or Info.plist file a row names, or an
-// expansion past maxEntitlementsBytes, is an error.
+// expansion past maxEntitlementsBytes, is an error, and a file that changed
+// while it was read is evidence.ErrChanged for the caller's Reread.
 func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.File, device uint64, bundle SignableBundle, decode PlistDecoder) (entitlementsResolution, error) {
 	rows, schemeErr := s.producingRows(ctx, workspace, device, s.scheme, bundle, decode)
 	if errors.Is(schemeErr, evidence.ErrChanged) {
@@ -314,12 +315,19 @@ func (s *archiveBuildSettings) entitlements(ctx context.Context, workspace *os.F
 }
 
 // firstError is the non-nil error among errs with the least message, so
-// which one a caller reports never depends on the order it met them in.
+// which one a caller reports never depends on the order it met them in. An
+// evidence.ErrChanged goes before any other error: the read is repeated
+// before another failure decides.
 func firstError(errs ...error) error {
 	var first error
+	firstChanged := false
 	for _, err := range errs {
-		if err != nil && (first == nil || err.Error() < first.Error()) {
-			first = err
+		if err == nil {
+			continue
+		}
+		changed := errors.Is(err, evidence.ErrChanged)
+		if first == nil || changed && !firstChanged || changed == firstChanged && err.Error() < first.Error() {
+			first, firstChanged = err, changed
 		}
 	}
 	return first

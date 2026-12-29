@@ -157,8 +157,7 @@ var sharedAgentExecutables = map[string]bool{
 // facts (platformAgent: the job UID, PPID 1, a valid platform binary), a
 // SIP-restricted executable that is either on the exact crashAgentExecutables
 // or sharedAgentExecutables lists or is a lexically clean path without ".."
-// inside idleAgentDirectories whose base name is not a shell, interpreter or
-// runner (idleAgentExecutable), and a kernel lineage that proves launchd
+// inside idleAgentDirectories (idleAgentExecutable), and a kernel lineage that proves launchd
 // forked it: its parent's unique ID at fork (darwin p_puniqueid,
 // processLineage), which survives reparenting, is launchd's (idleAgent). The
 // PPID alone proves nothing here: a process the job forked becomes launchd's
@@ -294,46 +293,12 @@ var idleAgentDirectories = []string{
 	"/System/Library/ExtensionKit/Extensions/",
 }
 
-// idleAgentDeniedBaseNames and idleAgentDeniedBasePrefixes exclude shells,
-// interpreters and runners even if one ever lives inside idleAgentDirectories.
-var idleAgentDeniedBaseNames = map[string]bool{
-	"sh":             true,
-	"bash":           true,
-	"zsh":            true,
-	"dash":           true,
-	"ksh":            true,
-	"csh":            true,
-	"tcsh":           true,
-	"osascript":      true,
-	"swift":          true,
-	"swift-frontend": true,
-	"node":           true,
-	"jsc":            true,
-	"java":           true,
-	"launchctl":      true,
-	"env":            true,
-	"xargs":          true,
-	"open":           true,
-	"automator":      true,
-}
-
-var idleAgentDeniedBasePrefixes = []string{"python", "perl", "ruby"}
-
 func idleAgentExecutable(exe string) bool {
 	if crashAgentExecutables[exe] || sharedAgentExecutables[exe] {
 		return true
 	}
-	if exe == "" || path.Clean(exe) != exe || strings.Contains(exe, "..") {
-		return false
-	}
-	if !slices.ContainsFunc(idleAgentDirectories, func(dir string) bool { return strings.HasPrefix(exe, dir) }) {
-		return false
-	}
-	base := strings.ToLower(path.Base(exe))
-	if idleAgentDeniedBaseNames[base] {
-		return false
-	}
-	return !slices.ContainsFunc(idleAgentDeniedBasePrefixes, func(prefix string) bool { return strings.HasPrefix(base, prefix) })
+	return path.Clean(exe) == exe &&
+		slices.ContainsFunc(idleAgentDirectories, func(dir string) bool { return strings.HasPrefix(exe, dir) })
 }
 
 // idleAgent reports whether residual process p is an idle agent (see

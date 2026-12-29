@@ -93,10 +93,6 @@ var defaultJobTempDirCache = jobTempDirCache{
 }
 
 func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.File, unix.Stat_t, string, error) {
-	base := c.base
-	if base == "" {
-		base = "/"
-	}
 	key := jobTempDirKey{uid: jobUID, gid: jobGID}
 
 	c.mu.Lock()
@@ -104,7 +100,7 @@ func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.
 	c.mu.Unlock()
 
 	if cached != "" {
-		if f, st, err := openJobTempDir(base, cached, jobUID); err == nil {
+		if f, st, err := openJobTempDir(c.base, cached, jobUID); err == nil {
 			return f, st, cached, nil
 		}
 		c.mu.Lock()
@@ -114,11 +110,7 @@ func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.
 		c.mu.Unlock()
 	}
 
-	resolve := c.resolve
-	if resolve == nil {
-		resolve = resolveRawJobTempDir
-	}
-	raw, err := resolve(ctx, jobUID, jobGID)
+	raw, err := c.resolve(ctx, jobUID, jobGID)
 	if err != nil {
 		return nil, unix.Stat_t{}, "", err
 	}
@@ -126,7 +118,7 @@ func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.
 	if err != nil {
 		return nil, unix.Stat_t{}, "", err
 	}
-	f, st, err := openJobTempDir(base, canonical, jobUID)
+	f, st, err := openJobTempDir(c.base, canonical, jobUID)
 	if err != nil {
 		return nil, unix.Stat_t{}, "", err
 	}

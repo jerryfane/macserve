@@ -789,7 +789,9 @@ that state too. Nor does the macOS crash dialog (`Problem Reporter`) or its `Set
 cleanup, which terminates them, nor Spotlight's `mdworker`, the Lighthouse SELF ingestor extensions (`GMSSELFIngestor`
 and its four siblings) or WebKit's GPU, WebContent and Networking XPC services started while jobs have run without a
 break (v0.1.61, #155): they may serve any running job, so they stay until the next idle full quiesce stops them
-(docs/architecture.md, Cleanup). When these agents start while no job runs (and launchd, by kernel lineage, started
+(docs/architecture.md, Cleanup). When these agents, or other SIP-protected Apple helpers under
+`/System/Library/PrivateFrameworks/`, `/Library/Apple/System/Library/PrivateFrameworks/` or
+`/System/Library/ExtensionKit/Extensions/` (#340), start while no job runs (and launchd, by kernel lineage, started
 them) and the idle admission refuses them as an unverified relaunch, the idle check terminates them alone, never a
 tolerated launch, and checks admission again; anything else unattributed in any of its snapshots keeps the refusal and
 is never signalled (#227). A lease the controller prepared for the next lane and could not deliver because the worker stopped
