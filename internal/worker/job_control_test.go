@@ -8,11 +8,13 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -271,76 +273,72 @@ func TestStallClockFrozenWhilePaused(t *testing.T) {
 	r.termGrace = 100 * time.Millisecond
 	r.drainTimeout = 200 * time.Millisecond
 
-	// Run a silent command with StallTimeout=180ms; pause it for 320ms (> StallTimeout),
-	// then resume and let it finish cleanly.
 	jobID := "job-stall-freeze"
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	r.pausedJobs = map[string]bool{jobID: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Command stays silent for 600ms then prints "done" and exits 0.
-	// Without pause, 600ms > 350ms StallTimeout -> ErrStalled.
-	// With 500ms paused, unpaused silence is ~100ms < 350ms -> succeeds!
+	// The command is silent until the release file exists. It is paused for
+	// longer than StallTimeout, then resumed and released well within it.
+	dir := t.TempDir()
 	cmd := Command{
 		JobID:        jobID,
 		Executable:   "/bin/bash",
-		Args:         []string{"-c", "sleep 0.6; echo done"},
-		Dir:          t.TempDir(),
-		StallTimeout: 350 * time.Millisecond,
+		Args:         []string{"-c", "until [ -e release ]; do sleep 0.02; done; echo done"},
+		Dir:          dir,
+		StallTimeout: 2 * time.Second,
 	}
-
-	// Pause at 40ms, resume at 540ms (500ms paused).
+	released := make(chan error, 1)
 	go func() {
-		time.Sleep(40 * time.Millisecond)
-		r.controlMu.Lock()
-		if r.pausedJobs == nil {
-			r.pausedJobs = map[string]bool{}
-		}
-		r.pausedJobs[jobID] = true
-		r.controlMu.Unlock()
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(2500 * time.Millisecond)
 		r.controlMu.Lock()
 		r.pausedJobs[jobID] = false
 		r.controlMu.Unlock()
+		// Let the watchdog look at the resumed command before it ends.
+		time.Sleep(200 * time.Millisecond)
+		released <- os.WriteFile(filepath.Join(dir, "release"), nil, 0o600)
 	}()
 
 	var out bytes.Buffer
 	res, err := r.Run(ctx, cmd, &out, &bytes.Buffer{})
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
 	if err != nil || !res.CleanupOK || !strings.Contains(out.String(), "done") {
 		t.Fatalf("paused command should not stall: res=%+v err=%v out=%q", res, err, out.String())
 	}
 }
 
 func TestMovableDeadlineFreezesAndExtends(t *testing.T) {
-	ctx, md := newMovableDeadline(context.Background(), time.Now().Add(80*time.Millisecond))
-	defer md.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, md := newMovableDeadline(context.Background(), time.Now().Add(80*time.Millisecond))
+		defer md.Stop()
 
-	// Pause before initial deadline.
-	time.Sleep(20 * time.Millisecond)
-	md.Update(time.Time{}, true)
+		// Pause before initial deadline.
+		time.Sleep(20 * time.Millisecond)
+		md.Update(time.Time{}, true)
 
-	// Wait well past the original 80ms deadline; context must stay alive.
-	time.Sleep(140 * time.Millisecond)
-	if err := ctx.Err(); err != nil {
-		t.Fatalf("paused movableDeadline expired early: %v", err)
-	}
-
-	// Resume with a new extended deadline 120ms from now.
-	md.Update(time.Now().Add(120*time.Millisecond), false)
-	time.Sleep(40 * time.Millisecond)
-	if err := ctx.Err(); err != nil {
-		t.Fatalf("resumed movableDeadline expired before extended deadline: %v", err)
-	}
-
-	// Wait for the extended deadline to fire.
-	select {
-	case <-ctx.Done():
-		if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-			t.Fatalf("cause = %v, want DeadlineExceeded", context.Cause(ctx))
+		// Wait well past the original 80ms deadline; context must stay alive.
+		time.Sleep(140 * time.Millisecond)
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("paused movableDeadline expired early: %v", err)
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("extended movableDeadline did not expire")
-	}
-}
 
-// Keep os import used if needed in future expansions.
-var _ = os.Getpid
+		// Resume with a new extended deadline 120ms from now.
+		md.Update(time.Now().Add(120*time.Millisecond), false)
+		time.Sleep(40 * time.Millisecond)
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("resumed movableDeadline expired before extended deadline: %v", err)
+		}
+
+		// Wait for the extended deadline to fire.
+		select {
+		case <-ctx.Done():
+			if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				t.Fatalf("cause = %v, want DeadlineExceeded", context.Cause(ctx))
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("extended movableDeadline did not expire")
+		}
+	})
+}
