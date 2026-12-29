@@ -89,6 +89,35 @@ func TestUploadAddsSwiftSupport(t *testing.T) {
 	}
 }
 
+// A Watch app's libraries belong in SwiftSupport/watchos: Apple's iOS copy
+// of the same name does not stand in for them (#470).
+func TestSwiftSupportPerPlatform(t *testing.T) {
+	phone := map[string]string{"App.xcarchive/SwiftSupport/iphoneos/" + swiftLibrary: "ios"}
+	watch := "Products/Applications/Example.app/Watch/Watch.app/Frameworks/" + swiftLibrary
+
+	f := swiftFixture(t, phone)
+	f.payload.Dylibs = append(f.payload.Dylibs, watch)
+	if _, err := f.run(); err == nil || !strings.Contains(err.Error(), "SwiftSupport/watchos/"+swiftLibrary) {
+		t.Fatalf("missing watchos library: %v", err)
+	}
+	if len(f.ascState.log) != 0 {
+		t.Fatalf("App Store Connect contacted: %v", f.ascState.log)
+	}
+
+	phone["App.xcarchive/SwiftSupport/watchos/"+swiftLibrary] = "watch"
+	f = swiftFixture(t, phone)
+	f.payload.Dylibs = append(f.payload.Dylibs, watch)
+	if _, err := f.run(); err != nil {
+		t.Fatal(err)
+	}
+	got := zipContents(t, f.ascState.received)
+	for platform, body := range map[string]string{"iphoneos": "ios", "watchos": "watch"} {
+		if _, ok := got["SwiftSupport/"+platform+"/"]; !ok || got["SwiftSupport/"+platform+"/"+swiftLibrary] != body {
+			t.Fatalf("SwiftSupport/%s missing or wrong", platform)
+		}
+	}
+}
+
 func TestRefusesUnprovenSwiftSupport(t *testing.T) {
 	library := map[string]string{"App.xcarchive/SwiftSupport/iphoneos/" + swiftLibrary: "apple-signed"}
 	for name, test := range map[string]struct {
