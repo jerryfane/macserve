@@ -86,7 +86,7 @@ func rebindLocked(from, to string, ledger RebindLedger, check func() error) (Reb
 			return RebindResult{}, err
 		}
 		result.AnchorSHA256 = digest(nextRaw)
-		err = commitAnchor(anchorRaw, nextRaw, func() ([]byte, error) { return protectedRead(anchorPath) }, func() error { return nil }, func(b []byte) error { return replace(anchorPath, b) })
+		err = commitAnchor(anchorRaw, nextRaw, func() ([]byte, error) { return protectedRead(anchorPath) }, func() error { return nil }, writeAnchor)
 		if err != nil {
 			return RebindResult{}, err
 		}

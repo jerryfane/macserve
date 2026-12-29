@@ -258,9 +258,13 @@ func approve(ctx context.Context, dir string, requalify bool) error {
 	if config.BoundaryEvidenceFile != "/Library/macserve/config/boundary-evidence.json" || config.QualificationFile != "/Library/macserve/config/qualification.json" {
 		return errors.New("unsupported approval destinations")
 	}
-	var anchor ActivationAnchor
+	var anchorRaw []byte
 	if !requalify {
-		if anchor, e = newAnchor(dir, c, v, q.ApprovedAt); e != nil {
+		anchor, e := newAnchor(dir, c, v, q.ApprovedAt)
+		if e != nil {
+			return e
+		}
+		if anchorRaw, e = encode(anchor); e != nil {
 			return e
 		}
 	}
@@ -284,7 +288,7 @@ func approve(ctx context.Context, dir string, requalify bool) error {
 	}
 	notice := "No health refresh, service activation, pause clearing, PF or owner changes performed."
 	if !requalify {
-		if e = replaceJSON(anchorPath, anchor); e != nil {
+		if e = writeAnchor(anchorRaw); e != nil {
 			return e
 		}
 		notice += " Activation anchor written: agent requalification may re-commit only this exact configuration."

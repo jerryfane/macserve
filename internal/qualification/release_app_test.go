@@ -180,6 +180,21 @@ func (w *appWorld) host() releaseAppHost {
 			panic(crashed{w.crash})
 		}
 	}
+	write := func(stage, p string, b []byte) error {
+		die("before", p)
+		if w.crash == "during "+stepName(p) {
+			// Killed inside swapFile: a partial temporary file stays.
+			if err := os.WriteFile(w.path(stage+"/.qualification-1"), b[:len(b)/2], 0600); err != nil {
+				return err
+			}
+			panic(crashed{w.crash})
+		}
+		if err := swapFile(w.path(stage), w.path(p), b, 0600); err != nil {
+			return err
+		}
+		die("after", p)
+		return nil
+	}
 	return releaseAppHost{
 		read: read,
 		bindings: func() (map[string]string, error) {
@@ -219,22 +234,9 @@ func (w *appWorld) host() releaseAppHost {
 			die("after", p)
 			return nil
 		},
-		list: func(p string) ([]string, error) { return directoryNames(w.path(p)) },
-		write: func(p string, b []byte) error {
-			die("before", p)
-			if w.crash == "during "+stepName(p) {
-				// Killed inside swapFile: a partial temporary file stays.
-				if err := os.WriteFile(w.path(releaseAppDir+"/.qualification-1"), b[:len(b)/2], 0600); err != nil {
-					return err
-				}
-				panic(crashed{w.crash})
-			}
-			if err := swapFile(w.path(releaseAppDir), w.path(p), b, 0600); err != nil {
-				return err
-			}
-			die("after", p)
-			return nil
-		},
+		list:        func(p string) ([]string, error) { return directoryNames(w.path(p)) },
+		write:       func(p string, b []byte) error { return write(filepath.Dir(p), p, b) },
+		writeAnchor: func(b []byte) error { return write(sessionParent, anchorPath, b) },
 		profile: func(policy signer.Policy, bundle string, raw []byte, _ time.Time) error {
 			if policy.Apps[bundle].TeamID == "" || string(raw) != `"`+bundle+`"` {
 				return errors.New("provisioning profile is not valid")

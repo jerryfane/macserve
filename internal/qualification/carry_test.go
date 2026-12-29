@@ -591,6 +591,55 @@ func TestAnchorLockIsGlobal(t *testing.T) {
 	}
 }
 
+// A crash of any other writer of the anchor leaves its temporary file in the
+// config directory, where it becomes configuration identity (#315). The real
+// writers need root and the installed paths, so this reads their calls.
+func TestAnchorHasOneWriter(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readers := []string{"read", "protectedRead"}
+	var uses []string
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				name := ""
+				switch f := call.Fun.(type) {
+				case *ast.Ident:
+					name = f.Name
+				case *ast.SelectorExpr:
+					name = f.Sel.Name
+				}
+				for _, arg := range call.Args {
+					if id, ok := arg.(*ast.Ident); ok && id.Name == "anchorPath" && !slices.Contains(readers, name) {
+						uses = append(uses, fn.Name.Name+" calls "+name)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if want := []string{"writeAnchor calls replaceStaged"}; !slices.Equal(uses, want) {
+		t.Fatalf("calls that can write the anchor: %q, want %q", uses, want)
+	}
+}
+
 func TestCarryToolEvidenceBindsExecutable(t *testing.T) {
 	c := carryChallengeFixture()
 	c.Profiles = []model.Profile{{ID: "ios"}}
