@@ -15,28 +15,34 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/jerryfane/macserve/internal/profiles"
 )
 
-const (
-	archiveArtifact     = "App.xcarchive.tar"
-	archiveSwiftSupport = "App.xcarchive/SwiftSupport/iphoneos"
-)
+const archiveSwiftSupport = profiles.ArchivePath + "/SwiftSupport"
 
-// swiftLibraries are the file names of the Swift runtime libraries the
-// signed app embeds for older iOS versions, from the signer receipt.
+// swiftLibraries are the Swift runtime libraries the signed app embeds for
+// older OS versions, from the signer receipt, as <platform>/<file name>: the
+// platform is watchos inside a Watch app, otherwise iphoneos.
 func swiftLibraries(dylibs []string) map[string]bool {
 	names := make(map[string]bool)
 	for _, dylib := range dylibs {
-		if name := path.Base(dylib); path.Base(path.Dir(dylib)) == "Frameworks" && strings.HasPrefix(name, "libswift") {
-			names[name] = true
+		name := path.Base(dylib)
+		if !strings.HasPrefix(name, "libswift") {
+			continue
 		}
+		platform := "iphoneos"
+		if strings.Contains(dylib, "/Watch/") {
+			platform = "watchos"
+		}
+		names[platform+"/"+name] = true
 	}
 	return names
 }
 
 // withSwiftSupport returns the file to upload. App Store Connect refuses an
 // ipa whose app embeds Swift runtime libraries unless Apple's own signed
-// copies lie in SwiftSupport/iphoneos beside Payload (error 90426). The
+// copies lie in SwiftSupport/<platform> beside Payload (error 90426). The
 // signer packs only Payload, so they are added here from the job's archive,
 // where Xcode put them; the signer receipt binds that archive's digest. The
 // ipa's own entries are copied unchanged, so the app's signature is not
@@ -46,7 +52,7 @@ func withSwiftSupport(ctx context.Context, api *apiClient, jobID, dir string, si
 	if len(missing) == 0 {
 		return signed, nil
 	}
-	archive, _, err := fetchArtifact(ctx, api, jobID, dir, archiveArtifact, signed.receipt.Archive, logf)
+	archive, _, err := fetchArtifact(ctx, api, jobID, dir, profiles.ArchiveArtifact, signed.receipt.Archive, logf)
 	if err != nil {
 		return nil, err
 	}
@@ -79,10 +85,17 @@ func withSwiftSupport(ctx context.Context, api *apiClient, jobID, dir string, si
 		header.SetMode(mode)
 		return out.CreateHeader(header)
 	}
-	for _, name := range []string{"SwiftSupport/", "SwiftSupport/iphoneos/"} {
-		if _, err := add(name, zip.Store, fs.ModeDir|0o755); err != nil {
-			return nil, err
+	directories := make(map[string]bool)
+	directory := func(name string) error {
+		if directories[name] {
+			return nil
 		}
+		directories[name] = true
+		_, err := add(name, zip.Store, fs.ModeDir|0o755)
+		return err
+	}
+	if err := directory("SwiftSupport/"); err != nil {
+		return nil, err
 	}
 	for reader := tar.NewReader(archive); ; {
 		if err := ctx.Err(); err != nil {
@@ -93,23 +106,26 @@ func withSwiftSupport(ctx context.Context, api *apiClient, jobID, dir string, si
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", archiveArtifact, err)
+			return nil, fmt.Errorf("%s: %w", profiles.ArchiveArtifact, err)
 		}
-		if header.Typeflag != tar.TypeReg || path.Dir(header.Name) != archiveSwiftSupport {
+		name, ok := strings.CutPrefix(header.Name, archiveSwiftSupport+"/") // <platform>/<file>
+		if !ok || header.Typeflag != tar.TypeReg || strings.Count(name, "/") != 1 {
 			continue
 		}
-		name := path.Base(header.Name)
-		w, err := add("SwiftSupport/iphoneos/"+name, zip.Deflate, 0o755)
+		if err := directory("SwiftSupport/" + path.Dir(name) + "/"); err != nil {
+			return nil, err
+		}
+		w, err := add("SwiftSupport/"+name, zip.Deflate, 0o755)
 		if err != nil {
 			return nil, err
 		}
 		if _, err := io.Copy(w, reader); err != nil {
-			return nil, fmt.Errorf("%s: %w", archiveArtifact, err)
+			return nil, fmt.Errorf("%s: %w", profiles.ArchiveArtifact, err)
 		}
 		delete(missing, name)
 	}
 	for name := range missing {
-		return nil, fmt.Errorf("the app embeds %s, but the job's archive has no %s/%s: App Store Connect would refuse the ipa", clean(name), archiveSwiftSupport, clean(name))
+		return nil, fmt.Errorf("the app embeds %s, but the job's archive has no %s/%s: App Store Connect would refuse the ipa", clean(path.Base(name)), archiveSwiftSupport, clean(name))
 	}
 	if err := errors.Join(out.Close(), file.Sync()); err != nil {
 		return nil, err
