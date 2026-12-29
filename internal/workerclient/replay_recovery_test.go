@@ -73,8 +73,9 @@ func TestUncertainPendingCompletionReplaysBeforeRecoveryWithoutRegistration(t *t
 			mu.Unlock()
 			_, pendingErr := os.Stat(filepath.Join(cfg.Root, pendingName("uncertain")))
 			if accepted {
-				if !os.IsNotExist(pendingErr) || len(executor.removed) != 1 {
-					t.Fatalf("acknowledged pending state not removed: %v", pendingErr)
+				// Leftover exports go only after every saved completion is delivered.
+				if !os.IsNotExist(pendingErr) || !reflect.DeepEqual(executor.removed, []string{"uncertain", "orphans"}) {
+					t.Fatalf("acknowledged pending state or leftover exports not removed: %v %v", executor.removed, pendingErr)
 				}
 			} else if pendingErr != nil || len(executor.removed) != 0 {
 				t.Fatalf("undelivered evidence removed: %v", pendingErr)

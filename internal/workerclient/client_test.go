@@ -68,6 +68,12 @@ func (e *fakeExecutor) RemoveExport(id string) error {
 	e.removed = append(e.removed, id)
 	return nil
 }
+func (e *fakeExecutor) RemoveOrphanExports() error {
+	e.removeMu.Lock()
+	defer e.removeMu.Unlock()
+	e.removed = append(e.removed, "orphans")
+	return nil
+}
 func (e *fakeExecutor) VerifiedTree(string) string { return "" }
 
 func unixController(t *testing.T, handler http.Handler) (Config, func()) {

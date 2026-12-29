@@ -750,6 +750,39 @@ func TestUnregisteredWorkspaceIsNeverDeleted(t *testing.T) {
 	}
 }
 
+// A worker that ended after exporting a job's evidence but before saving its
+// completion leaves an export nobody acknowledges.
+func TestRemoveOrphanExports(t *testing.T) {
+	engine := engineFixture(t, &fakeRunner{})
+	for _, name := range []string{"lost-1", "lost-2"} {
+		if err := engine.exports.MkdirAll(name+"/nested", 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := engine.exports.WriteFile(".foreign", []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	engine.running["busy"] = nil
+	if err := engine.RemoveOrphanExports(); !errors.Is(err, ErrBusy) {
+		t.Fatalf("removal beside a running job: %v", err)
+	}
+	if _, err := engine.exports.Lstat("lost-1"); err != nil {
+		t.Fatalf("export removed beside a running job: %v", err)
+	}
+	delete(engine.running, "busy")
+	if err := engine.RemoveOrphanExports(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"lost-1", "lost-2"} {
+		if _, err := engine.exports.Lstat(name); !os.IsNotExist(err) {
+			t.Fatalf("orphaned export %s remains: %v", name, err)
+		}
+	}
+	if _, err := engine.exports.Lstat(".foreign"); err != nil {
+		t.Fatalf("a name that is no job ID was removed: %v", err)
+	}
+}
+
 func TestInterruptedSimulatorCreationNeverAdoptsInventory(t *testing.T) {
 	for _, dirty := range []bool{false, true} {
 		t.Run(fmt.Sprint(dirty), func(t *testing.T) {
