@@ -40,6 +40,12 @@ jobs:
         run: nice -n 10 go test -count=1 -v ./checks/boundary
       - name: Test
         run: nice -n 10 go test -p 2 ./...
+      - name: Key ownership test (root)
+        if: runner.os == 'Linux'
+        run: |
+          nice -n 10 go test -c -o "${{ runner.temp }}/onboarding.test" ./internal/onboarding
+          sudo "${{ runner.temp }}/onboarding.test" -test.v -test.run '^TestAppKeyIsHandedToADistinctKeyholder$' | tee "${{ runner.temp }}/onboarding.log"
+          grep -q '^--- PASS: TestAppKeyIsHandedToADistinctKeyholder' "${{ runner.temp }}/onboarding.log"
       - name: Real-mount tests (macOS)
         if: runner.os == 'macOS'
         run: nice -n 10 go test -count=1 -v -run 'RealImage|NeverEnters|RealMount|StudioStatfs' ./internal/maintenance ./internal/worker

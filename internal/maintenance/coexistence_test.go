@@ -603,3 +603,35 @@ func TestPFDeadlineDoesNotInvalidateObservedServices(t *testing.T) {
 		}
 	}
 }
+
+// A service query that misses its deadline once is asked once more and leaves
+// PF its window; a second miss is a deadline failure (#251).
+func TestCoexistenceServiceQueryIsRetriedOnceAfterADeadline(t *testing.T) {
+	for misses, wantCalls := range []int{1, 2, 2} {
+		t.Run(fmt.Sprintf("%d misses", misses), func(t *testing.T) {
+			t.Parallel()
+			c, f := coexistenceInputs()
+			calls := 0
+			launchctl := func(ctx context.Context, args ...string) (pfctl.Output, error) {
+				if calls++; calls <= misses {
+					<-ctx.Done()
+					return pfctl.Output{}, ctx.Err()
+				}
+				return f.command(ctx, args...)
+			}
+			state, err := observeCoexistenceWithCommands(context.Background(), c, f.command, launchctl)
+			if calls != wantCalls {
+				t.Fatalf("%d queries, want %d", calls, wantCalls)
+			}
+			if misses == 2 {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || len(state.Services) != 1 || state.Services[0].PID != 123 || state.MainRulesStatus != "available" {
+				t.Fatalf("%+v %v", state, err)
+			}
+		})
+	}
+}

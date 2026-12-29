@@ -37,8 +37,11 @@ func identityProcesses(ctx context.Context) ([]processSample, error) {
 	return samples, ctx.Err()
 }
 
+// pWExit is P_WEXIT of <sys/proc.h>: the process is working on exiting.
+const pWExit = 0x2000
+
 func kinfoSample(k *unix.KinfoProc) processSample {
-	return processSample{pid: int(k.Proc.P_pid), parent: int(k.Eproc.Ppid), group: int(k.Eproc.Pgid), uid: int(k.Eproc.Ucred.Uid), zombie: k.Proc.P_stat == 5, start: startToken(&k.Proc)}
+	return processSample{pid: int(k.Proc.P_pid), parent: int(k.Eproc.Ppid), group: int(k.Eproc.Pgid), uid: int(k.Eproc.Ucred.Uid), zombie: k.Proc.P_stat == 5, exiting: k.Proc.P_flag&pWExit != 0, start: startToken(&k.Proc)}
 }
 
 // kernelProcess is pid's kernel record and its command name (p_comm: its

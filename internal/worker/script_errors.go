@@ -23,15 +23,18 @@ const (
 // command prints ("::error::message" or "::error file=…::message" at the
 // start of a line), which say what failed when only an exit code would.
 type scriptErrors struct {
-	mu    sync.Mutex
-	lines []string
-	total int
+	writers []*scriptErrorWriter
+	mu      sync.Mutex
+	lines   []string
+	total   int
 }
 
 // wrap returns w with every line written to it scanned. Each output stream
 // needs its own wrap, as a line's pieces are joined per stream.
-func (s *scriptErrors) wrap(w io.Writer) *scriptErrorWriter {
-	return &scriptErrorWriter{dst: w, errors: s}
+func (s *scriptErrors) wrap(w io.Writer) io.Writer {
+	writer := &scriptErrorWriter{dst: w, errors: s}
+	s.writers = append(s.writers, writer)
+	return writer
 }
 
 func (s *scriptErrors) add(line []byte) {
@@ -61,8 +64,12 @@ func (s *scriptErrors) add(line []byte) {
 }
 
 // appendTo returns reason followed by the collected errors, one per line,
-// or reason alone when the script printed none or no room is left.
+// or reason alone when the script printed none or no room is left. The
+// command must have ended: a last line without a newline is scanned here.
 func (s *scriptErrors) appendTo(reason string) string {
+	for _, w := range s.writers {
+		w.flush()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	shown := 0

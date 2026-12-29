@@ -49,7 +49,11 @@ type processSample struct {
 	// phys_footprint, which excludes shared clean pages; RSS on Linux.
 	footprintKiB int64
 	zombie       bool
-	start        string
+	// exiting reports a process the kernel is already tearing down (Darwin's
+	// P_WEXIT): still listed, but its facts can no longer be read. It may
+	// still hold resources, so only stillRunning uses it.
+	exiting bool
+	start   string
 }
 
 // memoryCharge is one completed memory sample's charge to a command: charged

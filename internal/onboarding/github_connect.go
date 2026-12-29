@@ -37,7 +37,9 @@ type ConnectOptions struct {
 	Out  io.Writer
 	HTTP githubapi.HTTPOptions
 	// Install receives the App key and identities only after every GitHub
-	// check passed; it installs the key and writes the configuration.
+	// check passed; it installs the key and writes the configuration. An
+	// error means nothing was connected and the App should be deleted,
+	// except ErrConfigNotSynced: then both are in place and the App stays.
 	Install func(Confirmed) error
 }
 
@@ -94,8 +96,8 @@ func Connect(ctx context.Context, o ConnectOptions) (Confirmed, *RepoConfigStatu
 		fmt.Fprintf(out, "GitHub App %s created (App ID %d).\n\nInstall it on %s:\n\n  %s\n\n", app.Slug, app.ID, o.Repository, app.InstallURL())
 	}
 
-	// From here on the App exists on GitHub; every failure says how to
-	// remove it so a re-run starts clean.
+	// From here on the App exists on GitHub; every failure that leaves it
+	// unconnected says how to remove it so a re-run starts clean.
 	created := func(err error) error {
 		return fmt.Errorf("%w; GitHub App %s was created but not connected: delete it at %s before running connect-github again", err, app.Slug, app.SettingsURL(o.Account))
 	}

@@ -156,6 +156,29 @@ func TestAdmissionResamplesWhenRefusedProcessVanishes(t *testing.T) {
 	}
 }
 
+// A refused process the kernel still lists while it exits is not
+// contamination either (#251); one that stays without exiting is.
+func TestAdmissionResamplesWhenRefusedProcessIsExiting(t *testing.T) {
+	for _, exiting := range []bool{true, false} {
+		s, _, rows := appleWorld()
+		calls := 0
+		s.sample = func(context.Context) ([]processSample, error) {
+			calls++
+			out := slices.Clone(rows)
+			if calls <= 2 {
+				p := sample(404, "60:404")
+				p.exiting = exiting && calls == 2
+				out = append(out, p)
+			}
+			return out, nil
+		}
+		err := s.observeQuiet(context.Background())
+		if exiting && err != nil || !exiting && !errors.Is(err, ErrContamination) {
+			t.Fatalf("exiting=%v: %v", exiting, err)
+		}
+	}
+}
+
 // scopeRunner runs jobs through fakeRunner but inspects admission and
 // quiesces (the full one and the idle cleanup of idle agents) with a real
 // process census over the fake host.

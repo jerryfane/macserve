@@ -36,6 +36,7 @@ macserve-rebuild/checks/release-build.sh "$PWD/macserve-rebuild-out"   # prints 
 gh attestation verify macserve-deploy-kit/macserve-darwin-arm64 --repo jerryfane/macserve \
   --signer-workflow jerryfane/macserve/.github/workflows/release.yml \
   --source-ref "refs/tags/$RELEASE_TAG" --deny-self-hosted-runners
+cd macserve-deploy-kit   # the next steps run here
 ```
 
 The rebuilt sha256 of each binary must equal `EXPECTED_SHA256` / `EXPECTED_CONTROLLER_SHA256` and the downloaded binary's digest. The release ships two binaries: `macserve` (every root, worker, signer and owner role) and `macserve-controller` (the controller daemon only); both install root:wheel `0755` under `/Library/macserve/bin` (see [architecture](architecture.md#two-binaries-and-class-k)).
