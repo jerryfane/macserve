@@ -234,6 +234,49 @@ func TestPassedHeadKeepsItsPlaceAheadOfOtherRepositories(t *testing.T) {
 	}
 }
 
+// A passed head that was claimed and returned to the queue undelivered keeps
+// its place, also beside another job passed meanwhile, and no build passes it
+// a second time (#446).
+func TestRequeuedPassedHeadKeepsItsPlace(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{})
+	const repo, otherRepo = "example-org/example-app", "example-org/example-library"
+	enqueue := func(key, repo string, simulator bool, at time.Duration) model.Job {
+		t.Helper()
+		job, _, err := s.Enqueue(ctx, "principal", key, repoAdmission(repo, simulator), testNow.Add(at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	claim := func(at time.Duration, hold bool, want model.Job) model.Job {
+		t.Helper()
+		job, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, hold, testGate)
+		if err != nil || job.ID != want.ID {
+			t.Fatalf("hold=%t claimed %s %v, want %s", hold, job.ID, err, want.ID)
+		}
+		return job
+	}
+	head := enqueue("ui-1", repo, true, 0)
+	second := enqueue("ui-2", repo, true, time.Second)
+	first := enqueue("build-1", repo, false, 2*time.Second)
+	next := enqueue("build-2", repo, false, 3*time.Second)
+	last := enqueue("build-3", repo, false, 4*time.Second)
+	claim(5*time.Second, true, first)
+	lease := claim(6*time.Second, false, head)
+	claim(7*time.Second, true, next) // passes the second simulator job
+	requireError(t, s.Requeue(ctx, head.ID, lease.LeaseToken, "returned to queue", testNow.Add(8*time.Second)), nil)
+	other := enqueue("other", otherRepo, false, 9*time.Second)
+	for _, at := range []time.Duration{10 * time.Second, 11 * time.Second} {
+		_, err := s.Claim(ctx, "epoch", testNow.Add(at), 6, true, testGate)
+		requireError(t, err, ErrNoJob)
+	}
+	claim(12*time.Second, false, head)
+	claim(13*time.Second, false, second)
+	claim(14*time.Second, false, other)
+	claim(15*time.Second, false, last)
+}
+
 // A build passes a held simulator head only while the head would still fit
 // beside it, and never passes a job that runs alone.
 func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
@@ -267,7 +310,7 @@ func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
 		"before a job run alone":  {[]model.Job{held, build, archive}, testGate, 3, true},
 		"behind another held job": {[]model.Job{held, job("ui", true, 32<<10), build}, testGate, 3, true},
 	} {
-		if got, ok := passHeld(tc.order, held, "", []model.Job{starting}, tc.gate, tc.lanes); ok != tc.want || ok && got.Request.Kind != model.Build {
+		if got, ok := passHeld(tc.order, held, nil, []model.Job{starting}, tc.gate, tc.lanes); ok != tc.want || ok && got.Request.Kind != model.Build {
 			t.Errorf("%s: passes %t (%s), want %t", name, ok, got.ID, tc.want)
 		}
 	}
