@@ -305,7 +305,16 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	// the job right after its archive (queryArchiveSettings) for its
 	// archive evidence.
 	var archiveSettings *archiveBuildSettings
+	// Only the job's deadline (ctx) and its preparation budget make it timed
+	// out. Any other expired deadline, such as a process cleanup's, is the
+	// worker's and fails the job (#233).
+	var prepareCtx context.Context
 	defer func() {
+		cut := func(step string, err error) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("worker job %s finalization step %q ran out of time: %v", job.ID, step, err)
+			}
+		}
 		finalCtx, finalCancel := context.WithTimeout(context.Background(), e.options.CleanupTimeout)
 		defer func() { finalCancel() }()
 		// An ios_archive job's archive evidence, a build-for-testing job's
@@ -333,20 +342,24 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		if watchErr := e.stopDeviceWatch(finalCtx, job.ID, false); watchErr != nil {
 			quietErr = errors.Join(quietErr, e.quarantine(watchErr))
 		}
+		cut("stop job processes", quietErr)
 		returned = errors.Join(returned, quietErr)
 		var evidenceErr error
 		if quietErr == nil && x.root != nil {
 			evidenceErr = e.workspacePass(finalCtx, job.ID, false, false)
+			cut("workspace pass", evidenceErr)
 			returned = errors.Join(returned, evidenceErr)
 		}
 		evidenceStatus := testEvidenceInvalid
 		var testErr error
 		if quietErr == nil && evidenceErr == nil && x.root != nil {
 			if lockErr := x.checkLockfiles(finalCtx); lockErr != nil {
+				cut("lockfile check", lockErr)
 				returned = errors.Join(returned, lockErr)
 			}
 			if x.ranRecipe && job.Request.Kind.Tests() {
 				evidenceStatus, testErr = x.testEvidence(finalCtx)
+				cut("test evidence", testErr)
 				if evidenceStatus == testEvidenceInvalid {
 					returned = errors.Join(returned, testErr)
 					testErr = nil
@@ -378,6 +391,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			if quietErr == nil && evidenceErr == nil {
 				var spent time.Duration
 				spent, collectErr = x.collect(finalCtx, archiveCtx)
+				cut("collection", collectErr)
 				returned = errors.Join(returned, collectErr)
 				uncharge(spent)
 			}
@@ -411,6 +425,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			log.Printf("worker job %s final barrier deferred to the idle check: %v", job.ID, barrierErr)
 			deferred, held, barrierErr = "final job-account barrier cut short after job "+job.ID, true, nil
 		}
+		cut("final barrier", barrierErr)
 		quietErr = errors.Join(quietErr, barrierErr)
 		if quietErr == nil && !held {
 			// The inspection takes at most finalInspectionTimeout of the
@@ -434,6 +449,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		var cleanupErr error
 		if quietErr == nil && !held {
 			cleanupErr = e.cleanup(finalCtx, &x.manifest)
+			cut("workspace cleanup", cleanupErr)
 		}
 		independentErr := errors.Join(returned, quietErr, cleanupErr, residueErr)
 		returned = e.quarantine(errors.Join(runErr, testErr, independentErr))
@@ -446,7 +462,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 			// The worker ended the job itself; the controller records it as
 			// cancelled by the service (protocol.Completion.Stalled).
 			result.State = model.Cancelled
-		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(returned, context.DeadlineExceeded):
+		case errors.Is(ctx.Err(), context.DeadlineExceeded) || prepareCtx != nil && errors.Is(prepareCtx.Err(), context.DeadlineExceeded):
 			result.State = model.TimedOut
 		case returned != nil:
 			result.State = model.Failed
