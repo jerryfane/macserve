@@ -1162,7 +1162,7 @@ func (c *Client) deliverReply(ctx context.Context, saved pending, reply *protoco
 }
 
 // upload sends one artifact, whose bytes f holds, from its start. A failure of
-// the file itself is an errArtifactFile, however the request ended.
+// the file itself is an errArtifactFile, unless the controller answered.
 func (c *Client) upload(ctx context.Context, saved pending, artifact evidence.Artifact, f io.ReaderAt) error {
 	body := &artifactBody{r: io.NewSectionReader(f, 0, artifact.SizeBytes), left: artifact.SizeBytes}
 	req, err := c.request(ctx, http.MethodPut, "/jobs/"+saved.Lease.Job.ID+"/artifacts/"+artifact.ID, saved.Epoch, saved.Lease.Token, body)
@@ -1188,7 +1188,7 @@ func (c *Client) upload(ctx context.Context, saved pending, artifact evidence.Ar
 	}
 	resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return cmp.Or[error](body.failure(), statusError(resp))
+		return statusError(resp)
 	}
 	return nil
 }
