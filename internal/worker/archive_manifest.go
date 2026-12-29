@@ -20,7 +20,13 @@ import (
 const maxInfoPlistBytes = 1 << 20
 
 // PlistDecoder converts property list bytes to JSON (see Options.PlistJSON).
+// An error that is ErrMalformedPlist is about the bytes; any other error is a
+// failure of the decoder itself and says nothing about them.
 type PlistDecoder func(context.Context, []byte) ([]byte, error)
+
+// ErrMalformedPlist reports bytes that are no property list with a bounded
+// JSON form.
+var ErrMalformedPlist = errors.New("malformed property list")
 
 // machOMagics are the leading bytes of thin and fat Mach-O files, both byte
 // orders.

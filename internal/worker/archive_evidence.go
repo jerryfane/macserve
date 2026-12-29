@@ -57,7 +57,14 @@ func plutilJSON(ctx context.Context, data []byte) ([]byte, error) {
 	stdout, stderr := &boundedBuffer{max: maxPlistJSONBytes}, &boundedBuffer{max: 64 << 10}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
-		return nil, errors.Join(fmt.Errorf("plutil: %w: %s", err, strings.TrimSpace(stderr.String())), stdout.err, ctx.Err())
+		failure := errors.Join(fmt.Errorf("plutil: %w: %s", err, strings.TrimSpace(stderr.String())), stdout.err, ctx.Err())
+		// Only plutil's own exit, or its output passing the limit, is a
+		// verdict on the bytes; a timeout, signal or failed launch is not.
+		var exit *exec.ExitError
+		if ctx.Err() == nil && (stdout.err != nil || errors.As(err, &exit) && exit.Exited()) {
+			return nil, fmt.Errorf("%w: %w", ErrMalformedPlist, failure)
+		}
+		return nil, failure
 	}
 	return stdout.Bytes(), nil
 }
@@ -244,6 +251,11 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 			file := os.NewFile(uintptr(fd), name)
 			defer file.Close()
 			decoded, err := readCheckoutPlist(ctx, file, rel, device, uint64(stat.Ino), "entitlements", decode)
+			var unproven *unprovenFile
+			if errors.As(err, &unproven) {
+				// Xcode wrote this file: it must be readable.
+				return false, archiveRefusal("%w", err)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -282,9 +294,10 @@ func archiveEntitlements(ctx context.Context, workspace *os.File, device uint64,
 // readCheckoutPlist reads and decodes an opened kind plist (entitlements,
 // Info.plist) at rel: still a singly linked regular file on the workspace device (and, when
 // ino is non-zero, the inode the caller listed) of at most maxInfoPlistBytes.
-// Diagnostics name the file by kind. A checkout file (ino zero) that is
-// special, oversized or does not decode is unprovenFile: it proves
-// nothing; a hard link, another device or a changed inode is a refusal.
+// Diagnostics name the file by kind. A file that is special, oversized or
+// malformed (ErrMalformedPlist) is unprovenFile: it proves nothing, and the
+// caller decides what that means; a hard link, another device or a changed
+// inode is a refusal, and a decoder that failed itself is an error.
 func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, ino uint64, kind string, decode PlistDecoder) ([]byte, error) {
 	var opened unix.Stat_t
 	if err := fstatFD(int(file.Fd()), &opened); err != nil {
@@ -304,9 +317,6 @@ func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, i
 		return nil, unprovenf("%s %s are not a singly linked regular file (mode %o)", kind, strconv.Quote(rel), mode)
 	}
 	if opened.Size > maxInfoPlistBytes {
-		if ino != 0 {
-			return nil, archiveRefusal("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
-		}
 		return nil, unprovenf("%s %s exceed %d bytes", kind, strconv.Quote(rel), maxInfoPlistBytes)
 	}
 	node := archiveNode{rel: rel, size: opened.Size, dev: uint64(opened.Dev), ino: uint64(opened.Ino), ctim: opened.Ctim}
@@ -316,7 +326,7 @@ func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, i
 	}
 	decoded, err := decode(ctx, raw)
 	if err != nil {
-		if ino == 0 && ctx.Err() == nil {
+		if errors.Is(err, ErrMalformedPlist) {
 			return nil, unprovenf("%s %s: decode: %w", kind, strconv.Quote(rel), err)
 		}
 		return nil, fmt.Errorf("decode %s: %w", strconv.Quote(rel), err)

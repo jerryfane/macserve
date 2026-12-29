@@ -1719,6 +1719,93 @@ func TestArchiveManifestIsRowOrderIndependent(t *testing.T) {
 	})
 }
 
+// A scheme target whose Info.plist lies behind a symlink may be the widget's:
+// another target of the project that names the widget's identifier does not
+// speak for it, so the archive fails (#268).
+func TestArchiveManifestSchemeFailureIsNotMasked(t *testing.T) {
+	files := settingsFixture(`{}`)
+	files["checkout/Real/Info.plist"] = archiveFile{`{"CFBundleIdentifier":"com.example.app.widget"}`, 0644}
+	files["checkout/Decoy/Decoy.entitlements"] = archiveFile{`{"com.apple.security.application-groups":["group.decoy"]}`, 0644}
+	dir, workspace := archiveWorkspace(t, files)
+	checkout := dir + "/checkout"
+	if err := os.Symlink("Real", filepath.Join(checkout, "Link")); err != nil {
+		t.Fatal(err)
+	}
+	scheme := []map[string]string{target(checkout, "App.app", "com.example.app", nil), target(checkout, "Watch.app", "com.example.app.watchkitapp", nil), target(checkout, "Lib.framework", "com.example.lib", nil),
+		anonymousTarget(checkout, "Widget.appex", "Link/Info.plist", nil)}
+	all := append(slices.Clone(scheme), target(checkout, "Widget.appex", "com.example.app.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Decoy/Decoy.entitlements"}))
+	settings := &archiveBuildSettings{workspace: dir, scheme: scheme, all: all}
+	tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, settings)
+	if err == nil {
+		tree.root.Close()
+		t.Fatalf("the decoy target masked the scheme's failure: %+v", m.Bundles)
+	}
+	if !strings.Contains(err.Error(), "checkout/Link") {
+		t.Fatalf("got %v, want the scheme target's failure", err)
+	}
+}
+
+// A decoder that fails itself fails the archive; only malformed bytes leave
+// the bundle unresolved (#268).
+func TestArchiveManifestDecoderFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		failure    error
+		unresolved bool
+	}{
+		"timeout":   {failure: fmt.Errorf("plutil: %w", context.DeadlineExceeded)},
+		"launch":    {failure: errors.New("plutil: fork/exec: resource temporarily unavailable")},
+		"malformed": {failure: fmt.Errorf("%w: bad", ErrMalformedPlist), unresolved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const marker = `{"marker":"entitlements"}`
+			dir, workspace := archiveWorkspace(t, settingsFixture(marker))
+			decode := func(ctx context.Context, data []byte) ([]byte, error) {
+				if string(data) == marker {
+					return nil, tc.failure
+				}
+				return jsonPlists(ctx, data)
+			}
+			settings := &archiveBuildSettings{workspace: dir, scheme: app(nil)(dir)}
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, decode, fixtureLimits, settings)
+			if err == nil {
+				tree.root.Close()
+			}
+			if !tc.unresolved {
+				if !errors.Is(err, tc.failure) {
+					t.Fatalf("got %v, want the decoder's failure", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range m.Bundles {
+				if b.Path == fixtureApp && b.EntitlementsSource != EntitlementsUnresolved {
+					t.Fatalf("app %s, want unresolved", b.EntitlementsSource)
+				}
+			}
+		})
+	}
+}
+
+// plutil refusing the bytes is ErrMalformedPlist; plutil not running (on
+// Linux it does not exist, elsewhere its context has ended) is not.
+func TestPlutilFailureClasses(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		if _, err := plutilJSON(context.Background(), []byte("<plist><dict>")); !errors.Is(err, ErrMalformedPlist) {
+			t.Fatalf("malformed plist: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if runtime.GOOS == "darwin" {
+		cancel()
+	}
+	defer cancel()
+	if _, err := plutilJSON(ctx, []byte(`{}`)); err == nil || errors.Is(err, ErrMalformedPlist) {
+		t.Fatalf("plutil that did not run: %v", err)
+	}
+}
+
 // The shared plist reader names the file by the caller's kind.
 func TestReadCheckoutPlistNamesKind(t *testing.T) {
 	dir := t.TempDir()
