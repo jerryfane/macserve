@@ -1095,18 +1095,25 @@ func TestExpandBuildSettingsProperty(t *testing.T) {
 	}
 }
 
-// Seeded property: openCheckoutFile opens a path, whatever its "", ".", ".."
+// Seeded property: openWorkspaceFile opens a path, whatever its "", ".", ".."
 // and symlink components, only when the kernel would resolve it, without a
-// symlink, to the same file below the checkout; it refuses everything else.
-func TestOpenCheckoutFileProperty(t *testing.T) {
+// symlink, to the same file below top; it refuses everything else, also a
+// file below the workspace's other directory.
+func TestOpenWorkspaceFileProperty(t *testing.T) {
+	for top, sibling := range map[string]string{"checkout": "derived-data", "derived-data": "checkout"} {
+		t.Run(top, func(t *testing.T) { openWorkspaceFileProperty(t, top, sibling) })
+	}
+}
+
+func openWorkspaceFileProperty(t *testing.T, top, sibling string) {
 	dir := t.TempDir()
-	for _, name := range []string{"checkout/a/b/f", "checkout/a/f", "checkout/f", "f", "other/f"} {
+	for _, name := range []string{top + "/a/b/f", top + "/a/f", top + "/f", "f", sibling + "/f"} {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		writeFile(t, filepath.Join(dir, name), name)
 	}
-	for link, target := range map[string]string{"checkout/s": "a", "checkout/a/l": "f", "checkout/up": ".."} {
+	for link, target := range map[string]string{top + "/s": "a", top + "/a/l": "f", top + "/up": ".."} {
 		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
 			t.Fatal(err)
 		}
@@ -1116,7 +1123,7 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 	if err := unix.Fstat(int(workspace.Fd()), &stat); err != nil {
 		t.Fatal(err)
 	}
-	components := []string{"checkout", "a", "a", "b", "s", "l", "up", "other", "..", ".", "", "x"}
+	components := []string{top, "a", "a", "b", "s", "l", "up", sibling, "..", ".", "", "x"}
 	opens := 0
 	r := rand.New(rand.NewPCG(261, 1))
 	for i := range 400 {
@@ -1125,7 +1132,7 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 			parts[j] = components[r.IntN(len(components))]
 		}
 		if r.IntN(4) > 0 {
-			parts[0] = "checkout"
+			parts[0] = top
 		}
 		if r.IntN(4) > 0 {
 			parts[len(parts)-1] = "f"
@@ -1134,8 +1141,8 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 		if r.IntN(20) == 0 {
 			name = dir + "x/" + strings.Join(parts, "/")
 		}
-		file, rel, err := openCheckoutFile(workspace, uint64(stat.Dev), dir, name, "entitlements")
-		wantRel, ok := walkCheckout(dir, name)
+		file, rel, err := openWorkspaceFile(workspace, uint64(stat.Dev), dir, top, name, "entitlements")
+		wantRel, ok := walkBelow(dir, top, name)
 		if (err == nil) != ok || rel != wantRel {
 			t.Fatalf("case %d: %q opened %q %v, want %q %v", i, name, rel, err, wantRel, ok)
 		}
@@ -1146,7 +1153,7 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 		opened, statErr := file.Stat()
 		file.Close()
 		resolved, lstatErr := os.Lstat(name)
-		if statErr != nil || lstatErr != nil || !os.SameFile(opened, resolved) || filepath.Clean(name) != filepath.Join(dir, rel) || !strings.HasPrefix(rel, "checkout/") {
+		if statErr != nil || lstatErr != nil || !os.SameFile(opened, resolved) || filepath.Clean(name) != filepath.Join(dir, rel) || !strings.HasPrefix(rel, top+"/") {
 			t.Fatalf("case %d: %q opened %q, which the kernel resolves elsewhere (%v %v)", i, name, rel, statErr, lstatErr)
 		}
 	}
@@ -1155,9 +1162,9 @@ func TestOpenCheckoutFileProperty(t *testing.T) {
 	}
 }
 
-// walkCheckout is the path openCheckoutFile should open for name, by
-// lexical walk checked against the file system with Lstat.
-func walkCheckout(dir, name string) (string, bool) {
+// walkBelow is the path openWorkspaceFile should open for name below top,
+// by lexical walk checked against the file system with Lstat.
+func walkBelow(dir, top, name string) (string, bool) {
 	rel, ok := strings.CutPrefix(name, dir+"/")
 	if !ok {
 		return "", false
@@ -1174,7 +1181,7 @@ func walkCheckout(dir, name string) (string, bool) {
 			}
 			stack = stack[:len(stack)-1]
 			continue
-		case len(stack) == 0 && part != "checkout":
+		case len(stack) == 0 && part != top:
 			return "", false
 		}
 		info, err := os.Lstat(filepath.Join(dir, filepath.Join(append(stack, part)...)))
@@ -1552,7 +1559,7 @@ func TestArchiveEntitlementsMatchProperty(t *testing.T) {
 }
 
 // derivedInfoPlist is where a legacy target's build phase generates its
-// Info.plist: job-local DerivedData, outside the checkout, never read.
+// Info.plist: job-local DerivedData, outside the checkout.
 const derivedInfoPlist = "derived-data/Build/Intermediates.noindex/ArchiveIntermediates/App/IntermediateBuildFilesPath/App.build/Release-iphoneos/App.build/DerivedSources/App-Info.plist"
 
 // anonymousTarget is a target row without PRODUCT_BUNDLE_IDENTIFIER whose
@@ -1565,12 +1572,45 @@ func anonymousTarget(checkout, product, plist string, extra map[string]string) m
 }
 
 // A legacy app without PRODUCT_BUNDLE_IDENTIFIER or entitlements whose
-// INFOPLIST_FILE is generated into DerivedData ($(DERIVED_FILE_DIR)): the
-// row's identity is unproven, so the archive seals with the app
-// unresolved, and an unreadable checked-in Info.plist proves nothing either.
+// INFOPLIST_FILE is generated into the job's DerivedData
+// ($(DERIVED_FILE_DIR)) resolves (#270). A plist outside the job's checkout
+// and DerivedData, one linked inside DerivedData and an unreadable checked-in
+// one prove nothing: the archive seals with the app unresolved.
 func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
+	replaceDerived := func(link func(oldname, newname string) error) func(t *testing.T, dir string) string {
+		return func(t *testing.T, dir string) string {
+			plist := filepath.Join(dir, derivedInfoPlist)
+			if err := os.Rename(plist, plist+".real"); err != nil {
+				t.Fatal(err)
+			}
+			if err := link(plist+".real", plist); err != nil {
+				t.Fatal(err)
+			}
+			return plist
+		}
+	}
 	for name, plist := range map[string]func(t *testing.T, dir string) string{
 		"derived data": func(_ *testing.T, dir string) string { return dir + "/" + derivedInfoPlist },
+		"outside the job": func(t *testing.T, _ string) string {
+			plist := filepath.Join(t.TempDir(), "derived-data", "Info.plist")
+			if err := os.Mkdir(filepath.Dir(plist), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, plist, `{"CFBundleIdentifier":"com.example.app"}`)
+			return plist
+		},
+		"elsewhere in the job": func(t *testing.T, dir string) string {
+			writeFile(t, filepath.Join(dir, "Info.plist"), `{"CFBundleIdentifier":"com.example.app"}`)
+			return dir + "/derived-data/../Info.plist"
+		},
+		"derived data symlink":   replaceDerived(os.Symlink),
+		"derived data hard link": replaceDerived(os.Link),
+		"derived data symlinked directory": func(t *testing.T, dir string) string {
+			if err := os.Symlink(filepath.Dir(filepath.Join(dir, derivedInfoPlist)), filepath.Join(dir, "derived-data/Link")); err != nil {
+				t.Fatal(err)
+			}
+			return dir + "/derived-data/Link/App-Info.plist"
+		},
 		"unreadable": func(t *testing.T, dir string) string {
 			if os.Geteuid() == 0 {
 				t.Skip("root reads any file")
@@ -1595,8 +1635,12 @@ func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
 				t.Fatalf("generated Info.plist failed the archive: %v", err)
 			}
 			tree.root.Close()
+			app := [2]string{EntitlementsUnresolved, noTarget}
+			if name == "derived data" {
+				app = [2]string{EntitlementsNoneDeclared, `{}`}
+			}
 			wantBundles(t, m, map[string][2]string{
-				fixtureApp:                               {EntitlementsUnresolved, noTarget},
+				fixtureApp:                               app,
 				fixtureApp + "/PlugIns/Widget.appex":     {EntitlementsNoneDeclared, `{}`},
 				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
 				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
@@ -1606,7 +1650,7 @@ func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
 }
 
 // An unrelated same-named scheme target generates its Info.plist into
-// DerivedData: it proves nothing, and the embedded extension's exact
+// DerivedData: it proves another identifier, and the embedded extension's exact
 // project row resolves it.
 func TestArchiveManifestSkipsGeneratedInfoPlistDecoy(t *testing.T) {
 	files := settingsFixture(`{}`)
@@ -1650,9 +1694,10 @@ func permutations(rows []map[string]string, f func([]map[string]string)) {
 
 // The outcome of sealing never depends on the settings rows' order: an
 // anonymous row whose Info.plist lies behind a symlink (a refusal), one
-// whose Info.plist is generated into DerivedData (unproven) and one whose
-// checked-in Info.plist proves the widget resolve the widget in every
-// order; producing rows of which one names unexpanded entitlements and
+// whose Info.plist is generated into DerivedData and one whose checked-in
+// Info.plist prove the widget and resolve it in every order when they request
+// the same entitlements, and leave it unresolved in every order when they do
+// not; producing rows of which one names unexpanded entitlements and
 // one symlinked entitlements fail in every order, with the same error.
 func TestArchiveManifestIsRowOrderIndependent(t *testing.T) {
 	files := settingsFixture(`{}`)
@@ -1680,27 +1725,32 @@ func TestArchiveManifestIsRowOrderIndependent(t *testing.T) {
 		return string(data), err
 	}
 
-	proving := anonymousTarget(checkout, "Widget.appex", "Widget/Info.plist", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Widget/Widget.entitlements"})
-	identity := []map[string]string{
-		anonymousTarget(checkout, "Widget.appex", "Link/Info.plist", nil),
-		anonymousTarget(checkout, "Widget.appex", dir+"/"+derivedInfoPlist, nil),
-		proving,
+	requested := map[string]string{"CODE_SIGN_ENTITLEMENTS": "Widget/Widget.entitlements"}
+	for want, generated := range map[string]map[string]string{
+		"group.com.example.app":                            requested,
+		"producing targets request different entitlements": nil,
+	} {
+		identity := []map[string]string{
+			anonymousTarget(checkout, "Widget.appex", "Link/Info.plist", nil),
+			anonymousTarget(checkout, "Widget.appex", dir+"/"+derivedInfoPlist, generated),
+			anonymousTarget(checkout, "Widget.appex", "Widget/Info.plist", requested),
+		}
+		var first string
+		permutations(identity, func(rows []map[string]string) {
+			got, err := seal(rows)
+			if err != nil {
+				t.Fatalf("order %v failed the archive: %v", rows, err)
+			}
+			if !strings.Contains(got, want) {
+				t.Fatalf("manifest lacks %q: %s", want, got)
+			}
+			if first == "" {
+				first = got
+			} else if got != first {
+				t.Fatalf("manifest depends on row order:\n%s\n%s", first, got)
+			}
+		})
 	}
-	var first string
-	permutations(identity, func(rows []map[string]string) {
-		got, err := seal(rows)
-		if err != nil {
-			t.Fatalf("order %v failed the archive: %v", rows, err)
-		}
-		if !strings.Contains(got, "group.com.example.app") {
-			t.Fatalf("widget not resolved by the proving row: %s", got)
-		}
-		if first == "" {
-			first = got
-		} else if got != first {
-			t.Fatalf("manifest depends on row order:\n%s\n%s", first, got)
-		}
-	})
 
 	entitlements := []map[string]string{
 		target(checkout, "Widget.appex", "com.example.app.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "$(SRCROOT)/Widget/Widget.entitlements"}),

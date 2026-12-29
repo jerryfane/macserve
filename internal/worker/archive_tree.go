@@ -199,7 +199,7 @@ func openDirAt(parent *os.File, name string, device uint64) (*os.File, error) {
 	}
 	if uint64(stat.Dev) != device {
 		dir.Close()
-		return nil, archiveRefusal("mount point at %s", strconv.Quote(name))
+		return nil, &unsafeFile{archiveRefusal("mount point at %s", strconv.Quote(name))}
 	}
 	return dir, nil
 }
