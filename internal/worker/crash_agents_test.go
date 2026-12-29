@@ -1055,6 +1055,23 @@ func TestIdleRecoverRefusesUnrelatedProcessThatAppearsDuringTheCleanup(t *testin
 	}
 }
 
+// An idle agent beside a complete audited baseline is not the cleanup's to
+// stop: no audited process is gone without a verified relaunch, so the cleanup
+// refuses it and signals nothing (#452).
+func TestIdleCleanupRefusesAnIdleAgentWhenNoAuditedProcessIsGone(t *testing.T) {
+	h, signals := idleBurstHost()
+	h.runner.scope.baseline.Processes = h.runner.scope.baseline.Processes[:1] // 50, which runs
+	h.add(100, 1, time.Now(), gmsIngestor, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.runner.scope.quiesceIdleAgents(ctx); !errors.Is(err, errIdleAgentsRefused) {
+		t.Fatalf("cleanup: %v, want a refusal", err)
+	}
+	if len(signals) != 0 || !h.running(100) {
+		t.Fatalf("signals %v, agent running %t; want none and running", signals, h.running(100))
+	}
+}
+
 // An idle agent is verified again right before its own signal: once the first
 // signal has gone out, the other agent's PID no longer proves an idle agent,
 // so it is not signalled and the next snapshot refuses the cleanup.
