@@ -17,7 +17,7 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location('native_ci', Path(__file__).with_name('ci.py'))
 ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
-budget = ci.budget
+budget = ci.load_budget()
 
 EMPTY_EVIDENCE = {
     'ps_timeout': dict.fromkeys(('phase', 'exit_code', 'stdout_eof', 'stderr_eof')),
@@ -230,6 +230,25 @@ class PublicFailureTests(unittest.TestCase):
                 self.assertIn('command_exit_nonzero', result['reasons'])
 
 
+class ConsoleTests(unittest.TestCase):
+    def test_unloadable_budget_is_refused_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checks = Path(directory).resolve() / 'checks' / 'native-history-fixture'
+            checks.mkdir(parents=True)
+            script = checks / 'ci.py'
+            script.write_bytes(Path(ci.__file__).read_bytes())
+            (checks / 'budget.py').write_text('SECRET syntax error\n')
+            result = subprocess.run(
+                [sys.executable, '-I', '-S', '-B', str(script), 'run',
+                 '--work', str(checks / 'work'), '--export', str(checks / 'export'),
+                 '--go', '/nonexistent/go', '--manifest-sha256', '0' * 64,
+                 '--run-id', '1', '--attempt', '1', '--head', 'a' * 40,
+                 '--workflow-head', 'a' * 40],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertRegex(result.stderr, r'\Apublic native workflow refused: \w+\n\Z')
+
+
 class MonitorMessageTests(unittest.TestCase):
     @unittest.skipIf(os.getuid() == 0, 'the monitor refuses to run as root')
     def test_failure_message_names_the_reasons(self):
@@ -303,6 +322,9 @@ class MonitorMessageTests(unittest.TestCase):
                 self.assertEqual(budget.main(), 0)
             self.assertEqual(synced, [True])
             self.assertEqual(report.getvalue(), '')
+            receipt = json.loads((work / 'receipt.json').read_text())
+            self.assertEqual((receipt['status'], receipt['interrupted_signal'],
+                              receipt['monitor_exit_code']), ('ok', None, 0))
 
     def test_failure_codes_are_a_closed_public_set(self):
         monitor = budget.Monitor(SimpleNamespace(rss_mib=1), None)

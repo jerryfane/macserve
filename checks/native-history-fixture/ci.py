@@ -22,10 +22,6 @@ ARCHIVE_SHA = '9440aedf29fa10b9fb879f018cdd034162c20527732176e999d239d566647ba2'
 ARCHIVE_URL = 'https://codeload.github.com/jerryfane/macserve/tar.gz/refs/tags/v0.1.16'
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-# By file path: python -I keeps this directory out of sys.path.
-BUDGET_SPEC = importlib.util.spec_from_file_location('native_budget', HERE / 'budget.py')
-budget = importlib.util.module_from_spec(BUDGET_SPEC)
-BUDGET_SPEC.loader.exec_module(budget)
 PYTHON = [sys.executable, '-I', '-S', '-B']
 EXPORT_NAMES = {'build-provenance.json', 'public-corpus.json', 'provenance.json', 'command-receipts.json', 'SHA256SUMS'}
 TOOLS = ['checks/native-history-fixture/public_contract.py',
@@ -50,6 +46,18 @@ PUBLIC_BUILD_OUTPUTS = ('native-history-fixture', 'native-profile-oracle',
                        'history-fixture-source.json')
 
 
+def load_budget():
+    """Load budget.py by file path: python -I keeps this directory out of sys.path.
+
+    Not at import: run() checks the source manifest first, and main's handler
+    must see a failed load.
+    """
+    spec = importlib.util.spec_from_file_location('native_budget', HERE / 'budget.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def public_failure(work, label, monitor_exit):
     """Publish only reviewed receipt fields; null means unavailable or invalid."""
     summary = {'stage': label if label in PUBLIC_STAGES else 'unknown',
@@ -70,8 +78,9 @@ def public_failure(work, label, monitor_exit):
         failures = receipt['failures']
         require(isinstance(failures, list) and len(failures) <= 64 and
                 all(isinstance(code, str) for code in failures), 'invalid failure codes')
+        known = load_budget().FAILURE_CODES
         summary['reasons'] = [
-            code if code in budget.FAILURE_CODES else 'unclassified_failure'
+            code if code in known else 'unclassified_failure'
             for code in failures] or ['unclassified_failure']
         exit_code = receipt.get('command_exit_code')
         if type(exit_code) is int and -255 <= exit_code <= 255:
