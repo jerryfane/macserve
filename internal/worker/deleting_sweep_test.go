@@ -23,8 +23,10 @@ func tempDirFixture(t *testing.T) (base, raw, realDir string) {
 	}
 	raw = "/var/folders/ab/cdef0123456789/T/"
 	realDir = filepath.Join(base, "private", "var", "folders", "ab", "cdef0123456789", "T")
-	if err := os.MkdirAll(realDir, 0700); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{realDir, filepath.Join(base, sharedTempDir)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return base, raw, realDir
 }
@@ -40,7 +42,7 @@ func sweepDeletingDirs(ctx context.Context, base, rawTempDir string, owner uint3
 		return err
 	}
 	defer dir.Close()
-	return sweepDeletingDir(ctx, dir, baseStat, owner, now, false)
+	return sweepLeftovers(ctx, dir, baseStat, owner, now, sweepRules{tree: isDeletingDeviceDirName})
 }
 
 func TestCleanupSweepsStaleDeletingDirs(t *testing.T) {
@@ -478,6 +480,92 @@ func TestRecoverKeepsForeignIBToolPipes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// #273: every simulator boot leaves directories in /private/var/tmp.
+func TestRecoverSweepsSimulatorLeftoversInSharedTempDir(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+	engine, _, logs := idleSweepFixture(t, &fakeRunner{}, &now)
+	path := func(name string) string { return filepath.Join(engine.tempDirCache.base, sharedTempDir, name) }
+
+	device := path("com.apple.CoreSimulator.SimDevice.11111111-2222-3333-4444-555555555555")
+	launchd := path("com.apple.launchd.uDKKWYh0Eu")
+	foreign := path("com.apple.launchd.AAAAAAAAAA")
+	fresh := path("com.apple.launchd.BBBBBBBBBB")
+	link := path("com.apple.launchd.CCCCCCCCCC")
+	target := path("target")
+	kept := []string{foreign, fresh, link, target}
+	for _, name := range []string{"com.apple.launchd.short", "com.apple.launchd.uDKKWYh0Eu.x", "com.apple.CoreSimulator.SimDevice.other", "com.apple.BrowserEngineKit.AAAAAAAAAA", "Deleting-11111111-2222-3333-4444-555555555555"} {
+		kept = append(kept, path(name))
+	}
+	for _, dir := range append([]string{device, launchd}, kept...) {
+		switch dir {
+		case fresh:
+			agedDir(t, dir, now.Add(-30*time.Minute))
+		case link:
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			agedDir(t, dir, old)
+		}
+	}
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		err := saved(fd, name, st, flags)
+		if err == nil && name == filepath.Base(foreign) {
+			st.Uid++
+		}
+		return err
+	}
+
+	// The post-job sweep can run beside another job, whose simulator may
+	// have been booted for longer than the age limit.
+	if err := engine.cleanup(context.Background(), &manifest{JobID: "job-beside"}); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, device, true)
+	requireEntry(t, launchd, true)
+
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, device, false)
+	requireEntry(t, launchd, false)
+	for _, p := range kept {
+		requireEntry(t, p, true)
+	}
+	// Only the job account's own odd entry is worth a log line.
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], filepath.Base(link)) || strings.Contains((*logs)[0], filepath.Base(foreign)) {
+		t.Fatalf("logs = %v", *logs)
+	}
+}
+
+// A backlog larger than one sweep's time is continued at the next Recover.
+func TestRecoverContinuesASharedTempDirSweepCutShort(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	engine, _, _ := idleSweepFixture(t, &fakeRunner{}, &now)
+	dir := filepath.Join(engine.tempDirCache.base, sharedTempDir, "com.apple.launchd.uDKKWYh0Eu")
+	agedDir(t, dir, now.Add(-2*time.Hour))
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		if name == filepath.Base(dir) {
+			cancel()
+		}
+		return saved(fd, name, st, flags)
+	}
+	_ = engine.Recover(ctx)
+	requireEntry(t, dir, true)
+	lstatAt = saved
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, dir, false)
 }
 
 func TestCleanupSweepFailureIsNonFatal(t *testing.T) {

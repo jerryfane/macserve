@@ -191,11 +191,15 @@ var trimmedServices = []string{
 	"com.apple.siriinferenced", "com.apple.siriactionsd",
 }
 
+// simDeviceTempPrefix, followed by its UDID, names the directory a device
+// uses in sharedTempDir.
+const simDeviceTempPrefix = "com.apple.CoreSimulator.SimDevice."
+
 // disableServices writes, as the job, the disabled-service list the device's
 // launchd reads at boot. The device must never have booted: CoreSimulator
 // uses this directory, named after the device, from the first boot on.
 func (x *execution) disableServices(ctx context.Context, id string) error {
-	dir := "/private/var/tmp/com.apple.CoreSimulator.SimDevice." + id
+	dir := sharedTempDir + "/" + simDeviceTempPrefix + id
 	if _, err := x.capture(ctx, "/bin/mkdir", "-m", "700", dir); err != nil {
 		return fmt.Errorf("trim simulator: %w", err)
 	}
