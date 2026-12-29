@@ -20,8 +20,9 @@ import (
 // of its late jobs, or of its job while none of its late jobs is queued,
 // starts it afresh. The counts live in the Store handle: a restarted
 // controller may let MaxTierPasses more early jobs pass, never an unbounded
-// number. A build that passes a late job held by the start stagger (passHeld)
-// may be one pass more: that job is then claimed next.
+// number. The start stagger may add passes, also bounded: a job a build has
+// passed (passHeld) is claimed next whatever its class, and each held job is
+// passed once.
 const MaxTierPasses = 3
 
 // claimClass is how a queued job's GitHub tier bears on the claim order
@@ -134,11 +135,18 @@ func (s *Store) claimOrder(fair []model.Job, classes map[string]claimClass) []mo
 	if len(classes) != 0 {
 		order = tierOrder(fair, classes, exhausted)
 	}
-	i := slices.IndexFunc(order, func(job model.Job) bool { return job.ID == passedHeld })
-	if i <= 0 {
+	if !slices.ContainsFunc(order, func(job model.Job) bool { return passedHeld[job.ID] }) {
 		return order
 	}
-	return slices.Concat(order[i:i+1], order[:i], order[i+1:])
+	first, rest := make([]model.Job, 0, len(order)), make([]model.Job, 0, len(order))
+	for _, job := range order {
+		if passedHeld[job.ID] {
+			first = append(first, job)
+		} else {
+			rest = append(rest, job)
+		}
+	}
+	return append(first, rest...)
 }
 
 // tierOrder reorders fair, the fair order, by GitHub tier: within each
@@ -183,10 +191,10 @@ func claimable(order []model.Job, skipConcurrent bool) (model.Job, bool) {
 // other simulator jobs, which are held alike. The build costs held nothing:
 // held keeps its place (claimOrder), and the build passes only when held
 // would still fit beside it (a free lane, the memory cap and the disk
-// reserves), never past an exclusive job, and never when held is passed, the
-// job already passed once, so no stream of builds can keep it waiting.
-func passHeld(order []model.Job, held model.Job, passed string, running []model.Job, gate health.GateState, lanes int) (model.Job, bool) {
-	if passed == held.ID || len(running)+2 > lanes {
+// reserves), never past an exclusive job, and never when held is in passed, the
+// jobs already passed once, so no stream of builds can keep it waiting.
+func passHeld(order []model.Job, held model.Job, passed map[string]bool, running []model.Job, gate health.GateState, lanes int) (model.Job, bool) {
+	if passed[held.ID] || len(running)+2 > lanes {
 		return model.Job{}, false
 	}
 	for _, job := range order {
@@ -202,20 +210,30 @@ func passHeld(order []model.Job, held model.Job, passed string, running []model.
 	return model.Job{}, false
 }
 
-// heldPassed is the ID of the queued job a build has passed (passHeld), or "".
-func (s *Store) heldPassed() string {
+// heldPassed is the set of jobs a build has passed (passHeld); it is never
+// changed once stored.
+func (s *Store) heldPassed() map[string]bool {
 	s.passesMu.Lock()
 	defer s.passesMu.Unlock()
 	return s.passedHeld
 }
 
 // notePassed records a committed claim that passed held, or no job when held
-// is empty. One ID is enough: a passed job heads the claim order, so while it
-// is queued the next claim takes it.
-func (s *Store) notePassed(held string) {
+// is empty, and forgets the jobs that were neither queued nor active at that
+// claim. An active one stays: Requeue may return it to the queue, where it
+// keeps its place and is not passed again (#446).
+func (s *Store) notePassed(held string, queued, active []model.Job) {
 	s.passesMu.Lock()
 	defer s.passesMu.Unlock()
-	s.passedHeld = held
+	passed := make(map[string]bool)
+	for _, jobs := range [][]model.Job{queued, active} {
+		for _, job := range jobs {
+			if job.ID == held || s.passedHeld[job.ID] {
+				passed[job.ID] = true
+			}
+		}
+	}
+	s.passedHeld = passed
 }
 
 // countPass records a committed claim of job from fair, the fair order it

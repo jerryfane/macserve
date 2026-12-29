@@ -364,7 +364,7 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 		return model.Job{}, err
 	}
 	s.countPass(job, fair, classes)
-	s.notePassed(held)
+	s.notePassed(held, fair, running)
 	return job, nil
 }
 

@@ -16,7 +16,7 @@ import (
 type QueueView struct {
 	Queued []model.Job
 	Active []model.Job
-	passed string
+	passed map[string]bool
 }
 
 // QueueView reads the queue without a write reservation.
