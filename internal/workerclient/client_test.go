@@ -273,6 +273,88 @@ func TestFailedCompletionDeliveryIsSentAgain(t *testing.T) {
 	}
 }
 
+// #482: an artifact that became shorter after an upload the controller did not
+// take ends the delivery at once; the completion stays saved.
+func TestShortenedArtifactEndsDeliveryAtOnce(t *testing.T) {
+	content := bytes.Repeat([]byte("e"), 1000)
+	id := strings.Repeat("a", 64)
+	var path string
+	var uploads, completions atomic.Int32
+	cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protocol.Prefix + "/jobs/j_short/source":
+			w.Write([]byte("source"))
+		case protocol.Prefix + "/jobs/j_short/artifacts/" + id:
+			io.Copy(io.Discard, r.Body)
+			if uploads.Add(1) == 1 {
+				if err := os.Truncate(path, 10); err != nil {
+					t.Error(err)
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case protocol.Prefix + "/jobs/j_short/complete":
+			completions.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	path = filepath.Join(cfg.Root, "artifact")
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	engine := &fakeExecutor{artifacts: map[string]string{id: path}, execute: func(context.Context, model.Job, worker.Source, io.Reader, worker.Sink) (worker.Result, error) {
+		return worker.Result{State: model.Succeeded, CleanupOK: true, Artifacts: []evidence.Artifact{{ID: id, Name: "evidence.txt", SHA256: id, SizeBytes: int64(len(content)), ExpiresAt: time.Now().Add(time.Hour)}}}, nil
+	}}
+	client, err := NewWithChecks(cfg, engine, testChecks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline := time.Now().Add(time.Minute)
+	lease := protocol.Lease{Job: admittedJob(t, "j_short", client.epoch, &deadline, fixtureRequest), Token: "lease"}
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.execute(context.Background(), lease)
+		done <- err
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the shortened artifact is still sent again after %d uploads", uploads.Load())
+	}
+	if !errors.Is(err, errArtifactFile) || completions.Load() != 0 {
+		t.Fatalf("err=%v completions=%d, want an artifact file error and 0", err, completions.Load())
+	}
+	if pendings, err := client.loadPendings(); err != nil || len(pendings) != 1 {
+		t.Fatalf("undelivered completion not kept: %v %v", pendings, err)
+	}
+}
+
+type failingFile struct{ err error }
+
+func (f failingFile) ReadAt([]byte, int64) (int, error) { return 0, f.err }
+
+// #482: a disk error while the artifact is read is final too, although its
+// errno looks like a network error to errors.As.
+func TestArtifactReadErrorIsFinal(t *testing.T) {
+	cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	client, err := NewWithChecks(cfg, &fakeExecutor{}, testChecks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	saved := pending{Lease: protocol.Lease{Job: model.Job{ID: "j_disk"}, Token: "lease"}, Epoch: "epoch"}
+	artifact := evidence.Artifact{ID: strings.Repeat("a", 64), SizeBytes: 10}
+	err = client.upload(context.Background(), saved, artifact, failingFile{&os.PathError{Op: "read", Path: "artifact", Err: syscall.EIO}})
+	if !errors.Is(err, syscall.EIO) || transient(err) {
+		t.Fatalf("err=%v transient=%v, want the final disk error", err, transient(err))
+	}
+}
+
 // #478: a local file failure is no failed delivery: it ends the delivery at
 // once, and an accepted completion is not sent again.
 func TestLocalFailureEndsDeliveryAtOnce(t *testing.T) {
