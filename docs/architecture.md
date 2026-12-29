@@ -267,7 +267,10 @@ budget continues at the next poll. It does not run while the worker is quarantin
 unresolved. Only the idle sweep also removes what Apple's `ibtoold` leaves in that directory: named pipes and
 empty directories named `<token>-IBTOOLD-ERROR.<token>`, under the same age, owner and filesystem rules. A
 running build can hold such a pipe for longer than an hour, so the post-job sweep, which may run beside another
-job, leaves them alone.
+job, leaves them alone. For the same reason only the idle sweep removes what the job account's simulators leave
+in `/private/var/tmp` at every boot: directories named `com.apple.launchd.<10 letters or digits>` and
+`com.apple.CoreSimulator.SimDevice.<UDID>`, under the same age and filesystem rules and within the same 15 s
+budget. Every account writes there; entries of other accounts are skipped.
 
 Reset holds the exclusive broker lock, updates the audited baseline, retries owned-resource cleanup
 and clears the marker only after full clean verification. It removes recorded simulator UDIDs; for an
