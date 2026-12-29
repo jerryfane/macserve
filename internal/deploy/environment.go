@@ -87,6 +87,10 @@ func ParseEnvironment(data []byte) (Environment, error) {
 		if name == "" {
 			return e, errors.New("JOB_REAL_NAME must not be empty")
 		}
+		// It becomes an argument of sysadminctl -fullName.
+		if strings.HasPrefix(name, "-") {
+			return e, errors.New("JOB_REAL_NAME must not start with a dash")
+		}
 		for _, r := range name {
 			if r < 0x20 || r == 0x7f {
 				return e, errors.New("JOB_REAL_NAME must not contain control characters")

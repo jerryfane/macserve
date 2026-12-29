@@ -173,6 +173,9 @@ func Begin(ctx context.Context, o BeginOptions) error {
 	if e = protectedDirectory(parent); e != nil {
 		return e
 	}
+	if e = publicDirectory(parent); e != nil {
+		return e
+	}
 	unlock, e := sessionLock(parent)
 	if e != nil {
 		return e
@@ -327,6 +330,9 @@ func Begin(ctx context.Context, o BeginOptions) error {
 		c.PreviousSHA256 = digest(b)
 	}
 	if e = os.Mkdir(o.Session, 0755); e != nil {
+		return e
+	}
+	if e = publicDirectory(o.Session); e != nil {
 		return e
 	}
 	s, e := snapshot(ctx, o.Carry)

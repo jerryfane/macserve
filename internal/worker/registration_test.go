@@ -1046,6 +1046,48 @@ func TestVerifyRegisteredCodeRefusesOutsideAndSymlinkExecutables(t *testing.T) {
 	}
 }
 
+// An executable replaced between its path check and its open is refused before
+// its signature is verified, although path and mode are the same (#23).
+func TestVerifyRegisteredCodeRefusesExecutableSwappedBeforeOpen(t *testing.T) {
+	path, executable, record := signedBundleFixture(t)
+	check := checkOpenedExecutable
+	t.Cleanup(func() { checkOpenedExecutable = check })
+	checkOpenedExecutable = func(root *os.Root, relative string, expected os.FileInfo) error {
+		if err := os.Rename(executable, executable+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(executable, []byte("signed fixture code"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return check(root, relative, expected)
+	}
+	verified := false
+	if _, err := verifyRegisteredCode(context.Background(), path, record, registrationWritersFixture(), fixtureSignatureCommand(t, executable, &verified)); err == nil || err.Error() != "signed executable changed during inspection" || verified {
+		t.Fatalf("swapped executable: verified=%t err=%v", verified, err)
+	}
+}
+
+// Slow system probes get 30 s, and inside one hot admission attempt only their
+// share of it; every other command stays short in both (#23).
+func TestInspectTimeoutSeparatesSlowProbesFromMetadata(t *testing.T) {
+	loginItems := []string{"asuser", "6202", "/service/bin/macserve", "_job-login-items", "a", "b"}
+	for _, c := range []struct {
+		executable string
+		args       []string
+		cold, hot  time.Duration
+	}{
+		{"/usr/bin/sfltool", []string{"dumpbtm"}, 30 * time.Second, 8 * time.Second},
+		{"/usr/bin/dsmemberutil", []string{"checkmembership", "-u", "6202"}, 30 * time.Second, 5 * time.Second},
+		{"/bin/launchctl", loginItems, 30 * time.Second, 6 * time.Second},
+		{"/bin/launchctl", []string{"print", "system"}, 5 * time.Second, 5 * time.Second},
+		{"/usr/bin/crontab", []string{"-l"}, 5 * time.Second, 5 * time.Second},
+	} {
+		if cold, hot := inspectTimeout(false, c.executable, c.args), inspectTimeout(true, c.executable, c.args); cold != c.cold || hot != c.hot {
+			t.Errorf("%s %v: cold %v, hot %v; want %v, %v", c.executable, c.args, cold, hot, c.cold, c.hot)
+		}
+	}
+}
+
 func TestVerifyRegisteredCodeRefusesAncestryReplacementDuringVerification(t *testing.T) {
 	path, executable, record := signedBundleFixture(t)
 	verified := false

@@ -199,8 +199,9 @@ func registrationPaths(census BTMCensus) (map[string]string, []string) {
 			refuse(err.Error())
 			continue
 		} else if own {
-			// Structural attribution only. Native collection must verify files
-			// before removing these from the reviewed third-party census.
+			// Attribution is structural only: withoutOwnServices verifies
+			// the service files and removes the container first (#20).
+			refuse("own-service container was not verified and removed")
 			continue
 		}
 		if f["Flags"] != "[  ] (0)" && f["Flags"] != "[ sandboxed ] (0x40)" {

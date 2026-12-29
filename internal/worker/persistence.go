@@ -272,34 +272,33 @@ type persistenceAdmissionContextKey struct{}
 
 // Only these fixed, read-only commands are used. They do not use the job Runner,
 // which permits recipes; probes have fixed environments, output bounds and deadlines.
-func inspectCommand(ctx context.Context, credential *syscall.Credential, executable string, args ...string) (string, string, error) {
-	// Allocate fixed shares of each 30s hot admission attempt: cron and
-	// metadata 5s each, six membership probes 5s each, login items 6s and
-	// BTM 8s. Until v0.1.56 cron and metadata had 2s and each membership
-	// probe 1s; at six lanes and load 20-35 fork/exec of one small command
-	// takes seconds at times (#150). The caller's remaining deadline always
-	// wins; no probe renews admission. Partial output on expiry is
-	// unavailable inspection, never a clean census.
-	hot, _ := ctx.Value(persistenceAdmissionContextKey{}).(bool)
-	timeout := 5 * time.Second
+// inspectTimeout allocates fixed shares of each 30s hot admission attempt:
+// cron and metadata 5s each, six membership probes 5s each, login items 6s and
+// BTM 8s. Until v0.1.56 cron and metadata had 2s and each membership probe 1s;
+// at six lanes and load 20-35 fork/exec of one small command takes seconds at
+// times (#150). The caller's remaining deadline always wins; no probe renews
+// admission. Partial output on expiry is unavailable inspection, never a clean
+// census.
+func inspectTimeout(hot bool, executable string, args []string) time.Duration {
+	hotShare := 5 * time.Second
 	switch {
 	case executable == "/usr/bin/sfltool" && len(args) == 1 && args[0] == "dumpbtm":
-		timeout = 30 * time.Second
-		if hot {
-			timeout = 8 * time.Second
-		}
+		hotShare = 8 * time.Second
 	case executable == "/usr/bin/dsmemberutil":
-		timeout = 30 * time.Second
-		if hot {
-			timeout = 5 * time.Second
-		}
 	case executable == "/bin/launchctl" && len(args) == 6 && args[0] == "asuser" && args[3] == "_job-login-items":
-		timeout = 30 * time.Second
-		if hot {
-			timeout = 6 * time.Second
-		}
+		hotShare = 6 * time.Second
+	default:
+		return hotShare
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	if hot {
+		return hotShare
+	}
+	return 30 * time.Second
+}
+
+func inspectCommand(ctx context.Context, credential *syscall.Credential, executable string, args ...string) (string, string, error) {
+	hot, _ := ctx.Value(persistenceAdmissionContextKey{}).(bool)
+	ctx, cancel := context.WithTimeout(ctx, inspectTimeout(hot, executable, args))
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return "", "", err

@@ -375,6 +375,7 @@ func TestCreatedAccountAuthentication(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--job-real-name", ""},
+		{"--job-real-name", "-admin"},
 		{"--job-real-name", "Bad\nName"},
 		{"--job-real-name", "First", "--job-real-name", "Second"},
 		{"--job-real-name"},

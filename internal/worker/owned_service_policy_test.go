@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -27,6 +28,32 @@ Parent Identifier: Example Developer
 `, label, label)
 }
 
+// filteredRegistrationPaths classifies census as native collection does, own
+// services removed first; their files are represented by their metadata.
+func filteredRegistrationPaths(census BTMCensus) (map[string]string, []string) {
+	filtered, err := withoutOwnServices(context.Background(), census, "/service/bin/macserve", func(_ context.Context, r BTMRecord, helper string) error {
+		return ownedServiceMetadata(r, helper)
+	})
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	return registrationPaths(filtered)
+}
+
+// A census whose own services nobody verified is refused, not skipped (#20).
+func TestRegistrationPathsRefuseUnverifiedOwnServices(t *testing.T) {
+	census, err := parseBackgroundItems(ownedServiceFixture("org.macserve.worker"), testJobUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, problems := registrationPaths(census); len(problems) != 1 || !strings.Contains(problems[0], "own-service container was not verified") {
+		t.Fatalf("raw census: %v", problems)
+	}
+	if paths, problems := filteredRegistrationPaths(census); len(paths) != 2 || len(problems) != 0 {
+		t.Fatalf("verified census: paths %v, problems %v", paths, problems)
+	}
+}
+
 func TestOwnedServiceReferencesResolveOnlyExactRootDaemons(t *testing.T) {
 	for _, label := range []string{"org.macserve.controller", "org.macserve.worker", "org.macserve.maintenance"} {
 		t.Run(label, func(t *testing.T) {
@@ -35,7 +62,7 @@ func TestOwnedServiceReferencesResolveOnlyExactRootDaemons(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			paths, problems := registrationPaths(census)
+			paths, problems := filteredRegistrationPaths(census)
 			if len(problems) != 0 || len(paths) != 2 {
 				t.Fatalf("owned reference must be attributable without treating daemon as third-party signed code: %v", problems)
 			}
@@ -44,7 +71,7 @@ func TestOwnedServiceReferencesResolveOnlyExactRootDaemons(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, problems := registrationPaths(withSeparators); len(problems) != 0 {
+			if _, problems := filteredRegistrationPaths(withSeparators); len(problems) != 0 {
 				t.Fatalf("native section separators prevented attribution: %v", problems)
 			}
 			for name, mutation := range map[string]string{
@@ -63,7 +90,7 @@ func TestOwnedServiceReferencesResolveOnlyExactRootDaemons(t *testing.T) {
 					if err != nil {
 						return
 					}
-					if _, problems := registrationPaths(changed); len(problems) == 0 {
+					if _, problems := filteredRegistrationPaths(changed); len(problems) == 0 {
 						t.Fatal("unattributable or mixed container accepted")
 					}
 				})
@@ -82,7 +109,7 @@ func TestOwnedServiceReferencesResolveOnlyExactRootDaemons(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if paths, problems := registrationPaths(census); len(paths) != 2 || len(problems) != 0 {
+		if paths, problems := filteredRegistrationPaths(census); len(paths) != 2 || len(problems) != 0 {
 			t.Fatalf("later owned labels made attribution fail: %v", problems)
 		}
 	})
