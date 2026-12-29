@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jerryfane/macserve/internal/controllerk/store"
 	"github.com/jerryfane/macserve/internal/evidence"
@@ -181,11 +180,7 @@ func signingReason(reason string) string {
 	if len(reason) <= store.MaxReasonBytes {
 		return reason
 	}
-	cut := store.MaxReasonBytes - len(marker)
-	for cut > 0 && !utf8.RuneStart(reason[cut]) {
-		cut--
-	}
-	return reason[:cut] + marker
+	return store.BoundUTF8(reason, store.MaxReasonBytes-len(marker)) + marker
 }
 
 // SigningStatus returns a job's signing record.

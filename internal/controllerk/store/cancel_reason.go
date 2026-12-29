@@ -45,11 +45,12 @@ func cancelReasonBytes(cause model.CancelReason, now time.Time) ([]byte, error) 
 		return nil, ErrInvalid
 	}
 	cause.At = now.UTC()
-	cause.Detail = boundUTF8(strings.ToValidUTF8(cause.Detail, "\uFFFD"), MaxCancelDetailBytes)
+	cause.Detail = BoundUTF8(strings.ToValidUTF8(cause.Detail, "\uFFFD"), MaxCancelDetailBytes)
 	return json.Marshal(cause)
 }
 
-func boundUTF8(s string, max int) string {
+// BoundUTF8 cuts valid UTF-8 s to at most max bytes at a rune boundary.
+func BoundUTF8(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}

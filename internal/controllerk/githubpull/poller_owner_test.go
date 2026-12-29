@@ -188,7 +188,11 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		encode(map[string]any{"type": "file", "size": len(content), "encoding": "base64", "content": base64Std(content)})
+		kind := "file"
+		if content == symlinkConfig {
+			kind = "symlink"
+		}
+		encode(map[string]any{"type": kind, "size": len(content), "encoding": "base64", "content": base64Std(content)})
 	case strings.HasPrefix(rest, "commits/") && strings.HasSuffix(rest, "/check-runs"):
 		sha := strings.TrimSuffix(strings.TrimPrefix(rest, "commits/"), "/check-runs")
 		runs := make([]any, 0)
@@ -344,6 +348,9 @@ func newOrgFixture(t *testing.T, templates []model.Template, policies ...githubw
 	return &ownerFixture{p: p, s: s, path: path, remote: remote, options: options}, nil
 }
 
+// symlinkConfig as a head's config makes its .macserve.json a symlink.
+const symlinkConfig = "../other.json"
+
 func (f *ownerFixture) pull(repo string, pr githubapi.PullRequest, config string) {
 	f.remote.mu.Lock()
 	defer f.remote.mu.Unlock()
@@ -462,8 +469,10 @@ func TestOwnerPolicyReportsInvalidConfig(t *testing.T) {
 	f.pull(app, pull, `{"version":2}`)
 	pull.Number, pull.HeadSHA = 2, headSHA('2')
 	f.pull(app, pull, `{"`+strings.Repeat("é", 4000)+`":1}`)
+	pull.Number, pull.HeadSHA = 4, headSHA('4')
+	f.pull(app, pull, nativeConfig+strings.Repeat(" ", profiles.MaxRepoConfigBytes))
 	f.poll(t)
-	for sha, want := range map[string]string{headSHA('1'): "version must be 1", headSHA('2'): "unknown field"} {
+	for sha, want := range map[string]string{headSHA('1'): "version must be 1", headSHA('2'): "unknown field", headSHA('4'): "too large"} {
 		checks := f.checksOf(sha)
 		if len(checks) != 1 {
 			t.Fatalf("head %s: checks %v", sha, checks)
