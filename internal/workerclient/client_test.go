@@ -191,6 +191,60 @@ func TestHeartbeatCancellationCompletesWithoutAnotherExecution(t *testing.T) {
 	}
 }
 
+// #210: a completion the controller did not take at once is sent again by the
+// same worker, which keeps its epoch and runs the job once.
+func TestFailedCompletionDeliveryIsSentAgain(t *testing.T) {
+	var mu sync.Mutex
+	completions := 0
+	cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protocol.Prefix + "/jobs/j_again/source":
+			w.Write([]byte("source"))
+		case protocol.Prefix + "/jobs/j_again/complete":
+			mu.Lock()
+			completions++
+			n := completions
+			mu.Unlock()
+			switch n {
+			case 1:
+				panic(http.ErrAbortHandler) // the connection is lost
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 3:
+				w.WriteHeader(http.StatusConflict)
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	executions := 0
+	engine := &fakeExecutor{execute: func(context.Context, model.Job, worker.Source, io.Reader, worker.Sink) (worker.Result, error) {
+		executions++
+		return worker.Result{State: model.Succeeded, CleanupOK: true}, nil
+	}}
+	client, err := NewWithChecks(cfg, engine, testChecks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline := time.Now().Add(time.Minute)
+	lease := protocol.Lease{Job: admittedJob(t, "j_again", client.epoch, &deadline, fixtureRequest), Token: "lease"}
+	keepEpoch, err := client.execute(context.Background(), lease)
+	if err != nil || !keepEpoch {
+		t.Fatalf("completion not delivered: keepEpoch=%v err=%v", keepEpoch, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if completions != 4 || executions != 1 {
+		t.Fatalf("completions=%d executions=%d, want 4 and 1", completions, executions)
+	}
+	if pendings, err := client.loadPendings(); err != nil || len(pendings) != 0 || len(engine.removed) != 1 {
+		t.Fatalf("delivered completion kept: %v %v removed=%v", pendings, err, engine.removed)
+	}
+}
+
 func TestCompletionRetryDoesNotRerunJob(t *testing.T) {
 	content := []byte("actual evidence bytes\n")
 	digest := sha256.Sum256(content)
@@ -218,7 +272,7 @@ func TestCompletionRetryDoesNotRerunJob(t *testing.T) {
 			n := completions
 			mu.Unlock()
 			if n == 1 {
-				w.WriteHeader(503)
+				w.WriteHeader(400) // final: only the next worker sends it again
 			} else {
 				w.WriteHeader(204)
 			}
