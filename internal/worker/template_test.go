@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 )
@@ -32,6 +34,35 @@ func templateJob(t *testing.T) model.Job {
 	data, _ := json.Marshal(admission.Request)
 	digest := sha256.Sum256(data)
 	return model.Job{ID: "job-1", LeaseToken: "lease-1", WorkerEpoch: "epoch-1", State: model.Preparing, Request: admission.Request, Profile: admission.Profile, ProfileDigest: admission.ProfileDigest, RequestDigest: hex.EncodeToString(digest[:])}
+}
+
+// #269: a job refused before its workspace is given to the job account names
+// only the refusal, in its reason and in its log. The checks of job-owned
+// files must not run on the worker's own: here every file they would look at
+// appears hardlinked, which they refuse and cleanup does not.
+func TestEarlyRefusalNamesOnlyItsCause(t *testing.T) {
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		err := saved(fd, name, st, flags)
+		if err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
+			st.Nlink = 2
+		}
+		return err
+	}
+	engine := engineFixture(t, &fakeRunner{})
+	source, data := checkoutFixture(t, map[string]string{".macserve.json": `{"version":1,"bogus":true}`, "Package.resolved": "{}"})
+	sink := &stderrSink{}
+	result, err := engine.Execute(context.Background(), templateJob(t), source, bytes.NewReader(data), nil, sink)
+	if err == nil || result.State != model.Failed || !result.CleanupOK {
+		t.Fatalf("refused job: %+v %v", result, err)
+	}
+	if !strings.Contains(result.Reason, "repository has no valid .macserve.json") || strings.Contains(result.Reason, "\n") {
+		t.Fatalf("reason = %q, want only the refused configuration", result.Reason)
+	}
+	if got := sink.text.String(); got != "macserve: "+result.Reason+"\n" {
+		t.Fatalf("log = %q, want the reason %q", got, result.Reason)
+	}
 }
 
 // checkoutFixture is a git-archive-shaped tar of files (and directories, for
