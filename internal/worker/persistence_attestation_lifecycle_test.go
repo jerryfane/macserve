@@ -272,15 +272,15 @@ func TestPersistenceEightStatusReadsDoNotWaitForPublisher(t *testing.T) {
 // #288, #292: the lock itself, without the root-owned authority directory, so
 // CI runs it unprivileged: readers share it, each side keeps the other out,
 // and a writer waits out overlapping readers for as long as its wait allows.
-func TestRootFileLockSharesReadersAndExcludesWriters(t *testing.T) {
-	const name = persistenceAttestationFile + ".lock"
-	root, err := os.OpenRoot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
+func TestFlockSharesReadersAndExcludesWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), persistenceAttestationFile+".lock")
 	lock := func(shared bool, wait time.Duration, operation func()) error {
-		return withRootFileLock(context.Background(), root, name, uint32(os.Geteuid()), wait, shared, func(*os.Root) error {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		return withFlock(context.Background(), file, wait, shared, func() error {
 			operation()
 			return nil
 		})
@@ -333,7 +333,7 @@ func TestRootFileLockSharesReadersAndExcludesWriters(t *testing.T) {
 		close(ended)
 		close(second)
 	})
-	err = lock(false, 10*time.Second, func() {
+	err := lock(false, 10*time.Second, func() {
 		select {
 		case <-ended:
 			ran = true

@@ -159,29 +159,29 @@ func withAttestationFileLock(ctx context.Context, options Options, name string, 
 
 func withAttestationFileLockMode(ctx context.Context, options Options, name string, wait time.Duration, shared bool, operation func(*os.Root) error) error {
 	return withAttestationRoot(ctx, options, func(root *os.Root) error {
-		return withRootFileLock(ctx, root, name, 0, wait, shared, operation)
+		lock, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		info, err := lock.Stat()
+		if err != nil {
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Nlink != 1 {
+			return errors.New("unprotected persistence attestation lock")
+		}
+		return withFlock(ctx, lock, wait, shared, func() error { return operation(root) })
 	})
 }
 
-// withRootFileLock runs operation holding the lock file name in root, which
-// uid must own, shared or exclusively, after waiting at most wait for it.
-func withRootFileLock(ctx context.Context, root *os.Root, name string, uid uint32, wait time.Duration, shared bool, operation func(*os.Root) error) error {
+// withFlock runs operation holding lock, shared or exclusively, after waiting
+// at most wait for it.
+func withFlock(ctx context.Context, lock *os.File, wait time.Duration, shared bool, operation func() error) error {
 	lockMode := syscall.LOCK_EX | syscall.LOCK_NB
 	if shared {
 		lockMode = syscall.LOCK_SH | syscall.LOCK_NB
-	}
-	lock, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	info, err := lock.Stat()
-	if err != nil {
-		return err
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uid || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Nlink != 1 {
-		return errors.New("unprotected persistence attestation lock")
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -212,7 +212,7 @@ func withRootFileLock(ctx context.Context, root *os.Root, name string, uid uint3
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return operation(root)
+	return operation()
 }
 
 func readAttestation(options Options) (persistenceAttestation, []byte, error) {

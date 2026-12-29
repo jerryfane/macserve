@@ -1199,13 +1199,14 @@ func walkCheckout(dir, name string) (string, bool) {
 func TestExpandBuildSettingsChargesPastUnresolvedReference(t *testing.T) {
 	big := strings.Repeat("a", 60<<10)
 	lookup := func(name string) (string, bool) {
-		value, ok := map[string]string{"BIG": big, "RAW": "$(BIG)"}[name]
+		value, ok := map[string]string{"BIG": big, "RAW": "$(BIG)", "PART": big + "$(BIG)"}[name]
 		return value, ok
 	}
 	for s, want := range map[string]string{
 		"$(BIG)$(BIG)$(NOT_A_SETTING)": "exceed",
 		"$(NOT_A_SETTING)$(BIG)$(BIG)": "exceed",
 		"$(RAW)$(BIG)$(BIG)":           "exceed",
+		"$(PART)$(PART)":               "exceed",
 		"$(BIG:lower)$(BIG)$(BIG)":     "exceed",
 		"$(NOT_A_SETTING)$(RAW)$(BIG)": "NOT_A_SETTING in",
 		"$(A$(B))$(BIG)$(BIG)":         "unsupported build setting reference",
