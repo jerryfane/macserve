@@ -252,7 +252,9 @@ need an explicit release scope entry.
 Who can trigger a build: only a pull request opened by a listed `author_ids` account from a branch of the same
 repository (head repository ID equals base repository ID) into an allowed base. Fork pull requests, other authors
 and other bases never execute and, for owner policies, get no run and no check at all (repository-form policies
-keep their `action_required` rejection check). Anyone who can push to an allowed author's head branch can change
+keep their `action_required` rejection check). An eligible head of an owner policy whose `.macserve.json` exists but
+is invalid gets no job and one `action_required` check, under the first of the policy's `profiles` the repository may
+use, whose summary says what is wrong with the file. Anyone who can push to an allowed author's head branch can change
 what runs, so every writer of every repository the installation lists must be trusted; limit the installation to
 the repositories that qualify. A login rename or re-registration does not move trust: a repository whose owner
 account ID differs from `owner_id` is never listed, minted for or dispatched, and its unfinished jobs are
@@ -299,7 +301,8 @@ Checks: a matrix entry publishes `mac-evidence/<profile>/<shard>` (for example
 in branch protection, from the configured App. Before admitting an entry the controller reads the head's root
 `.macserve.json` and requires the entry's shard in the section of the template's kind (`ui_test.shards`,
 `unit_test.shards` or `script.shards`) and a recipe the worker can derive from it; a head that lacks it gets an
-`action_required` check for that entry and no job, never success. Fork, author and base rules, supersession (a new
+`action_required` check for that entry and no job, never success; if the file is invalid, the check's summary says
+what is wrong with it. Fork, author and base rules, supersession (a new
 head cancels every unfinished job of the old head, matrix jobs included), automatic reruns of service-ended
 attempts and the owner rerun API apply per entry. `/mac-evidence` comments cannot name a matrix template: their
 grammar has no shard.

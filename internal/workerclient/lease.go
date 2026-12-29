@@ -82,7 +82,7 @@ func (c *Client) resolveLease(job model.Job) (*buildseal.Resolution, error) {
 	}
 	digest := sha256.Sum256(request)
 	if !reflect.DeepEqual(job.Profile, admission.Profile) || !reflect.DeepEqual(job.Request, admission.Request) || job.ProfileDigest != admission.ProfileDigest || job.RequestDigest != hex.EncodeToString(digest[:]) {
-		return nil, fmt.Errorf("%w: leased profile, repository, request or digest differs", ErrLeaseRefused)
+		return nil, fmt.Errorf("%w: leased profile, repository, request or digest differs; if the profile changed while the job was queued, submit the job again", ErrLeaseRefused)
 	}
 	qualified, err := qualifiedProfiles(c.checks, c.config.QualificationFile)
 	if err != nil {

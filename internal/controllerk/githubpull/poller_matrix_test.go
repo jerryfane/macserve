@@ -272,6 +272,21 @@ func TestMatrixMissingShardRequiresAction(t *testing.T) {
 	}
 }
 
+// The checks of a head whose .macserve.json is invalid say what is wrong with
+// it (#160).
+func TestMatrixInvalidConfigNamesTheError(t *testing.T) {
+	f := newMatrixFixture(t, matrixPolicy())
+	f.pull(matrixRepo, matrixPull(1, headSHA('1')), `{"version":2}`)
+	f.poll(t)
+	runs, checks := f.runsByCheck(t, headSHA('1')), f.checksOf(headSHA('1'))
+	for _, entry := range matrixPolicy().Matrix {
+		name := githubwire.CheckName(entry.Profile, entry.Tier, entry.Shard)
+		if check := checks[name]; runs[name].JobID != "" || check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, "version must be 1") {
+			t.Fatalf("%s: run %+v check %+v", name, runs[name], check)
+		}
+	}
+}
+
 // With matrix_skip_drafts a draft head runs only the build; marking it ready
 // admits its matrix, and converting it back to a draft cancels nothing.
 func TestMatrixSkipsDraftsUntilReady(t *testing.T) {

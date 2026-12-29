@@ -764,6 +764,11 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		cleanupErr := c.engine.Recover(cleanupCtx)
 		cleanupCancel()
+		// The engine never saw this job, so it left nothing to clean up:
+		// other lanes at work say nothing against it (#184).
+		if errors.Is(cleanupErr, worker.ErrBusy) {
+			cleanupErr = nil
+		}
 		result.CleanupOK = cleanupErr == nil
 		err = errors.Join(err, cleanupErr)
 		if cleanupErr != nil {
