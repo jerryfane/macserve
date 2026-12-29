@@ -676,6 +676,21 @@ func TestSweepDeletingDirsRefusesForeignOwnerAndDevice(t *testing.T) {
 	}
 }
 
+// useJobTempDirCache points the shared job temporary directory cache at base
+// and resolve, with no entries, and restores its configuration after the test.
+func useJobTempDirCache(t *testing.T, base string, resolve func(context.Context, uint32, uint32) (string, error)) {
+	t.Helper()
+	c := &defaultJobTempDirCache
+	set := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.base, c.resolve, c.entries = b, r, nil
+	}
+	savedBase, savedResolve := c.base, c.resolve
+	t.Cleanup(func() { set(savedBase, savedResolve) })
+	set(base, resolve)
+}
+
 func TestJobTempDirCachesAndReResolvesOnValidationFailure(t *testing.T) {
 	base, raw, realDir := tempDirFixture(t)
 	uid := uint32(os.Geteuid())
@@ -689,13 +704,7 @@ func TestJobTempDirCachesAndReResolvesOnValidationFailure(t *testing.T) {
 
 	calls := 0
 	currentRaw := raw
-	reset := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
-		defaultJobTempDirCache.mu.Lock()
-		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
-		defaultJobTempDirCache.mu.Unlock()
-	}
-	t.Cleanup(func() { reset("/", resolveRawJobTempDir) })
-	reset(base, func(context.Context, uint32, uint32) (string, error) {
+	useJobTempDirCache(t, base, func(context.Context, uint32, uint32) (string, error) {
 		calls++
 		return currentRaw, nil
 	})
@@ -817,13 +826,7 @@ func TestSweepAndJobTempDirShareOneCache(t *testing.T) {
 	agedDir(t, staleDir, now.Add(-2*time.Hour))
 
 	calls := 0
-	reset := func(b string, r func(context.Context, uint32, uint32) (string, error)) {
-		defaultJobTempDirCache.mu.Lock()
-		defaultJobTempDirCache.base, defaultJobTempDirCache.resolve, defaultJobTempDirCache.entries = b, r, nil
-		defaultJobTempDirCache.mu.Unlock()
-	}
-	t.Cleanup(func() { reset("/", resolveRawJobTempDir) })
-	reset(base, func(context.Context, uint32, uint32) (string, error) {
+	useJobTempDirCache(t, base, func(context.Context, uint32, uint32) (string, error) {
 		calls++
 		return raw, nil
 	})

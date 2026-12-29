@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -379,6 +380,23 @@ func TestArchiveSettingsReadsRewrittenInfoPlistAgain(t *testing.T) {
 	})
 	if err != nil || passes != 2 || got.source != EntitlementsUnresolved {
 		t.Fatalf("passes=%d source=%s entitlements=%s err=%v, want 2 passes and unresolved", passes, got.source, got.request.canonical, err)
+	}
+}
+
+// A changed read is reported before any other failure, whatever their
+// messages and order, so it is read again before a refusal decides; among
+// errors of the same kind the least message is reported.
+func TestFirstErrorPrefersAChangedRead(t *testing.T) {
+	refused := errors.New("a refusal")
+	other := errors.New("b refusal")
+	changed := fmt.Errorf("z: %w", evidence.ErrChanged)
+	for _, errs := range [][]error{{refused, nil, changed}, {changed, other, refused}} {
+		if got := firstError(errs...); got != changed {
+			t.Errorf("firstError(%v) = %v, want the changed read", errs, got)
+		}
+	}
+	if got := firstError(other, nil, refused); got != refused {
+		t.Errorf("firstError without a changed read = %v, want %v", got, refused)
 	}
 }
 

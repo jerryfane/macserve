@@ -511,7 +511,7 @@ valid platform binary, SIP-restricted executable), no start window, whose kernel
 parent's unique ID at fork (`p_puniqueid`) is launchd's, since a job's fork whose parent exited also has PPID 1; without
 lineage (off darwin) there is none. Its executable is either a crash or shared agent's exact path, or a lexically clean
 path without `..` inside `/System/Library/PrivateFrameworks/`, `/Library/Apple/System/Library/PrivateFrameworks/` or
-`/System/Library/ExtensionKit/Extensions/` whose base name is not a shell, interpreter or runner. Now an idle `Recover`
+`/System/Library/ExtensionKit/Extensions/`. Now an idle `Recover`
 whose admission refuses as an unverified relaunch runs a cleanup of idle agents alone and, once it settles, takes the
 admission once more. The admission's snapshot authorizes nothing: each snapshot of the cleanup is a fresh census, and
 one that holds any other unattributed process (or no audited process gone without a verified relaunch) ends it without

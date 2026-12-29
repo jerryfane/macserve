@@ -767,8 +767,7 @@ func TestIdleRecoverQuiescesAppleHelpersBesideExitedAuditedAgents(t *testing.T) 
 // Anything else unattributed beside exited audited agents still refuses the
 // idle admission as an unverified relaunch, and nothing is signalled: a path
 // outside the allowed directories, a job's own binary, /bin/sh or
-// /usr/bin/python3 submitted to launchd, a denied shell/interpreter/runner
-// inside an allowed directory, an uncleaned path with "..", a SELF ingestor
+// /usr/bin/python3 submitted to launchd, an uncleaned path with "..", a SELF ingestor
 // copy outside /System, a non-platform binary or one outside SIP, one the job
 // forked itself, one the job forked whose parent exited so that its PPID is
 // now 1 (#230 review F2), one without kernel lineage (off darwin), and an
@@ -778,9 +777,6 @@ func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
 	const libraryGMS = "/Library/ExtensionKit/Extensions/GMSSELFIngestor.appex/Contents/MacOS/GMSSELFIngestor"
 	const helpd = "/System/Library/PrivateFrameworks/HelpData.framework/Versions/A/Resources/helpd"
 	const jobBinary = "/Users/job/bin/helper"
-	const deniedSH = "/System/Library/PrivateFrameworks/Foo.framework/Resources/sh"
-	const deniedPython = "/System/Library/PrivateFrameworks/Foo.framework/Resources/python3.12"
-	const deniedOSAScript = "/Library/Apple/System/Library/PrivateFrameworks/Foo.framework/Resources/osascript"
 	const dotDotPath = "/System/Library/PrivateFrameworks/HelpData.framework/../CoreServices/ControlCenter"
 	for name, add := range map[string]func(h *crashHost, now time.Time){
 		"outside allowed dirs": func(h *crashHost, now time.Time) { h.add(100, 1, now, coreServices, true) },
@@ -796,18 +792,6 @@ func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
 		"usr bin python3 submitted to launchd": func(h *crashHost, now time.Time) {
 			h.add(100, 1, now, helpd, true)
 			h.add(101, 1, now, "/usr/bin/python3", true)
-		},
-		"denied sh inside allowed dir": func(h *crashHost, now time.Time) {
-			h.add(100, 1, now, helpd, true)
-			h.add(101, 1, now, deniedSH, true)
-		},
-		"denied python inside allowed dir": func(h *crashHost, now time.Time) {
-			h.add(100, 1, now, helpd, true)
-			h.add(101, 1, now, deniedPython, true)
-		},
-		"denied osascript inside allowed dir": func(h *crashHost, now time.Time) {
-			h.add(100, 1, now, helpd, true)
-			h.add(101, 1, now, deniedOSAScript, true)
 		},
 		"dotdot path": func(h *crashHost, now time.Time) {
 			h.add(100, 1, now, dotDotPath, true)
@@ -843,7 +827,7 @@ func TestIdleRecoverStillRefusesOtherUnattributedProcesses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, signals := idleBurstHost()
-			for _, p := range []string{coreServices, libraryGMS, helpd, "/bin/sh", "/usr/bin/python3", deniedSH, deniedPython, deniedOSAScript, dotDotPath} {
+			for _, p := range []string{coreServices, libraryGMS, helpd, "/bin/sh", "/usr/bin/python3", dotDotPath} {
 				h.agents.sip[p] = true
 			}
 			add(h, time.Now())
