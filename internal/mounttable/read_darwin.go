@@ -10,12 +10,12 @@ import (
 // filesystem, including a user-space FSKit server, for fresh statistics.
 func Read() ([]Entry, error) {
 	for range 4 {
-		n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+		n, err := getfsstat(nil)
 		if err != nil {
 			return nil, err
 		}
 		buf := make([]unix.Statfs_t, n+8)
-		n, err = unix.Getfsstat(buf, unix.MNT_NOWAIT)
+		n, err = getfsstat(buf)
 		if err != nil {
 			return nil, err
 		}
@@ -29,6 +29,17 @@ func Read() ([]Entry, error) {
 		return mounts, nil
 	}
 	return nil, errors.New("mount table changed while reading")
+}
+
+// getfsstat retries a call a signal interrupted, as package os does for its
+// own calls.
+func getfsstat(buf []unix.Statfs_t) (int, error) {
+	for {
+		n, err := unix.Getfsstat(buf, unix.MNT_NOWAIT)
+		if !errors.Is(err, unix.EINTR) {
+			return n, err
+		}
+	}
 }
 
 // FromStatfs is the Entry of one struct statfs.

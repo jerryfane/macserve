@@ -1178,12 +1178,20 @@ func (s *Store) HealGitHubPublications(ctx context.Context, limit int, publishab
 	return keys, tx.Commit()
 }
 
+// supersededRun is the blocked reason of a run that stopped being current
+// while it waited. Blocked, not skipped: a skipped run's neutral check would
+// pass branch protection if its commit became current again.
+const supersededRun = "This run was superseded, or its pull request closed, before a job started. Nothing was tested."
+
 // MaintainGitHub replaces the current-head snapshot (key to eligibility) and retires obsolete work.
 // Active jobs, live publisher leases, and provenance for retained jobs survive.
 // So does a run whose attempt another run took over (reusableBuildTx): the
 // attempt's record is the provenance of the other run's current job too.
-// Jobless blocked heads have no audit correlations and are retired immediately;
+// Jobless heads have no audit correlations and are retired immediately;
 // obsolete terminal publications get 24 hours to drain before being retired.
+// A jobless run whose check may still show it queued is retired only after a
+// last publication was tried (#137): one that still waits is blocked as
+// supersededRun, and one already blocked keeps its pending publication.
 func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map[string]bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1211,9 +1219,17 @@ func (s *Store) MaintainGitHub(ctx context.Context, repositoryID int64, keys map
 		return err
 	}
 	obsolete := `repository_id=? AND run_key NOT IN (SELECT run_key FROM github_current_runs WHERE repository_id=?)`
+	waiting := obsolete + ` AND current_job='' AND blocked='' AND skipped='' AND check_id<>0`
+	if _, err = tx.ExecContext(ctx, `INSERT INTO github_outbox(run_key) SELECT run_key FROM github_runs WHERE `+waiting+`
+ ON CONFLICT(run_key) DO UPDATE SET generation=generation+1`, repositoryID, repositoryID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE github_runs SET blocked=?,awaits='' WHERE `+waiting, supersededRun, repositoryID, repositoryID); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM github_outbox WHERE lease_until<=? AND run_key IN
  (SELECT run_key FROM github_runs WHERE `+obsolete+` AND
- (current_job='' OR NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
+ (current_job='' AND (blocked='' OR check_id=0) OR current_job<>'' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=current_job)
  OR current_job IN (SELECT id FROM jobs WHERE state IN (`+terminalStates+`) AND finished_at<=?)))`,
 		now.UnixNano(), repositoryID, repositoryID, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err

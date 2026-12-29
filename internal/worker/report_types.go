@@ -100,7 +100,7 @@ type Result struct {
 	// workerclient sends it beside Result in protocol.Completion.InfraRetry.
 	InfraRetry model.InfraRetry `json:"-"`
 	// PeakWorkspaceBytes is the peak charged bytes observed across the job's
-	// workspace during execution (prepare checks, 5 s monitor samples, and the
+	// workspace during execution (prepare checks, monitor samples, and the
 	// final deferred check). It is omitted from JSON so build seals and signed
 	// receipts stay byte-identical; workerclient sends it beside Result in
 	// protocol.Completion.PeakWorkspaceBytes.
