@@ -263,7 +263,7 @@ func unresolved(reason string) entitlementsResolution {
 // is missing from the checkout or holds a reference the worker cannot
 // expand exactly, or no producing row (with the failed queries, if any)
 // leave it unresolved. Resolution never fails the archive: only an unsafe
-// entitlements or Info.plist file a row names, a decoder that fails itself
+// entitlements or Info.plist file in the checkout, a decoder that fails itself
 // (readCheckoutPlist) or an expansion past maxEntitlementsBytes is an error,
 // and a file that changed while it was read is evidence.ErrChanged for the
 // caller's Reread.
@@ -334,9 +334,10 @@ func firstError(errs ...error) error {
 	return first
 }
 
-// unprovenFile is a checkout file the worker cannot read as evidence
-// without any safety violation: a path not below the checkout (never
-// opened), a missing, unreadable, special, oversized or malformed file. It proves
+// unprovenFile is a checkout or generated file the worker cannot read as
+// evidence without any safety violation: a path not below a directory its
+// kind may lie in (never opened), a missing, unreadable, special, oversized
+// or malformed file, or an unsafe generated one (readInfoPlist). It proves
 // nothing; the caller skips the row or leaves the bundle unresolved.
 type unprovenFile struct{ err error }
 
@@ -354,32 +355,20 @@ func isUnproven(err error) bool {
 	return errors.As(err, &unproven)
 }
 
-// unsafeFile is the refusal of a file reached through a symlink or mount
-// point, or that is a hard link.
-type unsafeFile struct{ err error }
+// hardLinkedFile is readCheckoutPlist's refusal of a file with another link.
+type hardLinkedFile struct{ err error }
 
-func (e *unsafeFile) Error() string { return e.err.Error() }
-func (e *unsafeFile) Unwrap() error { return e.err }
-
-// isUnsafe reports whether err is an unsafeFile.
-func isUnsafe(err error) bool {
-	var unsafe *unsafeFile
-	return errors.As(err, &unsafe)
-}
+func (e *hardLinkedFile) Error() string { return e.err.Error() }
+func (e *hardLinkedFile) Unwrap() error { return e.err }
 
 // openFailure classifies an open error below a workspace directory: a
 // missing or unreadable component proves nothing (unprovenFile); anything
-// else is a refusal, an unsafeFile for a symlink (O_NOFOLLOW) or a mount
-// point (openDirAt).
+// else, such as a symlink (O_NOFOLLOW) or a mount point, is a refusal.
 func openFailure(err error, format string, args ...any) error {
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		return unprovenf(format, append(args, err)...)
 	}
-	refusal := archiveRefusal(format, append(args, err)...)
-	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-		return &unsafeFile{refusal}
-	}
-	return refusal
+	return archiveRefusal(format, append(args, err)...)
 }
 
 // producingRows returns the rows that produce bundle: those whose
@@ -429,17 +418,12 @@ func (s *archiveBuildSettings) producingRows(ctx context.Context, workspace *os.
 
 // infoPlistIdentity reports whether a row's effective Info.plist proves it
 // produces bundle: its INFOPLIST_FILE, as Xcode resolves it (a relative
-// path from the row's SRCROOT), read below the checkout like an
-// entitlements file or, when a build phase generated it, below the job's own
-// derived data (openWorkspaceFile, readCheckoutPlist), has a
+// path from the row's SRCROOT) and readInfoPlist reads it, has a
 // CFBundleIdentifier that, expanded against the row's settings
 // (expandBuildSettings), is the bundle's. A row without that file, a path
-// or identifier the worker cannot expand exactly, a path below neither
-// directory (never read), a missing, unreadable, special, oversized or
-// malformed file (isUnproven) and any other identifier prove nothing. An
-// unsafe file (a symlink, hard link or mount point on the way) is an error in
-// the checkout and proves nothing in derived data, where build tools may link
-// files; a decoder that fails itself is an error.
+// or identifier the worker cannot expand exactly, a file that proves nothing
+// (isUnproven) and any other identifier prove nothing; only an unsafe file in
+// the checkout and a decoder that fails itself are errors.
 func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace *os.File, device uint64, settings map[string]string, bundle SignableBundle, decode PlistDecoder) (bool, error) {
 	name := settings["INFOPLIST_FILE"]
 	if name == "" || strings.ContainsRune(name, '$') {
@@ -452,21 +436,8 @@ func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace 
 		}
 		name = root + "/" + name
 	}
-	top := "checkout"
-	generated := strings.HasPrefix(path.Clean(name), s.workspace+"/derived-data/")
-	if generated {
-		top = "derived-data"
-	}
-	file, rel, err := openWorkspaceFile(workspace, device, s.workspace, top, name, "Info.plist")
-	if isUnproven(err) || generated && isUnsafe(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer file.Close()
-	decoded, err := readCheckoutPlist(ctx, file, rel, device, 0, "Info.plist", decode)
-	if isUnproven(err) || generated && isUnsafe(err) {
+	decoded, err := s.readInfoPlist(ctx, workspace, device, name, decode)
+	if isUnproven(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -486,6 +457,29 @@ func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace 
 	}
 	expanded, err := expandBuildSettings(identifier, lookup, &expansionBudget{left: maxEntitlementsBytes})
 	return err == nil && expanded == bundle.BundleID, nil
+}
+
+// readInfoPlist reads and decodes the Info.plist at the absolute path name,
+// below the checkout or, when a build phase generated it, below the job's own
+// derived data (openWorkspaceFile, readCheckoutPlist). Build tools may link
+// files in derived data, so one there that cannot be opened, for whatever
+// reason, or that is a hard link is an unprovenFile, where the checkout's
+// would be a refusal.
+func (s *archiveBuildSettings) readInfoPlist(ctx context.Context, workspace *os.File, device uint64, name string, decode PlistDecoder) ([]byte, error) {
+	file, rel, top, err := openWorkspaceFile(workspace, device, s.workspace, name, "Info.plist", "checkout", "derived-data")
+	generated := top == "derived-data"
+	if err != nil {
+		if generated {
+			return nil, &unprovenFile{err}
+		}
+		return nil, err
+	}
+	defer file.Close()
+	decoded, err := readCheckoutPlist(ctx, file, rel, device, 0, "Info.plist", decode)
+	if linked := (*hardLinkedFile)(nil); generated && errors.As(err, &linked) {
+		return nil, &unprovenFile{err}
+	}
+	return decoded, err
 }
 
 // targetEntitlements reads one producing target's CODE_SIGN_ENTITLEMENTS
@@ -519,7 +513,7 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 		}
 		name = root + "/" + name
 	}
-	file, rel, err := openWorkspaceFile(workspace, device, s.workspace, "checkout", name, "entitlements")
+	file, rel, _, err := openWorkspaceFile(workspace, device, s.workspace, name, "entitlements", "checkout")
 	if errors.Is(err, fs.ErrNotExist) {
 		return unresolved(fmt.Sprintf("entitlements %s of the producing target do not exist", strconv.Quote(strings.TrimPrefix(name, s.workspace+"/")))), nil
 	}
@@ -567,21 +561,23 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 }
 
 // openWorkspaceFile opens the kind file at the absolute slash path name,
-// which must lie below the workspace's directory top ("checkout"), one
-// component at a time from the workspace descriptor: never through a symlink
-// or mount point (openDirAt), with ".." returning only to a directory already
-// opened and never above top, so the path means what it would to the
-// kernel. It returns the file, opened without following a symlink, and its
-// workspace-relative path. A missing component (also wrapping
-// fs.ErrNotExist), an unreadable one and a path not below top, never opened,
-// are unprovenFile; a symlink or mount point on the way is an unsafeFile.
-func openWorkspaceFile(workspace *os.File, device uint64, workspacePath, top, name, kind string) (*os.File, string, error) {
-	outside := unprovenf("%s %s are not a file below the %s", kind, strconv.Quote(name), top)
-	rel, ok := strings.CutPrefix(name, workspacePath+"/")
+// which must lie below one of the workspace's directories tops ("checkout",
+// "derived-data"), one component at a time from the workspace descriptor:
+// never through a symlink or mount point (openDirAt), with ".." returning
+// only to a directory already opened and never above the first, so the path
+// means what it would to the kernel. It returns the file, opened without
+// following a symlink, its workspace-relative path and, also with an error,
+// top: the one of tops the path enters, "" for none. A missing component
+// (also wrapping fs.ErrNotExist), an unreadable one and a path not below any
+// of tops, never opened, are unprovenFile; any other failure, such as a
+// symlink or mount point on the way, is a refusal.
+func openWorkspaceFile(workspace *os.File, device uint64, workspacePath, name, kind string, tops ...string) (_ *os.File, rel, top string, _ error) {
+	outside := unprovenf("%s %s are not a file below the %s", kind, strconv.Quote(name), strings.Join(tops, " or "))
+	below, ok := strings.CutPrefix(name, workspacePath+"/")
 	if !ok {
-		return nil, "", outside
+		return nil, "", "", outside
 	}
-	parts := strings.Split(rel, "/")
+	parts := strings.Split(below, "/")
 	leaf := parts[len(parts)-1]
 	var dirs []*os.File
 	var names []string
@@ -596,13 +592,16 @@ func openWorkspaceFile(workspace *os.File, device uint64, workspacePath, top, na
 			continue
 		case part == "..":
 			if len(names) < 2 {
-				return nil, "", outside
+				return nil, "", top, outside
 			}
 			dirs[len(dirs)-1].Close()
 			dirs, names = dirs[:len(dirs)-1], names[:len(names)-1]
 			continue
-		case len(names) == 0 && part != top:
-			return nil, "", outside
+		case len(names) == 0:
+			if !slices.Contains(tops, part) {
+				return nil, "", "", outside
+			}
+			top = part
 		}
 		parent := workspace
 		if len(dirs) > 0 {
@@ -610,19 +609,19 @@ func openWorkspaceFile(workspace *os.File, device uint64, workspacePath, top, na
 		}
 		dir, err := openDirAt(parent, part, device)
 		if err != nil {
-			return nil, "", openFailure(err, "%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(strings.Join(append(names, part), "/")))
+			return nil, "", top, openFailure(err, "%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(strings.Join(append(names, part), "/")))
 		}
 		dirs, names = append(dirs, dir), append(names, part)
 	}
 	if len(names) == 0 || leaf == "" || leaf == "." || leaf == ".." {
-		return nil, "", outside
+		return nil, "", top, outside
 	}
 	rel = strings.Join(append(names, leaf), "/")
 	fd, err := unix.Openat(int(dirs[len(dirs)-1].Fd()), leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, "", openFailure(err, "%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(rel))
+		return nil, "", top, openFailure(err, "%s %s: open %s: %w", kind, strconv.Quote(name), strconv.Quote(rel))
 	}
-	return os.NewFile(uintptr(fd), rel), rel, nil
+	return os.NewFile(uintptr(fd), rel), rel, top, nil
 }
 
 // expansionBudget is the canonical JSON bytes an expanded entitlements plist
