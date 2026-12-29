@@ -578,7 +578,9 @@ func (e *Engine) ownScriptDevices(m *manifest, ids []string) (changed bool) {
 // It takes over from m's running watchScriptDevices, if any: the watch stays
 // registered while this waits for deviceMu, so censuses keep attributing
 // named devices, and the adoption then runs in place of the watch's passes
-// before the watch ends, so m has one writer and no census sees a gap. A pass
+// before the watch ends, so m has one writer. A refresh that arrives
+// meanwhile waits for the adoption but gets no pass of its own: a device
+// created after the adoption's listing is left to retireScriptDevices. A pass
 // in flight is waited for without deviceMu, and only until ctx ends; the
 // watch then still runs and the caller must stop it (stopDeviceWatch).
 // watchErr is what the ended watch recorded; err is the adoption's own.
@@ -998,7 +1000,8 @@ func (e *Engine) watchTestClones(ctx context.Context, m *manifest) (stop func() 
 // refreshDevices has every running parallel-testing or concurrent script job's
 // watch (watchTestClones, watchScriptDevices) claim the devices listed now
 // before it returns: a lane census that follows sees their processes labelled,
-// however recently they booted. It waits for each watch's pass, or for ctx.
+// however recently they booted. It waits for each watch's pass, or for ctx. A
+// watch that ends meanwhile runs no further pass (see adoptScriptDevices).
 func (e *Engine) refreshDevices(ctx context.Context) {
 	e.mu.Lock()
 	watches := make([]*deviceWatch, 0, len(e.deviceWatches))
