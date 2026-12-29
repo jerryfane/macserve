@@ -131,6 +131,30 @@ func TestBuildOnceShardsWaitForTheirProducerThenRunFromItsProducts(t *testing.T)
 	}
 }
 
+// An owner rerun of a shard starts from the products its build sealed, like
+// its first attempt, instead of building for itself.
+func TestOwnerRerunOfShardStartsFromItsBuildsProducts(t *testing.T) {
+	f := newMatrixFixture(t, buildOncePolicy())
+	ctx, sha := context.Background(), headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	producer := f.runsByCheck(t, sha)[buildCheck].JobID
+	digest := f.succeedProducer(t, producer, "products of head 1")
+	f.poll(t)
+	first := f.runsByCheck(t, sha)[shardChecks[2]].JobID
+	if _, err := f.s.Cancel(ctx, first, "test", model.CancelReason{Source: model.CancelClient}, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	run, started, err := f.p.Rerun(ctx, matrixRepoID, matrixRepo, sha, uiTemplate, "ipad", f.options.Now())
+	if err != nil || !started || run.JobID == first {
+		t.Fatalf("rerun: started %v, first job %s, run %+v, %v", started, first, run, err)
+	}
+	want := model.ProductsRef{ProducerJobID: producer, SHA256: digest, Xctestrun: xctestrun}
+	if got := f.job(t, run.JobID).Request.Products; got == nil || *got != want {
+		t.Fatalf("rerun products %+v, want %+v", got, want)
+	}
+}
+
 // A policy without a build entry keeps the plain build and self-building
 // shards: no producer flag, no waiting, no products.
 func TestNoBuildEntryKeepsPlainBuildAndShards(t *testing.T) {

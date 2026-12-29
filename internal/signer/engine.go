@@ -472,7 +472,7 @@ func (e *Engine) Start(logger *log.Logger) (io.Closer, error) {
 		return nil, err
 	}
 	if err := e.clearWork(); err != nil {
-		logger.Printf("macserve signer: clear old work directories: %v", err)
+		logger.Printf("signer: clear old work directories: %v", err)
 	}
 	return lock, nil
 }
