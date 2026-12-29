@@ -309,6 +309,80 @@ func TestWriteGitHubRemovesNewKeyWhenConfigReplaceFails(t *testing.T) {
 	}
 }
 
+// What changes between Prepare and the replace is refused with nothing
+// written: neither the key nor a new file beside controller.json stays.
+func TestWriteGitHubRefusesWhatChangedMeanwhile(t *testing.T) {
+	original := loadNewConfig
+	t.Cleanup(func() { loadNewConfig = original })
+	injected := errors.New("injected load failure")
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, f ConfigFile) error
+		want   string
+	}{
+		"approved": {func(t *testing.T, f ConfigFile) error {
+			return os.WriteFile(filepath.Join(filepath.Dir(f.Path), "activation-anchor.json"), []byte("{}"), 0o644)
+		}, "already approved"},
+		"config replaced": {func(t *testing.T, f ConfigFile) error {
+			data, err := os.ReadFile(f.Path)
+			if err != nil {
+				return err
+			}
+			next := filepath.Join(t.TempDir(), "next")
+			return errors.Join(os.WriteFile(next, data, 0o644), os.Rename(next, f.Path))
+		}, "changed while"},
+		"new file does not load": {func(*testing.T, ConfigFile) error { return injected }, "injected load failure"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := installRoot(t)
+			file := controllerFixture(t, target)
+			_, pemBytes := appKey(t)
+			before, _ := os.ReadFile(file.Path)
+			loadNewConfig = func(path string) (controllerconfig.Config, error) {
+				if err := file.checkNoLeftover(); err == nil || !strings.Contains(err.Error(), path) {
+					t.Errorf("an interruption now would leave %s unnoticed: %v", path, err)
+				}
+				if err := tc.change(t, file); err != nil {
+					return controllerconfig.Config{}, err
+				}
+				return original(path)
+			}
+			if err := file.WriteGitHub(enrollment(), target, pemBytes); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+			if exists, err := target.KeyInstalled(); exists || err != nil {
+				t.Fatalf("key left behind: %v %v", exists, err)
+			}
+			if err := file.checkNoLeftover(); err != nil {
+				t.Fatal(err)
+			}
+			if after, _ := os.ReadFile(file.Path); !bytes.Equal(before, after) {
+				t.Fatal("controller.json changed")
+			}
+		})
+	}
+}
+
+func TestCheckRefusesAnUntrustedConfig(t *testing.T) {
+	for name, spoil := range map[string]func(f ConfigFile) error{
+		"writable directory": func(f ConfigFile) error { return os.Chmod(filepath.Dir(f.Path), 0o775) },
+		"second link":        func(f ConfigFile) error { return os.Link(f.Path, f.Path+".link") },
+		"writable file":      func(f ConfigFile) error { return os.Chmod(f.Path, 0o664) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := controllerFixture(t, installRoot(t))
+			if _, err := file.Check(); err != nil {
+				t.Fatal(err)
+			}
+			if err := spoil(file); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.Check(); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
 // Once controller.json is replaced the App is connected: a failed directory
 // sync says so, and keeps the key and the new file.
 func TestWriteGitHubKeepsTheConnectionWhenTheDirectorySyncFails(t *testing.T) {
@@ -460,6 +534,9 @@ func TestPrepareRefusals(t *testing.T) {
 			env := strings.Replace(fixtureEnv, "KEYHOLDER_UID=411", "KEYHOLDER_UID=413", 1)
 			_ = os.WriteFile(filepath.Join(k.Root, "config", "deploy.env"), []byte(env), 0o644)
 		}, "keyholder section"},
+		"leftover new file": {func(h *Host, k KeyTarget) {
+			_ = os.WriteFile(filepath.Join(k.Root, "config", ".controller.json.0011223344556677"), []byte("{}"), 0o644)
+		}, "config/.controller.json.0011223344556677, which nothing uses"},
 		"existing key": {func(h *Host, k KeyTarget) {
 			_ = os.WriteFile(k.Path(), []byte("old"), 0o600)
 		}, "/var/keyholder/secrets/github-app.pem, delete the GitHub App that run created"},
