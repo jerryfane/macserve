@@ -58,34 +58,42 @@ func fixture(t *testing.T) (Environment, map[string][]byte) {
 	}
 	return e, assets
 }
+
+// wantRefusal requires the refusal under test, not one from an earlier check.
+func wantRefusal(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("refusal %v, want %q", err, want)
+	}
+}
+
 func TestEnvironmentRejectsAmbiguousAndExecutableData(t *testing.T) {
-	for name, pair := range map[string][2]string{
-		"shell expansion":   {"buildcontroller", "$(touch /tmp/injected)"},
-		"xml injection":     {"buildcontroller", "owner</string>"},
-		"duplicate key":     {"PORT=9443", "PORT=9443\nPORT=9443"},
-		"unknown key":       {"PORT=9443", "PORT=9443\nPATH=/bin"},
-		"uid alias":         {"CONTROLLER_UID=610", "CONTROLLER_UID=0610"},
-		"uid collision":     {"JOB_UID=611", "JOB_UID=610"},
-		"gid collision":     {"JOB_GID=611", "JOB_GID=610"},
-		"account collision": {"JOB_USER=buildjob", "JOB_USER=buildcontroller"},
-		"address alias":     {"TAILNET_IP=100.64.0.10", "TAILNET_IP=::ffff:100.64.0.10"},
-		"public listener":   {"TAILNET_IP=100.64.0.10", "TAILNET_IP=192.0.2.10"},
-		"unprotected API":   {"PROTECTED_PORTS=22,9443", "PROTECTED_PORTS=22"},
-		"missing host":      {"HOST_ADDRESSES=127.0.0.1,::1,100.64.0.10,192.0.2.10", "HOST_ADDRESSES=127.0.0.1"},
-		"repo alias":        {"example-org/example-app:12345", "Example-Org/example-app:12345"},
-		"repo ID collision": {"example-org/example-app:12345", "example-org/example-app:12345,example-org/another-app:12345"},
-		"imprecise repo ID": {"example-org/example-app:12345", "example-org/example-app:9007199254740992"},
-		"stale path marker": {"/Applications/Xcode.app/Contents/Developer", "/{{.DeveloperDir}}"},
+	const entry, pin = "invalid, duplicate or unknown environment entry", "invalid, aliased or repeated repository pin"
+	for name, c := range map[string][3]string{
+		"shell expansion":   {"buildcontroller", "$(touch /tmp/injected)", entry},
+		"xml injection":     {"buildcontroller", "owner</string>", entry},
+		"duplicate key":     {"PORT=9443", "PORT=9443\nPORT=9443", entry},
+		"unknown key":       {"PORT=9443", "PORT=9443\nPATH=/bin", entry},
+		"uid alias":         {"CONTROLLER_UID=610", "CONTROLLER_UID=0610", "invalid CONTROLLER_UID"},
+		"uid collision":     {"JOB_UID=611", "JOB_UID=610", "identity IDs conflict"},
+		"gid collision":     {"JOB_GID=611", "JOB_GID=610", "identity IDs conflict"},
+		"account collision": {"JOB_USER=buildjob", "JOB_USER=buildcontroller", "identity names must differ"},
+		"address alias":     {"TAILNET_IP=100.64.0.10", "TAILNET_IP=::ffff:100.64.0.10", "TAILNET_IP must be"},
+		"public listener":   {"TAILNET_IP=100.64.0.10", "TAILNET_IP=192.0.2.10", "TAILNET_IP must be"},
+		"unprotected API":   {"PROTECTED_PORTS=22,9443", "PROTECTED_PORTS=22", "PROTECTED_PORTS must include PORT"},
+		"missing host":      {"HOST_ADDRESSES=127.0.0.1,::1,100.64.0.10,192.0.2.10", "HOST_ADDRESSES=127.0.0.1", "HOST_ADDRESSES must include TAILNET_IP"},
+		"repo alias":        {"example-org/example-app:12345", "Example-Org/example-app:12345", pin},
+		"repo ID collision": {"example-org/example-app:12345", "example-org/example-app:12345,example-org/another-app:12345", pin},
+		"imprecise repo ID": {"example-org/example-app:12345", "example-org/example-app:9007199254740992", pin},
+		"stale path marker": {"/Applications/Xcode.app/Contents/Developer", "/{{.DeveloperDir}}", entry},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := ParseEnvironment([]byte(strings.Replace(reviewedEnvironment, pair[0], pair[1], 1))); err == nil {
-				t.Fatal("accepted ambiguous or executable reviewed data")
-			}
+			_, err := ParseEnvironment([]byte(strings.Replace(reviewedEnvironment, c[0], c[1], 1)))
+			wantRefusal(t, err, c[2])
 		})
 	}
-	if _, err := ParseEnvironment(bytes.Repeat([]byte("#"), MaxEnvironment+1)); err == nil {
-		t.Fatal("accepted oversized input")
-	}
+	_, err := ParseEnvironment(bytes.Repeat([]byte("#"), MaxEnvironment+1))
+	wantRefusal(t, err, "environment must be bounded")
 	path := filepath.Join(t.TempDir(), "env")
 	if err := os.WriteFile(path, []byte(reviewedEnvironment), 0600); err != nil {
 		t.Fatal(err)
@@ -97,9 +105,8 @@ func TestEnvironmentRejectsAmbiguousAndExecutableData(t *testing.T) {
 	if err := os.Symlink(path, alias); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadEnvironment(alias); err == nil {
-		t.Fatal("accepted symlink environment")
-	}
+	_, err = LoadEnvironment(alias)
+	wantRefusal(t, err, "nonsymlink regular file")
 }
 
 func TestEnvironmentJobRealName(t *testing.T) {
@@ -232,9 +239,8 @@ func TestRenderRejectsStaleMarkersAndActivation(t *testing.T) {
 	}
 	name := "launchd/org.macserve.controller.plist.tmpl"
 	assets[name] = bytes.Replace(assets[name], []byte("<key>Disabled</key><true/>"), []byte("<key>Disabled</key><false/>"), 1)
-	if _, err := renderAssets(e, assets); err == nil {
-		t.Fatal("accepted enabled launchd template")
-	}
+	_, err = renderAssets(e, assets)
+	wantRefusal(t, err, "launchd must remain disabled")
 }
 
 func TestDisabledPlistRejectsNestedKeyMarkup(t *testing.T) {
@@ -395,19 +401,13 @@ func TestBinaryDigestAndCollisionFailClosed(t *testing.T) {
 	if !bytes.Equal(data, staged.Bytes()) {
 		t.Fatal("staged digest did not cover copied bytes")
 	}
-	if err := verifyBinary(path, strings.Repeat("0", 64), nil); err == nil {
-		t.Fatal("wrong digest accepted")
-	}
-	if err := requireAbsent([]string{path}); err == nil {
-		t.Fatal("existing deployment target accepted")
-	}
+	wantRefusal(t, verifyBinary(path, strings.Repeat("0", 64), nil), "binary SHA-256 mismatch")
+	wantRefusal(t, requireAbsent([]string{path}), "existing deployment target")
 	link := filepath.Join(root, "dangling")
 	if err := os.Symlink(filepath.Join(root, "missing"), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := requireAbsent([]string{link}); err == nil {
-		t.Fatal("dangling target accepted")
-	}
+	wantRefusal(t, requireAbsent([]string{link}), "existing deployment target")
 }
 func TestPlanDoesNotPersistCredentialsOrMutateInputs(t *testing.T) {
 	root := t.TempDir()
@@ -458,14 +458,15 @@ func TestPlanDoesNotPersistCredentialsOrMutateInputs(t *testing.T) {
 		t.Fatal("plan persisted deployment state")
 	}
 	if runtime.GOOS != "darwin" || os.Getuid() != 0 || os.Geteuid() != 0 {
-		if err := Install(Options{Apply: true}, &output, &output); err == nil {
-			t.Fatal("native gate bypassed")
-		}
+		wantRefusal(t, Install(Options{Apply: true}, &output, &output), "--apply requires Darwin and real/effective root")
 	}
 }
 func TestBootstrapWrongDigestNeverExecutesBinary(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/shasum"); err != nil {
 		t.Skip("bootstrap requires shasum")
+	}
+	if runtime.GOOS != "darwin" && os.Geteuid() == 0 {
+		t.Skip("install.sh refuses root off Darwin before it reads the binary")
 	}
 	root := t.TempDir()
 	binary := filepath.Join(root, "untrusted")
@@ -479,9 +480,9 @@ func TestBootstrapWrongDigestNeverExecutesBinary(t *testing.T) {
 	}
 	cmd := exec.Command("/bin/bash", script, "--env", filepath.Join(root, "unused.env"), "--binary", binary, "--sha256", strings.Repeat("0", 64), "--controller-binary", binary, "--controller-sha256", strings.Repeat("0", 64))
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "TMPDIR=" + root}
-	_, err = cmd.CombinedOutput()
-	if err == nil {
-		t.Fatal("wrong digest bootstrap succeeded")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "macserve SHA-256 mismatch; binary not executed") {
+		t.Fatalf("wrong digest bootstrap: %v: %s", err, out)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 		t.Fatal("unverified binary executed")
