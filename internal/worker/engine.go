@@ -37,12 +37,12 @@ var (
 	// job-account process or an unverified job cleanup must first be judged
 	// by the full job-account quiesce, which runs only when no job runs.
 	ErrDrain = errors.New("worker draining: job-account cleanup must be verified when no job runs")
-	// ErrRelaunchRefusal is a job refused before it ran because its lane
-	// admission drained the worker for an audited GUI process's relaunch it
-	// could not verify beside running jobs (errRelaunchUnverified,
+	// ErrRelaunchRefusal is a job refused before it ran because its
+	// admission could not verify an audited GUI process's relaunch, beside
+	// running jobs or alone (errRelaunchUnverified,
 	// inconclusive, never contamination): the service, not the job, caused
 	// the refusal, and the client reports it as one (#206).
-	ErrRelaunchRefusal = errors.New("job refused before it ran; the worker drains until the idle check")
+	ErrRelaunchRefusal = errors.New("job refused before it ran; no job starts until the idle check")
 	// ErrDrainRefusal is a job refused before it started because the
 	// worker drains (another job's cleanup is unverified, or an
 	// unattributed process remains) until its idle check: nothing of the

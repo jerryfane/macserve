@@ -142,7 +142,7 @@ func (s *processScope) auditReset(ctx context.Context, anchors, paths map[int]st
 				return result, fmt.Errorf("audited GUI anchor PID %d (%s) cannot be inspected: %w", pid, paths[pid], err)
 			}
 			if facts.start != start || !facts.platform || facts.executable != paths[pid] {
-				return result, fmt.Errorf("audited GUI anchor PID %d (%s) now runs %s: audit the job GUI session again", pid, paths[pid], facts.executable)
+				return result, fmt.Errorf("audited GUI anchor PID %d (%s) changed during reset (start %s, platform binary %t, executable %s): audit the job GUI session again", pid, paths[pid], facts.start, facts.platform, facts.executable)
 			}
 		}
 		result = s.published(c, live, paths)

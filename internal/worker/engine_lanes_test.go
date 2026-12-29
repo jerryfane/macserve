@@ -995,6 +995,33 @@ func TestLaneAdmissionRelaunchUnverifiedRefusesJobAndDrains(t *testing.T) {
 	}
 }
 
+// A job that starts alone, such as the first one after a worker restart, is
+// refused the same way: an unverified relaunch says nothing against it, so
+// the service is not quarantined (#147). Contamination still fails it.
+func TestSoloAdmissionRelaunchUnverifiedRefusesOnlyTheJob(t *testing.T) {
+	contaminated := (&processScope{}).contaminated("processes outside audited GUI baseline", processCensus{residual: []processSample{{pid: 900, start: "1:0"}}})
+	runner := &sequenceAdmission{failures: []error{errRelaunchUnverified}}
+	engine := engineFixture(t, runner)
+	source, data := sourceFixture(t)
+	run := func(id string) (Result, error) {
+		return engine.Execute(context.Background(), fixtureLaneJob(t, id, model.Build), source, bytes.NewReader(data), nil, nil)
+	}
+	result, err := run("job-a")
+	if !errors.Is(err, ErrRelaunchRefusal) || result.State != model.Failed || !result.CleanupOK || result.Concurrency.IdleVerdict != IdleNotRequired || result.FinishedAt.IsZero() || !strings.HasPrefix(result.Reason, "admission: ") {
+		t.Fatalf("unverified relaunch at admission: %+v %v", result, err)
+	}
+	if _, err := engine.root.Lstat(quarantineRecord); err == nil {
+		t.Fatal("an unverified relaunch quarantined the worker")
+	}
+	if next, err := run("job-b"); err != nil || next.State != model.Succeeded || !next.CleanupOK {
+		t.Fatalf("next job: %+v %v", next, err)
+	}
+	runner.failures = []error{contaminated}
+	if last, err := run("job-c"); !errors.Is(err, ErrContamination) || errors.Is(err, ErrRelaunchRefusal) || last.CleanupOK {
+		t.Fatalf("contamination at admission: %+v %v", last, err)
+	}
+}
+
 // Contamination at lane admission keeps failing the job as before: it is
 // not a refusal (cleanup not confirmed), and the engine drains.
 func TestLaneAdmissionContaminationStillFailsJob(t *testing.T) {
