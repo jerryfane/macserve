@@ -381,8 +381,8 @@ func (f *ownerFixture) job(t *testing.T, id string) model.Job {
 // An owner policy builds only same-repository PRs by a listed author into an
 // allowed base of a repository its owner account's installation lists, with
 // the first template the head's .macserve.json admits. Other authors, forks,
-// other bases, other owners and heads without an admitting .macserve.json get
-// no run and no check.
+// other bases, other owners and heads without an admitting .macserve.json
+// (missing, or script-only) get no run and no check.
 func TestOwnerPolicyAdmitsOnlyListedAuthorsSameRepositoryPullsIntoMain(t *testing.T) {
 	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
 	if err != nil {
@@ -398,6 +398,8 @@ func TestOwnerPolicyAdmitsOnlyListedAuthorsSameRepositoryPullsIntoMain(t *testin
 	f.pull(app, githubapi.PullRequest{Number: 4, HeadSHA: headSHA('4'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "develop"}, nativeConfig)
 	f.pull(app, githubapi.PullRequest{Number: 5, HeadSHA: headSHA('5'), HeadRepositoryID: 501, AuthorID: ownerBot, BaseRef: "main"}, flutterConfig)
 	f.pull(app, githubapi.PullRequest{Number: 6, HeadSHA: headSHA('6'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"}, "")
+	f.pull(app, githubapi.PullRequest{Number: 7, HeadSHA: headSHA('9'), HeadRepositoryID: 501, AuthorID: ownerAuthor, BaseRef: "main"},
+		`{"version":1,"work_dir":".","script":{"shards":{"check":{"run":"check.sh","prebuild":false}}}}`)
 	f.pull(other, githubapi.PullRequest{Number: 1, HeadSHA: headSHA('7'), HeadRepositoryID: 601, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
 	f.pull("jerryfane/tool", githubapi.PullRequest{Number: 1, HeadSHA: headSHA('8'), HeadRepositoryID: 701, AuthorID: ownerAuthor, BaseRef: "main"}, nativeConfig)
 	f.poll(t)
