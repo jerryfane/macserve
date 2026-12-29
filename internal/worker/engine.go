@@ -658,6 +658,32 @@ func (e *Engine) ArtifactPath(jobID, artifactID string) (string, error) {
 	return "", os.ErrNotExist
 }
 
+// RemoveOrphanExports removes every job export. The caller has delivered all
+// saved completions, so what is left belongs to jobs whose worker ended before
+// it saved one.
+func (e *Engine) RemoveOrphanExports() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return ErrClosed
+	}
+	if len(e.running) != 0 {
+		return ErrBusy
+	}
+	dir, err := e.exports.Open(".")
+	if err != nil {
+		return err
+	}
+	names, err := dir.Readdirnames(-1)
+	failures := []error{err, dir.Close()}
+	for _, name := range names {
+		if identifier.MatchString(name) {
+			failures = append(failures, e.exports.RemoveAll(name))
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (e *Engine) RemoveExport(jobID string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
