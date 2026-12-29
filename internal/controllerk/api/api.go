@@ -36,9 +36,9 @@ type Options struct {
 	Artifact        func(context.Context, string, string) (*os.File, evidence.Artifact, error)
 	Receipt         func(context.Context, string) (json.RawMessage, error)
 	ReceiptManifest func(context.Context, string, string) (json.RawMessage, error)
-	// BranchHeads is the controller's GitHub App; nil refuses ios_archive
-	// admission.
-	BranchHeads BranchHeads
+	// GitHub is the controller's GitHub App; nil refuses ios_archive
+	// admission and leaves a template job's .macserve.json to the worker.
+	GitHub GitHub
 	// Sign starts or returns a succeeded ios_archive job's signing
 	// (controller.Sign); nil refuses signing. SignerKey is the signer
 	// receipt key it publishes in capabilities.
@@ -75,10 +75,11 @@ type SignerKey struct {
 }
 type handler struct{ Options }
 
-// BranchHeads resolves a repository's default-branch head through the
-// controller's GitHub App.
-type BranchHeads interface {
+// GitHub reads what admission needs of a repository through the controller's
+// GitHub App: its default-branch head, and a root file at a commit.
+type GitHub interface {
 	DefaultBranchHead(ctx context.Context, repo string) (githubapi.BranchHead, error)
+	RegularFile(ctx context.Context, repo, sha, name string, max int) (data []byte, found bool, err error)
 }
 
 var ErrForbidden = errors.New("scope or repository denied")
@@ -101,6 +102,52 @@ func (e *HeadMismatchError) Error() string {
 	return "ios_archive sha " + e.SHA + " is not the " + e.Branch + " default-branch head " + e.Head
 }
 
+// RepoConfigError refuses a template request that the .macserve.json of its
+// commit cannot serve: the file is missing or invalid, or lacks the shard.
+type RepoConfigError struct {
+	SHA, Problem string
+}
+
+func (e *RepoConfigError) Error() string {
+	return profiles.RepoConfigFile + " at commit " + e.SHA + ": " + e.Problem
+}
+
+const (
+	// repoConfigTimeout bounds the .macserve.json read of one submission.
+	repoConfigTimeout = 10 * time.Second
+	// maxRepoConfigProblem bounds the part of a refusal the file determines.
+	maxRepoConfigProblem = 1024
+)
+
+// checkRepoConfig refuses a template job whose commit's .macserve.json derives
+// no recipe for it, as the worker would after the job has waited its turn. The
+// worker still decides: when the file cannot be read now, the job is admitted.
+func checkRepoConfig(ctx context.Context, github GitHub, admission model.Admission) error {
+	if github == nil || admission.Profile.Template == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, repoConfigTimeout)
+	defer cancel()
+	data, found, err := github.RegularFile(ctx, admission.Request.Repo, admission.Request.SHA, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
+	if err != nil && !errors.Is(err, githubapi.ErrUnusableFile) {
+		return nil
+	}
+	if err == nil && !found {
+		return &RepoConfigError{SHA: admission.Request.SHA, Problem: "no such file or commit"}
+	}
+	if err == nil {
+		var config model.RepoConfig
+		if config, err = profiles.ParseRepoConfig(data); err == nil {
+			_, err = profiles.Derive(admission.Profile, config)
+		}
+	}
+	if err != nil {
+		problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
+		return &RepoConfigError{SHA: admission.Request.SHA, Problem: store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxRepoConfigProblem)}
+	}
+	return nil
+}
+
 func New(o Options) (http.Handler, error) {
 	if o.Store == nil || o.Profiles == nil || o.Status == nil || o.Artifact == nil || o.Receipt == nil {
 		return nil, errors.New("API dependencies are required")
@@ -117,9 +164,10 @@ func New(o Options) (http.Handler, error) {
 // Submit is shared by HTTP and authenticated coordinator integrations. Replays
 // normalize defaults using the admitted snapshot, never today's profile registry.
 // An ios_archive job also needs the release:archive scope, and is admitted
-// only at its repository's default-branch head as heads resolves it now; a
-// replay keeps its first admission's provenance.
-func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, heads BranchHeads, principal controllerconfig.Principal, key string, request model.Request, now time.Time) (model.Job, bool, error) {
+// only at its repository's default-branch head as github resolves it now; a
+// replay keeps its first admission's provenance. A template job is refused
+// when its commit's .macserve.json cannot serve it (checkRepoConfig).
+func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, github GitHub, principal controllerconfig.Principal, key string, request model.Request, now time.Time) (model.Job, bool, error) {
 	if !principal.HasScope("jobs:submit") || !principal.AllowsRepository(request.Repo) || request.Kind == model.IOSArchive && !principal.HasScope("release:archive") {
 		return model.Job{}, false, ErrForbidden
 	}
@@ -135,10 +183,10 @@ func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, h
 		return model.Job{}, false, err
 	}
 	if admission.Request.Kind == model.IOSArchive {
-		if heads == nil {
+		if github == nil {
 			return model.Job{}, false, ErrNoGitHubApp
 		}
-		head, err := heads.DefaultBranchHead(ctx, admission.Request.Repo)
+		head, err := github.DefaultBranchHead(ctx, admission.Request.Repo)
 		if err != nil {
 			return model.Job{}, false, fmt.Errorf("%w: %w", errHeadUnavailable, err)
 		}
@@ -146,6 +194,9 @@ func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, h
 			return model.Job{}, false, &HeadMismatchError{SHA: admission.Request.SHA, Branch: head.Branch, Head: head.SHA}
 		}
 		admission.ReleaseProvenance = &model.ReleaseProvenance{RepositoryID: head.RepositoryID, DefaultBranch: head.Branch, HeadSHA: head.SHA, ResolvedAt: now.UTC(), Source: model.ProvenanceGitHubApp}
+	}
+	if err := checkRepoConfig(ctx, github, admission); err != nil {
+		return model.Job{}, false, err
 	}
 	return db.Enqueue(ctx, principal.ID, key, admission, now)
 }
@@ -304,6 +355,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code, message = 409, "pause_precondition_failed", "if_generation does not match the current service generation; nothing changed. Re-read the state and decide again"
 	case errors.As(err, new(*HeadMismatchError)):
 		status, code, message = 409, "not_default_branch_head", err.Error()
+	case errors.As(err, new(*RepoConfigError)):
+		status, code, message = 422, "repo_config_mismatch", err.Error()
 	case errors.Is(err, errHeadUnavailable):
 		status, code, message, retry = 503, "unavailable", "GitHub default-branch head could not be resolved", true
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, os.ErrNotExist):

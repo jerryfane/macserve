@@ -9,6 +9,7 @@ import (
 
 	"github.com/jerryfane/macserve/internal/controllerconfig"
 	"github.com/jerryfane/macserve/internal/controllerk/store"
+	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 )
@@ -136,6 +137,80 @@ func TestSubmitJobWithOnly(t *testing.T) {
 	}
 	if w := perform(h, "GET", "/v1/capabilities", token, "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"job_only"`) {
 		t.Fatalf("capabilities: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// #269: a template job its commit's .macserve.json cannot serve is refused at
+// submission, naming the shards that exist; a file that cannot be read now
+// leaves the check to the worker, and a replay reads nothing.
+func TestSubmitChecksRepoConfig(t *testing.T) {
+	f := setup(t)
+	template := model.Template{ID: "org-ios-sim-uitest-v1", Version: 1, Kind: model.SimulatorUITest, Owners: []string{"themartianapp"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Example.app/Contents/Developer",
+		Simulators: []model.Simulator{{Runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", RuntimeBuild: "24A434", DeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"}}}
+	registry, err := profiles.New(nil, []model.Template{template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("1", 64)
+	if err := f.db.ReplacePrincipals(context.Background(), []controllerconfig.Principal{f.owner, principal(token, "org", "themartianapp/*", "jobs:submit", "jobs:read")}); err != nil {
+		t.Fatal(err)
+	}
+	const config = `{"version":1,"work_dir":".","project":"Herdr.xcodeproj","scheme":"Herdr","ui_test":{"shards":{"smoke":["HerdrUITests/SmokeTests"],"ipad":["HerdrUITests/IPadTests"]}}}`
+	sha := strings.Repeat("a", 40)
+	var reads []string
+	github := &fakeHeads{}
+	f.options.Profiles, f.options.GitHub = registry, github
+	h, err := New(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit := func(key, extra string) (int, string) {
+		w := perform(h, "POST", "/v1/jobs", token, key, `{"repo":"themartianapp/herdrup","sha":"`+sha+`","kind":"simulator_ui_test","profile":"`+template.ID+`","xcode":{"version":"27.0","build":"27A100"},`+extra+`}`)
+		return w.Code, w.Body.String()
+	}
+	for name, test := range map[string]struct {
+		file  string
+		found bool
+		err   error
+		extra string
+		code  int
+		want  string
+	}{
+		"served":         {config, true, nil, `"shard":"ipad"`, 202, ""},
+		"unknown shard":  {config, true, nil, `"shard":"settings-stack"`, 422, `has no shard \"settings-stack\" (it has: ipad, smoke)`},
+		"unknown target": {config, true, nil, `"shard":"ipad","only":["OtherTests/A"]`, 422, "OtherTests"},
+		"missing":        {"", false, nil, `"shard":"ipad"`, 422, "no such file or commit"},
+		"invalid":        {`{"version":1,"bogus":true}`, true, nil, `"shard":"ipad"`, 422, "bogus"},
+		"not a file":     {"", false, githubapi.ErrUnusableFile, `"shard":"ipad"`, 422, "not a usable file"},
+		"unreadable":     {"", false, errors.New("secret upstream detail"), `"shard":"settings-stack"`, 202, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reads = nil
+			github.file = func(repo, sha, name string) ([]byte, bool, error) {
+				reads = append(reads, repo+"@"+sha+":"+name)
+				return []byte(test.file), test.found, test.err
+			}
+			key := strings.ReplaceAll(name, " ", "-")
+			code, body := submit(key, test.extra)
+			if code != test.code || !strings.Contains(body, test.want) || strings.Contains(body, "secret") {
+				t.Fatalf("submit: %d %s", code, body)
+			}
+			if len(reads) != 1 || reads[0] != "themartianapp/herdrup@"+sha+":.macserve.json" {
+				t.Fatalf("reads = %q", reads)
+			}
+			if code == 422 {
+				if !strings.Contains(body, `"repo_config_mismatch"`) || !strings.Contains(body, sha) {
+					t.Fatalf("refusal: %s", body)
+				}
+				if _, err := f.db.Lookup(context.Background(), "org", key); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("refused job stored: %v", err)
+				}
+				return
+			}
+			if code, body := submit(key, test.extra); code != 200 || len(reads) != 1 {
+				t.Fatalf("replay: %d %s, reads %q", code, body, reads)
+			}
+		})
 	}
 }
 

@@ -66,6 +66,15 @@ func repoConfigError(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrRepoConfig}, args...)...)
 }
 
+// noShard says that a section (key) has no such shard, and which it has.
+func noShard(key, shard string, names []string) error {
+	has := "none"
+	if len(names) > 0 {
+		has = strings.Join(names, ", ")
+	}
+	return repoConfigError("%s.shards has no shard %q (it has: %s)", key, shard, has)
+}
+
 // ParseRepoConfig decodes RepoConfigFile bytes: one JSON object with exactly
 // spelled, unique, non-null known keys and no trailing data, at most
 // MaxRepoConfigBytes long.
@@ -468,12 +477,13 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		if !shardPattern.MatchString(snapshot.Shard) || snapshot.Simulator == nil {
 			return model.Profile{}, fmt.Errorf("%w: test template snapshot lacks its shard or simulator", ErrInvalid)
 		}
-		var selectors []string
+		var shards map[string][]string
 		if section != nil {
-			selectors = section.Shards[snapshot.Shard]
+			shards = section.Shards
 		}
+		selectors := shards[snapshot.Shard]
 		if len(selectors) == 0 {
-			return model.Profile{}, repoConfigError("%s.shards has no shard %q", key, snapshot.Shard)
+			return model.Profile{}, noShard(key, snapshot.Shard, slices.Sorted(maps.Keys(shards)))
 		}
 		if snapshot.Only != nil {
 			if err := checkOnlyTargets(key, section, snapshot.Only); err != nil {
@@ -502,12 +512,13 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		if !shardPattern.MatchString(snapshot.Shard) || snapshot.Simulator == nil {
 			return model.Profile{}, fmt.Errorf("%w: script template snapshot lacks its shard or simulator", ErrInvalid)
 		}
-		var script model.ScriptShard
+		var shards map[string]model.ScriptShard
 		if c.Script != nil {
-			script = c.Script.Shards[snapshot.Shard]
+			shards = c.Script.Shards
 		}
+		script := shards[snapshot.Shard]
 		if script.Run == "" {
-			return model.Profile{}, repoConfigError("script.shards has no shard %q", snapshot.Shard)
+			return model.Profile{}, noShard("script", snapshot.Shard, slices.Sorted(maps.Keys(shards)))
 		}
 		if prebuilds(script) {
 			p.Prepare = append(p.Prepare, xcodebuild("-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "build"))
