@@ -622,7 +622,8 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 	begun := time.Now()
 	window, running := tracker.quiesce(jobID, begun)
 	e := newEscalation(begun, s.grace)
-	signalled := map[processInstance]bool{}
+	// identified holds the crash agents kernel facts have named so far.
+	identified := map[processInstance]bool{}
 	empty := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -637,16 +638,20 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 		mine, labelled, _ := tracker.classify(samples, jobID)
 		exiting := false
 		if running {
-			var agents []processSample
-			if agents, exiting, err = r.crashResidue(ctx, samples, labelled, []crashWindow{window}); err != nil {
+			agents, leaving, err := r.crashResidue(ctx, samples, labelled, []crashWindow{window})
+			if err != nil {
 				return errors.Join(ErrCleanup, err)
+			}
+			for _, p := range slices.Concat(agents, leaving) {
+				identified[processInstance{p.pid, p.start}] = true
 			}
 			mine = append(mine, agents...)
 			// An exiting process without kernel facts may be a crash agent.
-			// One this quiesce signalled is; any other is waited for only
-			// until the settle bound, as it may not be the job's (#439).
-			exiting = exiting || slices.ContainsFunc(r.unreadableExiting(samples, labelled, []crashWindow{window}), func(p processSample) bool {
-				return signalled[processInstance{p.pid, p.start}] || !e.settled(sampled)
+			// One this quiesce identified before is (#444); any other is
+			// waited for only until the settle bound, as it may not be the
+			// job's (#439).
+			exiting = len(leaving) != 0 || slices.ContainsFunc(r.unreadableExiting(samples, labelled, []crashWindow{window}), func(p processSample) bool {
+				return identified[processInstance{p.pid, p.start}] || !e.settled(sampled)
 			})
 		}
 		if len(mine) == 0 {
@@ -672,7 +677,6 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 				if err := e.send(ctx, s.signal, p); err != nil {
 					return errors.Join(ErrCleanup, err)
 				}
-				signalled[processInstance{p.pid, p.start}] = true
 			}
 		}
 		timer := time.NewTimer(s.interval)
@@ -708,18 +712,22 @@ func (r *nativeRunner) unattributedCensus(ctx context.Context, samples []process
 // launchd relaunch of an audited process, a tolerated Apple-defined or
 // developer-tool launch, or a process that vanished before verification is
 // never a crash agent, whatever its executable. The census runs only when a
-// sample holds a candidate. exiting reports that a candidate vanished before
-// its verification (processCensus.vanished): it may still be listed, exiting.
-func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample, labelled map[processInstance]bool, windows []crashWindow) (agents []processSample, exiting bool, err error) {
+// sample holds a candidate. exiting are the candidates that vanished before
+// their verification (processCensus.vanished): they may still be listed.
+func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample, labelled map[processInstance]bool, windows []crashWindow) (agents, exiting []processSample, err error) {
 	candidates := r.crashAgents(samples, labelled, windows)
 	if len(candidates) == 0 {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	c, labelled, err := r.unattributedCensus(ctx, samples)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	exiting = slices.ContainsFunc(c.vanished, func(p processSample) bool { return slices.Contains(candidates, p) })
+	for _, p := range c.vanished {
+		if slices.Contains(candidates, p) {
+			exiting = append(exiting, p)
+		}
+	}
 	return r.crashAgents(c.residual, labelled, windows), exiting, nil
 }
 
