@@ -42,10 +42,15 @@ func (p *Poller) wait(ctx context.Context, delay time.Duration) error {
 // repository (#328). It is the repository's ordinary poll: the same rules
 // admit, skip or hold back the runs, and free queue slots go out in the same
 // order. One poll per waiting run and build job; a run that still waits after
-// it is left to the next cycle. Only repository-form policies have such runs.
+// it is left to the next cycle. A poll GitHub refuses with a rate limit does
+// not count: it is made again once the limit has passed. Only repository-form
+// policies have such runs.
 // The caller holds mu.
 func (p *Poller) handoff(ctx context.Context, observed map[string]bool) error {
 	p.handedOffAt = p.options.Now()
+	if p.handedOffAt.Before(p.handoffAfter) {
+		return nil
+	}
 	waiting, err := p.options.Store.GitHubHandoffs(ctx)
 	if err != nil {
 		return err
@@ -66,6 +71,17 @@ func (p *Poller) handoff(ctx context.Context, observed map[string]bool) error {
 		}
 		if err := p.pollRepository(ctx, policy, observed); err != nil {
 			failures = append(failures, inRepository(policy.Repository, err)...)
+			if limit := longestLimit(leaves(err)); limit != nil {
+				p.handoffAfter = p.options.Now().Add(limit.RetryAfter)
+				break
+			}
+		}
+		delete(due, policy.RepositoryID)
+	}
+	// What is still due was not polled.
+	for _, run := range waiting {
+		if due[run.RepositoryID] {
+			delete(p.handedOff, run.Key)
 		}
 	}
 	return errors.Join(failures...)

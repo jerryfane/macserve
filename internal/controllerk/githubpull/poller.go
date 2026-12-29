@@ -83,9 +83,11 @@ type Poller struct {
 	// When the first Poll began (see publish).
 	started time.Time
 	// When handoff last looked, and the build job (by run key) of each run it
-	// found waiting then.
-	handedOffAt time.Time
-	handedOff   map[string]string
+	// found waiting then. After a rate limit it does not look again before
+	// handoffAfter.
+	handedOffAt  time.Time
+	handedOff    map[string]string
+	handoffAfter time.Time
 
 	statusMu sync.Mutex // never held during a poll
 	status   PollStatus
@@ -450,8 +452,7 @@ func (p *Poller) Poll(ctx context.Context) error {
 // rateLimited reports a GitHub refusal that asks the client to wait; the
 // client then refuses further calls locally until the delay passes.
 func rateLimited(err error) bool {
-	var remote *githubapi.Error
-	return errors.As(err, &remote) && remote.RetryAfter > 0
+	return longestLimit(leaves(err)) != nil
 }
 
 // pollOwners lists each owner-form policy owner's installation repositories
@@ -525,7 +526,7 @@ func (p *Poller) pollOwners(ctx context.Context, observed map[string]bool) []err
 		if p.options.Now().Sub(p.handedOffAt) >= handoffInterval {
 			if err := p.handoff(ctx, observed); err != nil {
 				failures = append(failures, leaves(err)...)
-				if longestLimit(leaves(err)) != nil {
+				if rateLimited(err) {
 					return failures
 				}
 			}

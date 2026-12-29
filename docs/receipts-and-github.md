@@ -465,7 +465,7 @@ The dependency lives in the poller, not the job queue: no consumer job exists un
 
 - Until then a consumer run is recorded **waiting**: no job, the producer's run key in `github_runs.awaits`, and a
   `queued` check titled "Waiting for build `<job>`", which is not evidence. A new producer attempt republishes it.
-- Soon after the producer succeeds the poller polls that repository again, between two other repositories or between
+- Soon after the producer succeeds the poller polls that repository again, between two owner-form repositories or between
   two cycles, and admits each waiting consumer whose entry is admitted at that head. All rules of a poll apply (tiers,
   skip paths, `matrix_skip_drafts`, the order for free queue slots). It does so once per consumer and producer job;
   a consumer that still waits is left to the next cycle. The request's `products` name the producer's job ID, the

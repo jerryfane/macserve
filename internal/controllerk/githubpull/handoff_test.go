@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,59 @@ func TestHandoffDuringACycle(t *testing.T) {
 	for _, name := range shardChecks {
 		if run := f.runsByCheck(t, sha)[name]; run.JobID == "" {
 			t.Fatalf("%s waits for the next cycle: %+v", name, run)
+		}
+	}
+}
+
+// A rate limit met by the handoff ends the cycle, and the build is handed over
+// once the limit has passed (#379).
+func TestHandoffRateLimitedDuringACycle(t *testing.T) {
+	f, err := newOrgFixture(t, matrixTemplates(), buildOncePolicy(), ownerPolicy("jerryfane", ownerAuthor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.remote.install(matrixRepo, matrixRepoID, martianID, "")
+	const repositories = 10
+	name := func(i int) string { return "jerryfane/app-" + strconv.Itoa(i) }
+	for i := range repositories {
+		f.remote.install(name(i), int64(1000+i), ownerAuthor, "jerryfane")
+	}
+	f.remote.listTook = 2 * time.Second
+	sha := headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	var producer string
+	f.remote.onRequest = func(path string) {
+		if path == "/repos/"+name(3)+"/pulls" && producer != "" {
+			f.succeedProducer(t, producer, "products")
+			producer = ""
+			f.remote.mu.Lock()
+			f.remote.listLimit = matrixRepo
+			f.remote.mu.Unlock()
+		}
+	}
+	f.poll(t)
+	producer = f.runsByCheck(t, sha)[buildCheck].JobID
+	err = f.p.Poll(context.Background())
+	if !rateLimited(err) {
+		t.Fatalf("poll = %v, want the handoff's rate limit", err)
+	}
+	// The client refuses calls locally during the limit, so a walk that went on
+	// shows as a failure of the next repository and not as a request.
+	if strings.Contains(err.Error(), "jerryfane/app-") {
+		t.Fatalf("the walk went on after the rate limit: %v", err)
+	}
+	// Until the limit has passed nothing is asked and the build is not given up.
+	f.handoff(t)
+	if run := f.runsByCheck(t, sha)[shardChecks[0]]; run.JobID != "" {
+		t.Fatalf("admitted during the rate limit: %+v", run)
+	}
+	f.remote.mu.Lock()
+	f.remote.now = f.remote.now.Add(2*time.Minute + time.Second)
+	f.remote.mu.Unlock()
+	f.handoff(t)
+	for _, name := range shardChecks {
+		if run := f.runsByCheck(t, sha)[name]; run.JobID == "" {
+			t.Fatalf("%s is not handed over after the rate limit: %+v", name, run)
 		}
 	}
 }

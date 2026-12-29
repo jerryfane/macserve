@@ -61,6 +61,7 @@ type orgGitHub struct {
 	noChecks  string // full name whose check creation is refused with 403
 	loseReply bool   // check creations are stored but answered with 502
 	listFails string // full name whose next pull request list fails with 502
+	listLimit string // full name whose next pull request list is refused for two minutes
 	// onRequest, set before the first poll, sees each request's path before it
 	// is served, without mu held.
 	onRequest func(path string)
@@ -130,6 +131,12 @@ func (g *orgGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case rest == "pulls":
 		g.lists[name]++
 		g.now = g.now.Add(g.listTook)
+		if g.listLimit == name {
+			g.listLimit = ""
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if g.listFails == name {
 			g.listFails = ""
 			w.WriteHeader(http.StatusBadGateway)
