@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -462,6 +463,21 @@ func TestPlanDoesNotPersistCredentialsOrMutateInputs(t *testing.T) {
 		wantRefusal(t, Install(Options{Apply: true}, &output, &output), "--apply requires Darwin and real/effective root")
 	}
 }
+
+// The installer outlives an interrupt that ends its account helper, so that
+// its cleanup and failure report run. Without that, the signal ends this test
+// process.
+func TestInterruptedCommandReturnsToTheInstaller(t *testing.T) {
+	for _, signal := range []string{"INT", "HUP"} {
+		err := runInterruptible(io.Discard, "/bin/sh", "-c", "kill -"+signal+" $PPID; sleep 0.2; exit 7")
+		wantRefusal(t, err, "/bin/sh interrupted")
+		wantRefusal(t, err, "exit status 7")
+	}
+	if err := runInterruptible(io.Discard, "/bin/sh", "-c", "exit 0"); err != nil {
+		t.Fatalf("uninterrupted command: %v", err)
+	}
+}
+
 func TestBootstrapWrongDigestNeverExecutesBinary(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/shasum"); err != nil {
 		t.Skip("bootstrap requires shasum")

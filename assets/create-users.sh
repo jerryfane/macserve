@@ -456,6 +456,9 @@ report_partial_failure() {
     fi
 }
 trap 'report_partial_failure "$?"' EXIT
+# A signal alone leaves $? at 0 in the EXIT trap: no report.
+trap 'exit 130' INT
+trap 'exit 129' HUP
 if [ "$signer_only" = false ] && [ "$keyholder_only" = false ]; then
     create_accounts
     validate_created_accounts
