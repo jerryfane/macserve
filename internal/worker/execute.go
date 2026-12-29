@@ -231,9 +231,11 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 	if !e.siblingManifests(job.ID, names) {
 		return result, ErrRecovery
 	}
+	stage := "admission"
 	if solo {
 		err = e.admission(parent)
 	} else {
+		stage = "lane admission"
 		err = e.laneAdmission(parent)
 	}
 	if cut := inspectionCut(err); cut != nil && parent.Err() == nil {
@@ -250,10 +252,6 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// reason names the service's admission, not the job, as the cause.
 		result.CleanupOK = true
 		result.Concurrency.IdleVerdict = IdleNotRequired
-		stage := "admission"
-		if !solo {
-			stage = "lane admission"
-		}
 		err = fmt.Errorf("%s: %w", stage, cut)
 		log.Printf("worker job %s refused before it ran: %v", job.ID, err)
 		result.Reason = PublicReason(err)
@@ -269,14 +267,11 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// is refused (cleanup_ok, idle verdict not_required) and the
 		// controller returns it to the queue instead of failing it (#206).
 		// Contamination keeps failing the job. A job that starts alone is
-		// refused the same way, without a drain: the client asks for no
-		// lease until an idle Recover passes the admission (#147).
+		// refused the same way, without a drain: a job already waiting for
+		// another lane takes its own full admission, and once no lane runs
+		// the client asks for no lease until an idle Recover passes (#147).
 		result.CleanupOK = true
 		result.Concurrency.IdleVerdict = IdleNotRequired
-		stage := "admission"
-		if !solo {
-			stage = "lane admission"
-		}
 		err = fmt.Errorf("%s: %w: %w", stage, err, ErrRelaunchRefusal)
 		log.Printf("worker job %s refused before it ran: %v", job.ID, err)
 		result.Reason = PublicReason(err)
