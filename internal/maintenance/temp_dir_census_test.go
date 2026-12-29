@@ -111,6 +111,48 @@ func TestInspectCensusFailsClosedWhenJobTempDirUnresolved(t *testing.T) {
 	}
 }
 
+// Every account writes to the shared temp dir: only what the job account owns
+// there is charged, with all it holds, and nothing else is opened or refused.
+func TestCensusCountsOnlyJobEntriesOfSharedTempDir(t *testing.T) {
+	root := censusFixtureDir(t)
+	const jobUID, otherUID = 6202, 501
+	owned := filepath.Join(root, "com.apple.launchd.uDKKWYh0Eu")
+	foreign := filepath.Join(root, "other")
+	for _, dir := range []string{owned, foreign} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		censusFixtureFile(t, filepath.Join(dir, "nested"), 65536)
+	}
+	censusFixtureFile(t, filepath.Join(root, "job-file"), 8192)
+	owners := map[string]uint32{filepath.Base(owned): jobUID, "job-file": jobUID}
+	statat := func(fd int, name string, st *unix.Stat_t, flags int) error {
+		err := unix.Fstatat(fd, name, st, flags)
+		st.Uid = otherUID
+		if uid, ok := owners[name]; ok {
+			st.Uid = uid
+		}
+		if name == filepath.Base(foreign) {
+			st.Dev++ // another account's mount is not the census's business
+		}
+		return err
+	}
+	openat := func(fd int, name string, flags int, mode uint32) (int, error) {
+		if name == filepath.Base(foreign) {
+			t.Error("opened another account's directory")
+		}
+		return unix.Openat(fd, name, flags, mode)
+	}
+	total, _, err := census{base: "/", statat: statat, openat: openat, jobUID: jobUID, shared: root}.account(context.Background(), []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := censusFixtureBytes(t, owned) + censusFixtureBytes(t, filepath.Join(owned, "nested")) + censusFixtureBytes(t, filepath.Join(root, "job-file"))
+	if total != want {
+		t.Fatalf("shared temp dir charged %d bytes, want the job account's %d", total, want)
+	}
+}
+
 // Apple's ibtoold leaves its error pipe in the job account's temp dir
 // (Studio, 2026-12-23: every probe and qualification of v0.1.87 was refused).
 // The census must neither refuse it nor open it, which would block.

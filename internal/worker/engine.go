@@ -320,7 +320,7 @@ func New(options Options) (*Engine, error) {
 	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), recoverTurn: make(chan struct{}, 1), mounts: mounttable.Read, pause: contextPause}
 	if _, native := options.Runner.(*nativeRunner); native {
 		e.tempDirCache = &defaultJobTempDirCache
-		e.sharedTempDir = sharedTempDir
+		e.sharedTempDir = SharedTempDir
 	}
 	if lanes, ok := options.Runner.(laneRunner); ok {
 		// Every lane census first has the running parallel-testing and

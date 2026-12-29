@@ -36,8 +36,11 @@ import (
 // products is the part of total charged beneath the controller's products
 // pool (productsRoot); the service budget leaves it to the pool's own cap
 // (health.LaneAccountedBytes).
+// Of worker.SharedTempDir, where every account writes, only the entries the
+// job account owns are charged, each with all it holds; the others are not
+// opened.
 func accountBytes(ctx context.Context, roots []string, jobHome string, jobUID uint32) (total, products int64, err error) {
-	return census{base: "/", statat: unix.Fstatat, mounts: mounttable.Read, jobHome: jobHome, workspaces: workspaceRoot, jobUID: jobUID, products: productsRoot}.account(ctx, roots)
+	return census{base: "/", statat: unix.Fstatat, mounts: mounttable.Read, jobHome: jobHome, workspaces: workspaceRoot, jobUID: jobUID, products: productsRoot, shared: worker.SharedTempDir}.account(ctx, roots)
 }
 
 // productsRoot is the controller's products pool of test products
@@ -70,6 +73,8 @@ type census struct {
 	// meets it first, so bytes shared with anything outside may count
 	// only as total: never more reported apart than the pool holds.
 	products string
+	// shared, when set, is the root of which only jobUID's entries count.
+	shared string
 }
 
 const (
@@ -182,6 +187,10 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 			}
 			return fail(err)
 		}
+		inShared := c.shared != "" && rootPath == c.shared
+		if inShared && depth == 1 && st.Uid != c.jobUID {
+			return nil
+		}
 		if uint64(st.Dev) != device {
 			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 				return fail(errors.New("mutable mount crossing"))
@@ -246,6 +255,9 @@ func (c census) account(ctx context.Context, roots []string) (int64, int64, erro
 		}
 		if allocated := st.Blocks * 512; kind == unix.S_IFREG || allocated > size {
 			size = allocated
+		}
+		if inShared && depth == 0 {
+			size = 0
 		}
 		if total > math.MaxInt64-size {
 			return fail(errors.New("mutable size overflow"))

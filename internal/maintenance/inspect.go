@@ -171,7 +171,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, errors.New("unsupported job home")
 	}
 	o := Observation{JobUID: wc.JobUID, Profiles: map[string]string{}}
-	roots := []string{"/Library/macserve/var", account.HomeDir}
+	roots := []string{"/Library/macserve/var", account.HomeDir, worker.SharedTempDir}
 	phase := inspectPhase{
 		identity: func() error {
 			return hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID)
