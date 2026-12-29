@@ -385,6 +385,42 @@ func TestRepairKeepsJoblessCompletionTime(t *testing.T) {
 	}
 }
 
+// #276: an Actions request comment is an explicit request for evidence, so its
+// mode=ensure starts the first attempt of a build run profile_skip_paths
+// skipped; the matrix stays skipped and later polls keep the attempt.
+func TestRequestCommentRunsSkippedProfile(t *testing.T) {
+	policy := matrixPolicy()
+	policy.ActionsBotID = ownerBot
+	policy.MatrixSkipPaths = herdrupSkipPaths()
+	policy.ProfileSkipPaths = true
+	f := newMatrixFixture(t, policy)
+	pull := matrixPull(1, headSHA('1'))
+	pull.BaseSHA = headSHA('b')
+	f.pull(matrixRepo, pull, matrixConfig)
+	f.remote.changed[matrixRepo+"@"+headSHA('b')+"..."+headSHA('1')] = modified("README.md")
+	f.poll(t)
+	build := "mac-evidence/" + nativeBuild
+	if run := f.runsByCheck(t, headSHA('1'))[build]; run.JobID != "" || run.Skipped == "" {
+		t.Fatalf("build run not skipped before the request: %+v", run)
+	}
+	f.remote.mu.Lock()
+	now := f.remote.now
+	f.remote.comments[matrixRepo] = append(f.remote.comments[matrixRepo], githubapi.Comment{ID: 1, Body: "/mac-evidence sha=" + headSHA('1') + " profile=" + nativeBuild + " request=actions:7:1 mode=ensure", AuthorID: ownerBot, PullRequest: 1, CreatedAt: now, UpdatedAt: now})
+	f.remote.mu.Unlock()
+	f.poll(t)
+	first := f.runsByCheck(t, headSHA('1'))[build].JobID
+	f.poll(t)
+	for name, run := range f.runsByCheck(t, headSHA('1')) {
+		if name == build {
+			if check := f.checksOf(headSHA('1'))[build]; first == "" || run.JobID != first || run.Skipped != "" || check.ExternalID != first || check.Status != "queued" {
+				t.Fatalf("requested build run %+v (first job %q) check %+v", run, first, check)
+			}
+		} else if run.JobID != "" || run.Skipped == "" {
+			t.Fatalf("%s left its skip: %+v", name, run)
+		}
+	}
+}
+
 // profile_skip_paths opts a policy's non-matrix profile checks into the same
 // matrix_skip_paths decision and neutral publication, with the same
 // any-doubt-runs rules. When unset, profile checks still run.

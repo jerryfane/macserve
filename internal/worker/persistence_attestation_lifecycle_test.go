@@ -269,6 +269,86 @@ func TestPersistenceEightStatusReadsDoNotWaitForPublisher(t *testing.T) {
 	}
 }
 
+// #288, #292: the lock itself, without the root-owned authority directory, so
+// CI runs it unprivileged: readers share it, each side keeps the other out,
+// and a writer waits out overlapping readers for as long as its wait allows.
+func TestRootFileLockSharesReadersAndExcludesWriters(t *testing.T) {
+	const name = persistenceAttestationFile + ".lock"
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock := func(shared bool, wait time.Duration, operation func()) error {
+		return withRootFileLock(context.Background(), root, name, uint32(os.Geteuid()), wait, shared, func(*os.Root) error {
+			operation()
+			return nil
+		})
+	}
+	const short = 50 * time.Millisecond
+	ran := false
+	run := func() { ran = true }
+	if err := lock(true, short, func() {
+		if err := lock(true, short, run); err != nil || !ran {
+			t.Errorf("second reader: ran=%t err=%v", ran, err)
+		}
+		ran = false
+		if err := lock(false, short, run); !errors.Is(err, context.DeadlineExceeded) || ran {
+			t.Errorf("writer beside a reader: ran=%t err=%v", ran, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock(false, short, func() {
+		for _, shared := range []bool{true, false} {
+			if err := lock(shared, short, run); !errors.Is(err, context.DeadlineExceeded) || ran {
+				t.Errorf("shared=%t beside a writer: ran=%t err=%v", shared, ran, err)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two overlapping readers: the second starts under the first and ends
+	// after it, so the writer gets the lock only after both.
+	first, second := make(chan struct{}), make(chan struct{})
+	held := make(chan struct{}, 2)
+	readers := make(chan error, 2)
+	for _, end := range []chan struct{}{first, second} {
+		go func() {
+			readers <- lock(true, 10*time.Second, func() {
+				held <- struct{}{}
+				<-end
+			})
+		}()
+		select {
+		case <-held:
+		case err := <-readers:
+			t.Fatalf("overlapping reader did not get the lock: %v", err)
+		}
+	}
+	time.AfterFunc(short, func() { close(first) })
+	ended := make(chan struct{})
+	time.AfterFunc(4*short, func() {
+		close(ended)
+		close(second)
+	})
+	err = lock(false, 10*time.Second, func() {
+		select {
+		case <-ended:
+			ran = true
+		default:
+			t.Error("writer ran beside a reader")
+		}
+	})
+	if err != nil || !ran {
+		t.Errorf("writer behind overlapping readers: ran=%t err=%v", ran, err)
+	}
+	if err := errors.Join(<-readers, <-readers); err != nil {
+		t.Error(err)
+	}
+}
+
 // #280: verifyHotPersistence's before/after authority brackets are read-only
 // and take a shared lock so concurrent lane admissions do not serialize behind
 // each other's protected-path ACL checks, while still blocking against a writer

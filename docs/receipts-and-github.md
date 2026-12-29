@@ -350,7 +350,11 @@ protection without claiming evidence. An `added`, `modified` or `removed` file i
 `renamed` file only when both its `previous_filename` and its new `filename` are selected, so a rename into or
 out of a selected path runs the matrix. Build profiles run too, unless the policy sets `profile_skip_paths: true`
 (default false; requires `matrix_skip_paths`), which skips them by the same decision, with the same check and
-no job. Anything doubtful runs the matrix: a failed
+no job. A `/mac-evidence` request comment for a skipped build profile still starts its job (`mode=ensure`
+included): the workflow that wrote it waits for that evidence. A repository whose workflow requests every push
+therefore saves nothing with `profile_skip_paths` unless the workflow skips those pushes too. A controller older
+than the field refuses a configuration that has it (unknown fields are refused), so remove it before a rollback to
+such a release. Anything doubtful runs the matrix: a failed
 comparison, a list of 300 or more files (GitHub's compare limit, so possibly truncated), no changed file, no base
 commit, a `renamed` file without a `previous_filename`, or any `copied`, mode-changed (`changed`), `unchanged` or
 unknown-status file. The decision is per head: a later push that touches anything else runs the matrix for the
