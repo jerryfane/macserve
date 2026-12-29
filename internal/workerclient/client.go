@@ -35,8 +35,9 @@ type Executor interface {
 	Execute(ctx context.Context, job model.Job, source worker.Source, archive, products io.Reader, sink worker.Sink) (worker.Result, error)
 	ArtifactPath(string, string) (string, error)
 	RemoveExport(string) error
-	// RemoveOrphanExports removes the exports no saved completion names.
-	RemoveOrphanExports() error
+	// RemoveAllExports removes every job export, delivered or not: call it
+	// only after every saved completion is delivered.
+	RemoveAllExports() error
 	// VerifiedTree is the Git tree computed from a job's extracted source
 	// bytes, or "" when extraction did not verify one.
 	VerifiedTree(string) string
@@ -398,7 +399,7 @@ func (c *Client) Run(ctx context.Context) (returned error) {
 			return err
 		}
 	}
-	if err := c.engine.RemoveOrphanExports(); err != nil {
+	if err := c.engine.RemoveAllExports(); err != nil {
 		log.Printf("worker could not remove leftover job exports: %v", err)
 	}
 	lanes := c.config.Lanes()

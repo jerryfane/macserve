@@ -752,7 +752,7 @@ func TestUnregisteredWorkspaceIsNeverDeleted(t *testing.T) {
 
 // A worker that ended after exporting a job's evidence but before saving its
 // completion leaves an export nobody acknowledges.
-func TestRemoveOrphanExports(t *testing.T) {
+func TestRemoveAllExports(t *testing.T) {
 	engine := engineFixture(t, &fakeRunner{})
 	for _, name := range []string{"lost-1", "lost-2"} {
 		if err := engine.exports.MkdirAll(name+"/nested", 0700); err != nil {
@@ -763,14 +763,14 @@ func TestRemoveOrphanExports(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine.running["busy"] = nil
-	if err := engine.RemoveOrphanExports(); !errors.Is(err, ErrBusy) {
+	if err := engine.RemoveAllExports(); !errors.Is(err, ErrBusy) {
 		t.Fatalf("removal beside a running job: %v", err)
 	}
 	if _, err := engine.exports.Lstat("lost-1"); err != nil {
 		t.Fatalf("export removed beside a running job: %v", err)
 	}
 	delete(engine.running, "busy")
-	if err := engine.RemoveOrphanExports(); err != nil {
+	if err := engine.RemoveAllExports(); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"lost-1", "lost-2"} {
