@@ -551,8 +551,8 @@ func TestDeviceNamedWithOtherJobIDNeverDeleted(t *testing.T) {
 	if err := engine.saveManifest(m); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.adoptScriptDevices(context.Background(), &m); err != nil {
-		t.Fatal(err)
+	if watchErr, err := engine.adoptScriptDevices(context.Background(), &m); watchErr != nil || err != nil {
+		t.Fatal(watchErr, err)
 	}
 	if len(m.ScriptDevices) != 0 {
 		t.Fatalf("adopted device naming another job: %v", m.ScriptDevices)

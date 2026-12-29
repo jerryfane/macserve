@@ -328,11 +328,12 @@ func environment(workspace, developer, account string) []string {
 func (e *Engine) stopWriters(ctx context.Context, m *manifest, jobID string) error {
 	ctx, cancel := context.WithTimeout(ctx, e.options.CleanupTimeout)
 	defer cancel()
-	var simulatorErr, watchErr error
+	var simulatorErr error
 	if err := e.verifyDeviceCreation(ctx, m); err != nil {
 		return err
 	}
-	if err := e.adoptScriptDevicesPhase(ctx, m, false, &watchErr); err != nil {
+	watchErr, err := e.adoptScriptDevices(ctx, m)
+	if err != nil {
 		return errors.Join(watchErr, err)
 	}
 	if err := e.adoptTestClones(ctx, m); err != nil {
@@ -352,7 +353,7 @@ func (e *Engine) stopWriters(ctx context.Context, m *manifest, jobID string) err
 	if simulatorErr != nil || !m.ScriptDevicesPending && !m.TestClonesPending {
 		return simulatorErr
 	}
-	if err := e.adoptScriptDevicesPhase(ctx, m, true, nil); err != nil {
+	if err := e.retireScriptDevices(ctx, m); err != nil {
 		return err
 	}
 	if err := e.adoptTestClones(ctx, m); err != nil {
@@ -454,11 +455,38 @@ const (
 	scriptDeviceDeferred                          // unnamed device absent from this script's baseline, deferred while another pending script could also have created it
 )
 
+// peerDevices indexes the simulators other jobs' manifests protect.
+type peerDevices struct {
+	recorded map[string]bool // upper-case UDIDs of their own and their scripts' devices
+	jobIDs   []string
+}
+
+func newPeerDevices(others []manifest) peerDevices {
+	p := peerDevices{recorded: map[string]bool{}}
+	for _, other := range others {
+		if other.JobID != "" {
+			p.jobIDs = append(p.jobIDs, other.JobID)
+		}
+		if other.DeviceUDID != "" {
+			p.recorded[strings.ToUpper(other.DeviceUDID)] = true
+		}
+		for _, id := range other.ScriptDevices {
+			p.recorded[strings.ToUpper(id)] = true
+		}
+	}
+	return p
+}
+
+// owns reports whether a peer recorded d or d's name carries a peer's job ID.
+func (p peerDevices) owns(d listedDevice) bool {
+	return p.recorded[strings.ToUpper(d.UDID)] ||
+		slices.ContainsFunc(p.jobIDs, func(id string) bool { return deviceNamesJob(d.Name, id) })
+}
+
 type scriptDeviceClassifier struct {
 	owner              *manifest
 	before             map[string]bool
-	recorded           map[string]bool
-	otherJobIDs        []string
+	peers              peerDevices
 	otherScriptBefores []map[string]bool
 }
 
@@ -467,19 +495,8 @@ func newScriptDeviceClassifier(owner *manifest, others []manifest) scriptDeviceC
 	for _, id := range owner.ScriptDevicesBefore {
 		before[strings.ToUpper(id)] = true
 	}
-	recorded := map[string]bool{}
-	otherJobIDs := make([]string, 0, len(others))
 	var otherScriptBefores []map[string]bool
 	for _, other := range others {
-		if other.JobID != "" {
-			otherJobIDs = append(otherJobIDs, other.JobID)
-		}
-		if other.DeviceUDID != "" {
-			recorded[strings.ToUpper(other.DeviceUDID)] = true
-		}
-		for _, id := range other.ScriptDevices {
-			recorded[strings.ToUpper(id)] = true
-		}
 		if other.ScriptDevicesPending {
 			start := make(map[string]bool, len(other.ScriptDevicesBefore))
 			for _, id := range other.ScriptDevicesBefore {
@@ -491,8 +508,7 @@ func newScriptDeviceClassifier(owner *manifest, others []manifest) scriptDeviceC
 	return scriptDeviceClassifier{
 		owner:              owner,
 		before:             before,
-		recorded:           recorded,
-		otherJobIDs:        otherJobIDs,
+		peers:              newPeerDevices(others),
 		otherScriptBefores: otherScriptBefores,
 	}
 }
@@ -502,10 +518,7 @@ func (c scriptDeviceClassifier) classify(d listedDevice, allowUnnamed bool) scri
 		return scriptDeviceUnknown
 	}
 	key := strings.ToUpper(d.UDID)
-	if c.before[key] || c.recorded[key] || key == strings.ToUpper(c.owner.DeviceUDID) || slices.ContainsFunc(c.owner.ScriptDevices, func(own string) bool { return strings.EqualFold(own, d.UDID) }) {
-		return scriptDeviceUnknown
-	}
-	if slices.ContainsFunc(c.otherJobIDs, func(otherID string) bool { return deviceNamesJob(d.Name, otherID) }) {
+	if c.before[key] || c.peers.owns(d) || key == strings.ToUpper(c.owner.DeviceUDID) || slices.ContainsFunc(c.owner.ScriptDevices, func(own string) bool { return strings.EqualFold(own, d.UDID) }) {
 		return scriptDeviceUnknown
 	}
 	if deviceNamesJob(d.Name, c.owner.JobID) {
@@ -560,28 +573,47 @@ func (e *Engine) ownScriptDevices(m *manifest, ids []string) (changed bool) {
 // (beginScriptDevices): every simulator owned by m's script
 // (selectScriptDevices with allowUnnamed=true) becomes one of m's
 // ScriptDevices. Every engine creation is recorded in its manifest before
-// deviceMu, held here, is released. When watchErr is non-nil, any running
-// watchScriptDevices for m.JobID is handed off under deviceMu with a final
-// discovery pass before stopping, so censuses keep attributing named devices
-// while we wait on deviceMu and m retains a single writer. When retire is
-// true (the post-quiesce final adoption), ScriptDevicesPending is cleared and
-// saved under the same deviceMu hold as the selection so two simultaneous
-// finalizers cannot both see the other pending and drop an unnamed leftover;
-// deviceMu is still released before stopScriptDevices runs simctl delete. It
-// also applies after a restart (Recover).
-func (e *Engine) adoptScriptDevices(ctx context.Context, m *manifest) error {
-	return e.adoptScriptDevicesPhase(ctx, m, false, nil)
+// deviceMu, held here, is released. It also applies after a restart (Recover).
+//
+// It takes over from m's running watchScriptDevices, if any: the watch stays
+// registered while this waits for deviceMu, so censuses keep attributing
+// named devices, and the adoption then runs in place of the watch's passes
+// before the watch ends, so m has one writer and no census sees a gap. A pass
+// in flight is waited for without deviceMu, and only until ctx ends; the
+// watch then still runs and the caller must stop it (stopDeviceWatch).
+// watchErr is what the ended watch recorded; err is the adoption's own.
+func (e *Engine) adoptScriptDevices(ctx context.Context, m *manifest) (watchErr, err error) {
+	if !m.ScriptDevicesPending {
+		return nil, nil
+	}
+	w, err := e.lockDevicesFromWatch(ctx, m.JobID)
+	if err != nil {
+		return nil, err
+	}
+	defer e.deviceMu.Unlock()
+	err = e.saveScriptDevices(ctx, m, false)
+	if w != nil {
+		watchErr = w.stop()
+	}
+	return watchErr, err
 }
 
-func (e *Engine) adoptScriptDevicesPhase(ctx context.Context, m *manifest, retire bool, watchErr *error) error {
+// retireScriptDevices is the final adoption, once the job's processes are
+// stopped and its watch has ended: it also clears ScriptDevicesPending, under
+// the same deviceMu hold as the selection, so two simultaneous finalizers
+// cannot both see the other pending and drop an unnamed leftover. deviceMu is
+// released before stopScriptDevices runs simctl delete.
+func (e *Engine) retireScriptDevices(ctx context.Context, m *manifest) error {
 	if !m.ScriptDevicesPending {
 		return nil
 	}
 	e.deviceMu.Lock()
 	defer e.deviceMu.Unlock()
-	if watchErr != nil {
-		*watchErr = e.stopDeviceWatch(ctx, m.JobID, true)
-	}
+	return e.saveScriptDevices(ctx, m, true)
+}
+
+// saveScriptDevices selects and saves m's script devices under deviceMu.
+func (e *Engine) saveScriptDevices(ctx context.Context, m *manifest, retire bool) error {
 	devices, err := e.listDevices(ctx, m, "", true)
 	if err != nil {
 		return err
@@ -656,27 +688,14 @@ func (e *Engine) stopScriptDevices(ctx context.Context, m *manifest) error {
 	for _, d := range devices {
 		byUDID[strings.ToUpper(d.UDID)] = d
 	}
-	peerRecorded := map[string]bool{}
-	otherJobIDs := make([]string, 0, len(others))
-	for _, other := range others {
-		if other.JobID != "" {
-			otherJobIDs = append(otherJobIDs, other.JobID)
-		}
-		if other.DeviceUDID != "" {
-			peerRecorded[strings.ToUpper(other.DeviceUDID)] = true
-		}
-		for _, id := range other.ScriptDevices {
-			peerRecorded[strings.ToUpper(id)] = true
-		}
-	}
+	peers := newPeerDevices(others)
 	var failures []error
 	for _, udid := range m.ScriptDevices {
-		key := strings.ToUpper(udid)
-		d, listed := byUDID[key]
+		d, listed := byUDID[strings.ToUpper(udid)]
 		if !listed {
 			continue
 		}
-		if peerRecorded[key] || slices.ContainsFunc(otherJobIDs, func(otherID string) bool { return deviceNamesJob(d.Name, otherID) }) {
+		if peers.owns(d) {
 			failures = append(failures, fmt.Errorf("%w: script simulator %s conflicts with another job's ownership", ErrContamination, udid))
 			continue
 		}
@@ -810,9 +829,11 @@ func (e *Engine) ownTestClones(m *manifest, clones []string) (changed bool) {
 
 // deviceWatch is a running watchTestClones or watchScriptDevices: refresh
 // asks it for a discovery pass now (refreshDevices), done closes when it
-// ends, and stop ends it idempotently (stopDeviceWatch).
+// ends, and stop ends it idempotently (stopDeviceWatch). pass holds one token
+// while a pass, or an adoption in its place (adoptScriptDevices), runs.
 type deviceWatch struct {
 	refresh chan chan struct{}
+	pass    chan struct{}
 	done    chan struct{}
 	stop    func() error
 }
@@ -833,7 +854,7 @@ func safetyFailure(err error) bool {
 // to completion without being cancelled by stop (see watchTestClones, #196).
 func (e *Engine) watchDevices(ctx context.Context, jobID string, interval time.Duration, pass func() error) (stop func() error) {
 	watching, cancel := context.WithCancel(ctx)
-	w := &deviceWatch{refresh: make(chan chan struct{}), done: make(chan struct{})}
+	w := &deviceWatch{refresh: make(chan chan struct{}), pass: make(chan struct{}, 1), done: make(chan struct{})}
 	tick := make(chan struct{})
 	go func() {
 		for e.pause(watching, interval) == nil {
@@ -846,6 +867,15 @@ func (e *Engine) watchDevices(ctx context.Context, jobID string, interval time.D
 	}()
 	var failure error
 	run := func() {
+		select {
+		case w.pass <- struct{}{}:
+			defer func() { <-w.pass }()
+		case <-watching.Done():
+			return
+		}
+		if watching.Err() != nil {
+			return
+		}
 		if err := pass(); err != nil {
 			failure = errors.Join(failure, err)
 		}
@@ -857,13 +887,9 @@ func (e *Engine) watchDevices(ctx context.Context, jobID string, interval time.D
 			case <-watching.Done():
 				return
 			case <-tick:
-				if watching.Err() == nil {
-					run()
-				}
+				run()
 			case reply := <-w.refresh:
-				if watching.Err() == nil {
-					run()
-				}
+				run()
 				close(reply)
 			}
 		}
@@ -893,31 +919,45 @@ func (e *Engine) watchDevices(ctx context.Context, jobID string, interval time.D
 	return stop
 }
 
-// stopDeviceWatch stops jobID's registered device watch, if any. When
-// finalPass is true, it requests one synchronous discovery pass before
-// unregistering and stopping the watch so any device booted just before
-// finalization is attributed to the lane tracker with no gap.
-func (e *Engine) stopDeviceWatch(ctx context.Context, jobID string, finalPass bool) error {
+// registeredWatch is jobID's running device watch, or nil.
+func (e *Engine) registeredWatch(jobID string) *deviceWatch {
 	e.mu.Lock()
-	w := e.deviceWatches[jobID]
-	e.mu.Unlock()
-	if w == nil {
-		return nil
+	defer e.mu.Unlock()
+	return e.deviceWatches[jobID]
+}
+
+// stopDeviceWatch stops jobID's registered device watch, if any, waiting for
+// a pass in flight.
+func (e *Engine) stopDeviceWatch(jobID string) error {
+	if w := e.registeredWatch(jobID); w != nil {
+		return w.stop()
 	}
-	if finalPass {
-		reply := make(chan struct{})
+	return nil
+}
+
+// lockDevicesFromWatch locks deviceMu at a moment when jobID's watch, if any,
+// runs no pass, and keeps it from starting one until its stop. It never waits
+// for a pass while holding deviceMu. On an error deviceMu is not held.
+func (e *Engine) lockDevicesFromWatch(ctx context.Context, jobID string) (*deviceWatch, error) {
+	for {
+		e.deviceMu.Lock()
+		w := e.registeredWatch(jobID)
+		if w == nil {
+			return nil, nil
+		}
 		select {
-		case w.refresh <- reply:
-			select {
-			case <-reply:
-			case <-w.done:
-			case <-ctx.Done():
-			}
-		case <-w.done:
+		case w.pass <- struct{}{}:
+			return w, nil
+		default:
+		}
+		e.deviceMu.Unlock()
+		select {
+		case w.pass <- struct{}{}:
+			<-w.pass
 		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	return w.stop()
 }
 
 // watchTestClones runs while a parallel-testing job's test run runs. Every
@@ -1208,15 +1248,7 @@ func (e *Engine) verifyDeviceCreation(ctx context.Context, m *manifest) error {
 	for _, id := range m.DevicesBefore {
 		before[strings.ToUpper(id)] = true
 	}
-	recorded := map[string]bool{}
-	for _, other := range others {
-		if other.DeviceUDID != "" {
-			recorded[strings.ToUpper(other.DeviceUDID)] = true
-		}
-		for _, id := range other.ScriptDevices {
-			recorded[strings.ToUpper(id)] = true
-		}
-	}
+	recorded := newPeerDevices(others).recorded
 	var scriptClassifiers []scriptDeviceClassifier
 	for i := range others {
 		if !others[i].ScriptDevicesPending {
@@ -1311,16 +1343,7 @@ func (e *Engine) recordedDevices(except string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	recorded := map[string]bool{}
-	for _, other := range others {
-		if other.DeviceUDID != "" {
-			recorded[strings.ToUpper(other.DeviceUDID)] = true
-		}
-		for _, id := range other.ScriptDevices {
-			recorded[strings.ToUpper(id)] = true
-		}
-	}
-	return recorded, nil
+	return newPeerDevices(others).recorded, nil
 }
 
 // otherManifests reads every resource manifest but except's.
