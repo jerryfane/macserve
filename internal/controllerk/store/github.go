@@ -983,15 +983,16 @@ func (s *Store) NextGitHubPublication(ctx context.Context, now time.Time) (GitHu
 	return s.nextGitHubPublication(ctx, now, false)
 }
 
-// NextGitHubPublicationInPass is NextGitHubPublication for a poll that has not
-// walked every repository yet (#344). An attempt whose automatic rerun is due
-// is skipped however long ago it ended: after a stop of the controller it can
-// be older than AutomaticRerunDeferral before any poll could rerun it (#348).
-func (s *Store) NextGitHubPublicationInPass(ctx context.Context, now time.Time) (GitHubPublication, error) {
+// NextGitHubPublicationHoldingReruns is NextGitHubPublication, but an attempt
+// whose automatic rerun is due is skipped however long ago it ended. It is for
+// a poll that has not walked every repository yet (#344), and for the first
+// AutomaticRerunDeferral after the controller's first walk: after a stop an
+// attempt can be older than that before any poll could rerun it (#348, #351).
+func (s *Store) NextGitHubPublicationHoldingReruns(ctx context.Context, now time.Time) (GitHubPublication, error) {
 	return s.nextGitHubPublication(ctx, now, true)
 }
 
-func (s *Store) nextGitHubPublication(ctx context.Context, now time.Time, inPass bool) (GitHubPublication, error) {
+func (s *Store) nextGitHubPublication(ctx context.Context, now time.Time, holdReruns bool) (GitHubPublication, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return GitHubPublication{}, err
@@ -1028,10 +1029,10 @@ func (s *Store) nextGitHubPublication(ctx context.Context, now time.Time, inPass
 				return GitHubPublication{}, err
 			}
 		}
-		// Outside a pass the deferral is bounded: a run the poller holds back
+		// Without holdReruns the deferral is bounded: a run the poller holds back
 		// (draft, awaiting products) instead of rerunning still publishes
 		// its result once AutomaticRerunDeferral has passed.
-		c.replaced = blocked == "" && skipped == "" && (inPass || now.Sub(time.Unix(0, updated)) < AutomaticRerunDeferral) &&
+		c.replaced = blocked == "" && skipped == "" && (holdReruns || now.Sub(time.Unix(0, updated)) < AutomaticRerunDeferral) &&
 			rerunsAutomatically(job, kind, decision)
 		candidates = append(candidates, c)
 		if !c.replaced {

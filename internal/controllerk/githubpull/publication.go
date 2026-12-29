@@ -44,11 +44,11 @@ func (p *Poller) heal(ctx context.Context) error {
 
 // publish ends a poll. An attempt from before this process has waited for its
 // automatic rerun only since the first poll, which may have failed to read its
-// repository: until AutomaticRerunDeferral has passed, it stays held back as
-// during the walk (#351).
+// repository: until AutomaticRerunDeferral has passed since the end of that
+// poll's walk, it stays held back as during the walk (#351).
 func (p *Poller) publish(ctx context.Context) error {
-	if p.options.Now().Sub(p.started) < store.AutomaticRerunDeferral {
-		return p.publishNext(ctx, p.options.Store.NextGitHubPublicationInPass)
+	if p.options.Now().Sub(p.walked) < store.AutomaticRerunDeferral {
+		return p.publishNext(ctx, p.options.Store.NextGitHubPublicationHoldingReruns)
 	}
 	return p.publishNext(ctx, p.options.Store.NextGitHubPublication)
 }
@@ -345,10 +345,11 @@ func (p *Poller) publishOne(ctx context.Context, run store.GitHubRun) (int64, er
 			newest = check
 		}
 	}
-	if newest.ID != 0 && newest.ExternalID == input.ExternalID {
+	if newest.ID != 0 && (newest.ExternalID == input.ExternalID || newest.ID == run.CheckID && newest.Status != "completed") {
 		id, current = newest.ID, newest
 	}
-	if id == 0 && run.CheckID > 0 && run.CheckID >= newest.ID {
+	// A list that does not show the recorded check yet.
+	if id == 0 && run.CheckID > newest.ID {
 		check, err := p.options.Client.Check(ctx, run.Repository, run.CheckID)
 		if err != nil {
 			var remote *githubapi.Error

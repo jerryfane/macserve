@@ -275,6 +275,29 @@ func TestHandoffRateLimitedDuringACycle(t *testing.T) {
 	}
 }
 
+// A rate limit the cycle's own poll met holds the handoff back too.
+func TestHandoffWaitsForTheCyclesRateLimit(t *testing.T) {
+	f := newMatrixFixture(t, buildOncePolicy())
+	sha := headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	f.succeedProducer(t, f.runsByCheck(t, sha)[buildCheck].JobID, "products")
+	f.remote.mu.Lock()
+	f.remote.listLimit = matrixRepo
+	f.remote.mu.Unlock()
+	if err := f.p.Poll(context.Background()); !rateLimited(err) {
+		t.Fatalf("poll = %v, want a rate limit", err)
+	}
+	f.handoff(t) // Fails when it polls: the client refuses the call.
+	f.remote.mu.Lock()
+	f.remote.now = f.remote.now.Add(2*time.Minute + time.Second)
+	f.remote.mu.Unlock()
+	f.handoff(t)
+	if run := f.runsByCheck(t, sha)[shardChecks[0]]; run.JobID == "" {
+		t.Fatalf("not handed over after the rate limit: %+v", run)
+	}
+}
+
 // A build that ends between two cycles is handed over before the next one.
 func TestHandoffBetweenCycles(t *testing.T) {
 	f := newMatrixFixture(t, buildOncePolicy())

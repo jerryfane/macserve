@@ -7,6 +7,33 @@ import (
 	"time"
 )
 
+// The rate limit is timed from GitHub's reply, not from the end of the cycle,
+// and every time is UTC.
+func TestStatusTimesTheRateLimitFromItsReply(t *testing.T) {
+	f, err := newOwnerFixture(t, ownerPolicy("themartianapp", martianID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.remote.install("themartianapp/one", 501, martianID, "themartianapp")
+	f.remote.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	replied := f.options.Now()
+	f.p.options.Now = func() time.Time {
+		return f.options.Now().Add(40 * time.Second).In(time.FixedZone("local", 3600))
+	}
+	f.p.cycle(context.Background())
+	s := f.p.Status()
+	if l := s.LastRateLimit; l == nil || !l.At.Equal(replied) || !l.RetryAt.Equal(replied.Add(time.Minute)) {
+		t.Fatalf("rate limit = %+v, want the reply at %s", l, replied)
+	}
+	for _, at := range []time.Time{s.Last.StartedAt, s.Last.EndedAt, s.Last.NextAt, s.LastRateLimit.At, s.LastRateLimit.RetryAt} {
+		if at.Location() != time.UTC {
+			t.Fatalf("%s is not UTC", at)
+		}
+	}
+}
+
 // A rate limit behind another failure of the same cycle still sets the wait
 // and its reason, and stays reported after the next cycle succeeds.
 func TestStatusExplainsTheWaitAfterACycle(t *testing.T) {

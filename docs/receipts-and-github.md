@@ -177,7 +177,8 @@ with a `"prevent launch"` assertion, crashed SpringBoard or started no process, 
 itself an automatic rerun: the job's `failed` state, exit code, reason, logs and signed receipt are never rewritten.
 The result of any attempt an automatic rerun replaces is not published while that rerun is still due, so its check
 goes from `in_progress` to `queued` in place without turning red. The wait is bounded: without a rerun after 10
-minutes (for example because the queue stayed full) the plain result is published, and once a replacement is admitted
+minutes (for example because the queue stayed full; for an attempt that ended before the controller started, 10 minutes
+after its first pass over the repositories) the plain result is published, and once a replacement is admitted
 it updates the check as usual. When no rerun of a hinted failure is possible (automatic
 attempt already, hourly bound reached, draft holdback, or run closed/superseded), the retry decision is declined
 durably, plain `failure` is published, and no later poll reruns it. It never reruns an attempt cancelled by GitHub

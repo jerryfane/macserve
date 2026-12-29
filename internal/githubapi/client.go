@@ -53,6 +53,7 @@ type Client struct {
 	mu            sync.Mutex
 	tokens        map[string]cachedToken
 	rateMu        sync.Mutex
+	blockedAt     time.Time
 	blockedUntil  time.Time
 	blockedStatus int
 	// cacheMu guards the conditional-request caches: repository reads by
@@ -500,6 +501,15 @@ func noCommonAncestor(resp *http.Response) bool {
 	return err == nil && strings.HasPrefix(body.Message, "No common ancestor")
 }
 
+// RateLimit is the last GitHub reply that asked the client to wait: when it
+// came, the time until which calls are refused locally, and its HTTP status.
+// All are zero when there was none.
+func (c *Client) RateLimit() (at, until time.Time, status int) {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	return c.blockedAt, c.blockedUntil, c.blockedStatus
+}
+
 func (c *Client) request(ctx context.Context, method, path, token, etag string, input, output any) (http.Header, bool, error) {
 	u, err := c.resolve(path)
 	if err != nil {
@@ -554,9 +564,9 @@ func (c *Client) request(ctx context.Context, method, path, token, etag string, 
 		retry := c.retryAfter(resp)
 		if retry > 0 {
 			c.rateMu.Lock()
-			until := c.now().Add(retry)
-			if until.After(c.blockedUntil) {
-				c.blockedUntil, c.blockedStatus = until, resp.StatusCode
+			at := c.now()
+			if until := at.Add(retry); until.After(c.blockedUntil) {
+				c.blockedAt, c.blockedUntil, c.blockedStatus = at, until, resp.StatusCode
 			}
 			c.rateMu.Unlock()
 		}
