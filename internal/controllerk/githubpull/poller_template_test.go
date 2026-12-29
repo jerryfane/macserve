@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -114,6 +115,22 @@ func TestPolicyNamingTemplateEnrollsAndReceiptBindsTemplateDigest(t *testing.T) 
 	}
 	if payload.ProfileDigest != want || payload.Request.Profile != testTemplate || payload.Approval.Intake != "github_pull" || payload.Approval.AttemptID != run.AttemptID {
 		t.Fatalf("receipt does not bind the template digest and PR approval: %+v", payload)
+	}
+	// The check shows the reason its published receipt states.
+	completion, err := json.Marshal(map[string]any{"receipt": json.RawMessage(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.Transition(ctx, job.ID, job.LeaseToken, model.Preparing, model.Finalizing, "test execution finished", f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.Finish(ctx, job.ID, job.LeaseToken, model.Failed, completion, true, result.Reason, "", 0, f.options.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	check, packet = f.current(t)
+	if check.Conclusion != "failure" || len(packet.Receipt) == 0 || !strings.HasSuffix(check.Output.Summary, "\n\nReason:\n```\ncommand_failed\n```") {
+		t.Fatalf("failed check lacks its reason: %q, receipt %d bytes, summary %q", check.Conclusion, len(packet.Receipt), check.Output.Summary)
 	}
 }
 

@@ -31,7 +31,7 @@ import (
 // read-only, nodev, nosuid apfs volume mounted by the job UID. It outlives
 // the Xcode process, and the job's later commands use it; once the
 // system-wide cryptex is mounted, later jobs mount nothing.
-const metalToolchainMounts = "home/Library/Developer/DVTDownloads/MetalToolchain/mounts"
+const metalToolchainMounts = jobHomeDir + "/Library/Developer/DVTDownloads/MetalToolchain/mounts"
 
 var (
 	metalAssetID = regexp.MustCompile(`^[0-9a-f]{40}$`)

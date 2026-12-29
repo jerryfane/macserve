@@ -176,6 +176,9 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 		}
 		var err error
 		packet.Receipt, packet.ReceiptDigest, err = publicReceipt(job)
+		if err == nil && len(packet.Receipt) > 0 && job.State == model.Failed {
+			input.Output.Summary += failureSummary(job.Reason)
+		}
 		if err != nil {
 			// Never redact or re-sign committed evidence. Legacy full receipts
 			// remain private and need a new execution to publish a compact core.
@@ -250,6 +253,15 @@ func (p *Poller) signedSuccess(job model.Job, repositoryID int64, attemptID stri
 		return receipt.TestEvidence{}, false
 	}
 	return envelope.Payload.Tests, true
+}
+
+// failureSummary is the check summary's note of why a job failed, as its
+// published receipt states it, or nothing without a reason.
+func failureSummary(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return "\n\nReason:\n```\n" + strings.ReplaceAll(reason, "`", "'") + "\n```"
 }
 
 // retriedSummary is the check summary's note of a verified receipt's tests

@@ -49,8 +49,8 @@ PUBLIC_BUILD_OUTPUTS = ('native-history-fixture', 'native-profile-oracle',
 def load_budget():
     """Load budget.py by file path: python -I keeps this directory out of sys.path.
 
-    Not at import: run() checks the source manifest first, and main's handler
-    must see a failed load.
+    Not at import: run() checks the source manifest first, and public_failure()
+    reports a failed load as receipt_unavailable.
     """
     spec = importlib.util.spec_from_file_location('native_budget', HERE / 'budget.py')
     module = importlib.util.module_from_spec(spec)

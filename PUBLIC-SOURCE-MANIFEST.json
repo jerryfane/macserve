@@ -27,9 +27,9 @@
       "sha256": "fae0aa8bc161443b4725494db86f41580fc39e32220a6461e289e5824a9b02f5"
     },
     {
-      "bytes": 21266,
+      "bytes": 21290,
       "path": "checks/native-history-fixture/ci.py",
-      "sha256": "d03299b6329dbc7f9f4a20d612888356c2a1fbd63bf4217d789a87ff990d5aaa"
+      "sha256": "6e82003a59ae2d5b5370e0882ae945e632ee492faf38f67e585b38c17c326fa0"
     },
     {
       "bytes": 14912,
