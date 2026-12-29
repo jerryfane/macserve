@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jerryfane/macserve/internal/evidence"
 	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"golang.org/x/sys/unix"
@@ -1705,6 +1706,41 @@ func TestArchiveManifestRefusesUnsafeCheckoutInfoPlist(t *testing.T) {
 				t.Fatalf("got %v, want %s", err, tc.want)
 			}
 		})
+	}
+}
+
+// A generated Info.plist that changes while it is read is an inconsistent
+// read, which is read again, not a missing proof.
+func TestArchiveManifestReadsAChangedGeneratedInfoPlistAgain(t *testing.T) {
+	files := settingsFixture(`{}`)
+	files[derivedInfoPlist] = archiveFile{`{"CFBundleIdentifier":"com.example.app"}`, 0644}
+	dir, workspace := archiveWorkspace(t, files)
+	var plist unix.Stat_t
+	if err := unix.Lstat(filepath.Join(dir, derivedInfoPlist), &plist); err != nil {
+		t.Fatal(err)
+	}
+	saved := fstatFD
+	t.Cleanup(func() { fstatFD = saved })
+	reads := 0
+	fstatFD = func(fd int, st *unix.Stat_t) error {
+		err := saved(fd, st)
+		if st.Ino == plist.Ino && st.Dev == plist.Dev {
+			for range reads {
+				st.Ctim.Sec++
+			}
+			reads++
+		}
+		return err
+	}
+	rows := fixtureTargets(dir+"/checkout", nil)
+	rows[0] = anonymousTarget(dir+"/checkout", "App.app", dir+"/"+derivedInfoPlist, nil)
+	tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, &archiveBuildSettings{workspace: dir, scheme: rows, all: rows})
+	if err == nil {
+		tree.root.Close()
+		t.Fatalf("sealed: %+v", m.Bundles)
+	}
+	if !errors.Is(err, evidence.ErrChanged) {
+		t.Fatalf("got %v, want %v", err, evidence.ErrChanged)
 	}
 }
 

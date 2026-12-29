@@ -307,7 +307,7 @@ func TestInspectSynchronousCensusBudget(t *testing.T) {
 			t.Fatal("readiness pass ran after census timed out")
 		}
 		msg := err.Error()
-		for _, want := range []string{"mutable census " + root, "context deadline exceeded after ", "entries walked)"} {
+		for _, want := range []string{"mutable census " + root, "context deadline exceeded after ", "entries accounted)"} {
 			if !strings.Contains(msg, want) {
 				t.Fatalf("deadline error %q missing %q", msg, want)
 			}
@@ -708,7 +708,7 @@ func TestMutableAccountingDeadlineErrorIncludesDurationAndEntries(t *testing.T) 
 	if n != -1 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("bytes=%d err=%v, want -1 and context.DeadlineExceeded", n, err)
 	}
-	want := "mutable census " + root + ": context deadline exceeded after 8s (2 entries walked)"
+	want := "mutable census " + root + ": context deadline exceeded after 8s (2 entries accounted)"
 	if err.Error() != want {
 		t.Fatalf("err = %q, want %q", err.Error(), want)
 	}

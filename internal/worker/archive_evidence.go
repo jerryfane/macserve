@@ -312,7 +312,7 @@ func readCheckoutPlist(ctx context.Context, file *os.File, rel string, device, i
 		case ino != 0:
 			return nil, archiveChanged(rel)
 		case mode == unix.S_IFREG:
-			return nil, &hardLinkedFile{archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))}
+			return nil, &linkedOrMountedFile{archiveRefusal("%s %s are not a singly linked regular file", kind, strconv.Quote(rel))}
 		}
 		return nil, unprovenf("%s %s are not a singly linked regular file (mode %o)", kind, strconv.Quote(rel), mode)
 	}

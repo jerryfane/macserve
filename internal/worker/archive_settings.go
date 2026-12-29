@@ -355,11 +355,12 @@ func isUnproven(err error) bool {
 	return errors.As(err, &unproven)
 }
 
-// hardLinkedFile is readCheckoutPlist's refusal of a file with another link.
-type hardLinkedFile struct{ err error }
+// linkedOrMountedFile is readCheckoutPlist's refusal of a regular file with
+// another link or on another device.
+type linkedOrMountedFile struct{ err error }
 
-func (e *hardLinkedFile) Error() string { return e.err.Error() }
-func (e *hardLinkedFile) Unwrap() error { return e.err }
+func (e *linkedOrMountedFile) Error() string { return e.err.Error() }
+func (e *linkedOrMountedFile) Unwrap() error { return e.err }
 
 // openFailure classifies an open error below a workspace directory: a
 // missing or unreadable component proves nothing (unprovenFile); anything
@@ -463,7 +464,7 @@ func (s *archiveBuildSettings) infoPlistIdentity(ctx context.Context, workspace 
 // below the checkout or, when a build phase generated it, below the job's own
 // derived data (openWorkspaceFile, readCheckoutPlist). Build tools may link
 // files in derived data, so one there that cannot be opened, for whatever
-// reason, or that is a hard link is an unprovenFile, where the checkout's
+// reason, or that is a linkedOrMountedFile is an unprovenFile, where the checkout's
 // would be a refusal.
 func (s *archiveBuildSettings) readInfoPlist(ctx context.Context, workspace *os.File, device uint64, name string, decode PlistDecoder) ([]byte, error) {
 	file, rel, top, err := openWorkspaceFile(workspace, device, s.workspace, name, "Info.plist", "checkout", "derived-data")
@@ -476,7 +477,7 @@ func (s *archiveBuildSettings) readInfoPlist(ctx context.Context, workspace *os.
 	}
 	defer file.Close()
 	decoded, err := readCheckoutPlist(ctx, file, rel, device, 0, "Info.plist", decode)
-	if linked := (*hardLinkedFile)(nil); generated && errors.As(err, &linked) {
+	if linked := (*linkedOrMountedFile)(nil); generated && errors.As(err, &linked) {
 		return nil, &unprovenFile{err}
 	}
 	return decoded, err
