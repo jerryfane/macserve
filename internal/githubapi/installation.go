@@ -116,11 +116,10 @@ func (c *Client) listInstallation(ctx context.Context, owner string) ([]Reposito
 // metadata read permission only, which can list but not read any repository.
 func (c *Client) listingToken(ctx context.Context, installation int64) (string, error) {
 	key := "installation:" + strconv.FormatInt(installation, 10)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := c.lockTokens(ctx); err != nil {
 		return "", err
 	}
+	defer c.unlockTokens()
 	if t := c.tokens[key]; t.value != "" && c.now().Add(time.Minute).Before(t.expires) {
 		return t.value, nil
 	}

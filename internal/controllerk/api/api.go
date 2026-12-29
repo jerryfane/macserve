@@ -112,12 +112,8 @@ func (e *RepoConfigError) Error() string {
 	return profiles.RepoConfigFile + " at commit " + e.SHA + ": " + e.Problem
 }
 
-const (
-	// repoConfigTimeout bounds the .macserve.json read of one submission.
-	repoConfigTimeout = 10 * time.Second
-	// maxRepoConfigProblem bounds the part of a refusal the file determines.
-	maxRepoConfigProblem = 1024
-)
+// repoConfigTimeout bounds the .macserve.json read of one submission.
+const repoConfigTimeout = 10 * time.Second
 
 // checkRepoConfig refuses a template job whose commit's .macserve.json derives
 // no recipe for it, as the worker would after the job has waited its turn. The
@@ -128,22 +124,20 @@ func checkRepoConfig(ctx context.Context, github GitHub, admission model.Admissi
 	}
 	ctx, cancel := context.WithTimeout(ctx, repoConfigTimeout)
 	defer cancel()
-	data, found, err := github.RegularFile(ctx, admission.Request.Repo, admission.Request.SHA, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
-	if err != nil && !errors.Is(err, githubapi.ErrUnusableFile) {
+	config, problem, err := githubpull.ReadRepoConfig(ctx, github, admission.Request.Repo, admission.Request.SHA)
+	switch {
+	case err != nil:
 		return nil
-	}
-	if err == nil && !found {
-		return &RepoConfigError{SHA: admission.Request.SHA, Problem: "no such file or commit"}
-	}
-	if err == nil {
-		var config model.RepoConfig
-		if config, err = profiles.ParseRepoConfig(data); err == nil {
-			_, err = profiles.Derive(admission.Profile, config)
+	case problem != "":
+	case config == nil:
+		problem = "no such file or commit"
+	default:
+		if _, err := profiles.Derive(admission.Profile, *config); err != nil {
+			problem = githubpull.RepoConfigProblem(err)
 		}
 	}
-	if err != nil {
-		problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
-		return &RepoConfigError{SHA: admission.Request.SHA, Problem: store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxRepoConfigProblem)}
+	if problem != "" {
+		return &RepoConfigError{SHA: admission.Request.SHA, Problem: problem}
 	}
 	return nil
 }

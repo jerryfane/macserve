@@ -47,10 +47,13 @@ type Client struct {
 	repositories map[string]int64
 	owners       map[string]bool
 	// verified holds repository IDs learned for owner-approved repositories
-	// from installation token replies; guarded by mu.
-	verified      map[string]int64
-	token         string
-	mu            sync.Mutex
+	// from installation token replies; guarded by tokenLock.
+	verified map[string]int64
+	token    string
+	// tokenLock guards verified and tokens, and is held while a token is
+	// minted, which may take minutes: a caller waits for it only until its own
+	// context ends (lockTokens).
+	tokenLock     chan struct{}
 	tokens        map[string]cachedToken
 	rateMu        sync.Mutex
 	blockedAt     time.Time
@@ -105,7 +108,7 @@ func newClient(o HTTPOptions) (*Client, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Client{http: &h, base: u, now: now, tokens: make(map[string]cachedToken), repos: make(map[string]cachedRepository), listings: make(map[string]cachedListing)}, nil
+	return &Client{http: &h, base: u, now: now, tokenLock: make(chan struct{}, 1), tokens: make(map[string]cachedToken), repos: make(map[string]cachedRepository), listings: make(map[string]cachedListing)}, nil
 }
 
 func NewToken(token string, o HTTPOptions) (*Client, error) {
@@ -216,6 +219,22 @@ func (c *Client) installation(repo string) (int64, error) {
 	return 0, errors.New("no GitHub App installation for the repository owner")
 }
 
+// lockTokens takes tokenLock, or fails with ctx's error once ctx has ended.
+func (c *Client) lockTokens(ctx context.Context) error {
+	select {
+	case c.tokenLock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		c.unlockTokens()
+		return err
+	}
+	return nil
+}
+
+func (c *Client) unlockTokens() { <-c.tokenLock }
+
 // RepositoryID returns the pinned ID of an exact approved repository, or the ID
 // verified from a token reply for an owner-approved repository.
 func (c *Client) RepositoryID(repo string) (int64, bool) {
@@ -223,8 +242,8 @@ func (c *Client) RepositoryID(repo string) (int64, bool) {
 	if id := c.repositories[repo]; id > 0 {
 		return id, true
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.tokenLock <- struct{}{}
+	defer c.unlockTokens()
 	id := c.verified[repo]
 	return id, id > 0
 }
@@ -305,11 +324,10 @@ func (c *Client) repositoryToken(ctx context.Context, repo string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := c.lockTokens(ctx); err != nil {
 		return "", err
 	}
+	defer c.unlockTokens()
 	if t := c.tokens[repo]; t.value != "" && c.now().Add(time.Minute).Before(t.expires) {
 		return t.value, nil
 	}
@@ -383,11 +401,10 @@ func (c *Client) SourceToken(ctx context.Context, repo string) (string, error) {
 // repo. The minted reply must name the pinned ID, or for an owner-approved
 // repository an ID consistent with the one already verified.
 func (c *Client) brokeredToken(ctx context.Context, repo string) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := c.lockTokens(ctx); err != nil {
 		return "", err
 	}
+	defer c.unlockTokens()
 	if t := c.tokens[repo]; t.value != "" && c.now().Add(time.Minute).Before(t.expires) {
 		return t.value, nil
 	}
@@ -429,9 +446,11 @@ func (c *Client) InstallationToken(ctx context.Context, repo string) (Installati
 	if err != nil {
 		return InstallationToken{}, err
 	}
-	c.mu.Lock()
+	if err := c.lockTokens(ctx); err != nil {
+		return InstallationToken{}, err
+	}
 	cached := c.tokens[strings.ToLower(repo)]
-	c.mu.Unlock()
+	c.unlockTokens()
 	if cached.value != token {
 		return InstallationToken{}, errors.New("GitHub installation token changed while minting")
 	}

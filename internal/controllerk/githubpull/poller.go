@@ -655,10 +655,6 @@ type headConfig struct {
 	problem string
 }
 
-// maxConfigProblem bounds the part of a check's text that a head's file
-// determines, well within store.MaxReasonBytes.
-const maxConfigProblem = 1024
-
 // repoConfig is the head's parsed .macserve.json. A head's file is immutable
 // within its repository, so the result is cached while the head is observed.
 func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha string, observed map[string]bool) (headConfig, error) {
@@ -678,19 +674,13 @@ func (p *Poller) repoConfig(ctx context.Context, policy githubwire.Policy, sha s
 // readRepoConfig is repoConfig without the cache, for callers that do not
 // hold mu.
 func (p *Poller) readRepoConfig(ctx context.Context, policy githubwire.Policy, sha string) (config headConfig, err error) {
-	data, found, err := p.options.Client.RegularFile(ctx, policy.Repository, sha, profiles.RepoConfigFile, profiles.MaxRepoConfigBytes)
-	if err != nil && !errors.Is(err, githubapi.ErrUnusableFile) {
+	parsed, problem, err := ReadRepoConfig(ctx, p.options.Client, policy.Repository, sha)
+	if err != nil {
 		return headConfig{}, err
 	}
-	if found {
-		var parsed model.RepoConfig
-		if parsed, err = profiles.ParseRepoConfig(data); err == nil {
-			config.config = &parsed
-		}
-	}
-	if err != nil {
-		problem := strings.TrimPrefix(err.Error(), profiles.ErrRepoConfig.Error()+": ")
-		config.problem = "PR head's .macserve.json is invalid: " + store.BoundUTF8(strings.ToValidUTF8(problem, "\uFFFD"), maxConfigProblem)
+	config.config = parsed
+	if problem != "" {
+		config.problem = "PR head's .macserve.json is invalid: " + problem
 	}
 	return config, nil
 }
