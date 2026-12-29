@@ -79,7 +79,7 @@ type handler struct{ Options }
 // GitHub App: its default-branch head, and a root file at a commit.
 type GitHub interface {
 	DefaultBranchHead(ctx context.Context, repo string) (githubapi.BranchHead, error)
-	RegularFile(ctx context.Context, repo, sha, name string, max int) (data []byte, found bool, err error)
+	githubpull.RepoFiles
 }
 
 var ErrForbidden = errors.New("scope or repository denied")

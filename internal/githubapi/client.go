@@ -47,12 +47,14 @@ type Client struct {
 	repositories map[string]int64
 	owners       map[string]bool
 	// verified holds repository IDs learned for owner-approved repositories
-	// from installation token replies; guarded by tokenLock.
-	verified map[string]int64
-	token    string
-	// tokenLock guards verified and tokens, and is held while a token is
-	// minted, which may take minutes: a caller waits for it only until its own
-	// context ends (lockTokens).
+	// from installation token replies; guarded by verifiedMu, which is never
+	// held across a request.
+	verified   map[string]int64
+	verifiedMu sync.Mutex
+	token      string
+	// tokenLock guards tokens, and is held while a token is minted, which may
+	// take minutes: a caller waits for it only until its own context ends
+	// (lockTokens).
 	tokenLock     chan struct{}
 	tokens        map[string]cachedToken
 	rateMu        sync.Mutex
@@ -242,10 +244,22 @@ func (c *Client) RepositoryID(repo string) (int64, bool) {
 	if id := c.repositories[repo]; id > 0 {
 		return id, true
 	}
-	c.tokenLock <- struct{}{}
-	defer c.unlockTokens()
+	c.verifiedMu.Lock()
+	defer c.verifiedMu.Unlock()
 	id := c.verified[repo]
 	return id, id > 0
+}
+
+// verify records the ID a token reply names for an owner-approved repository,
+// and refuses one that differs from the ID recorded before.
+func (c *Client) verify(repo string, id int64) error {
+	c.verifiedMu.Lock()
+	defer c.verifiedMu.Unlock()
+	if prior := c.verified[repo]; prior != 0 && prior != id {
+		return errors.New("GitHub repository ID changed")
+	}
+	c.verified[repo] = id
+	return nil
 }
 
 func (c *Client) AppID() int64 { return c.appID }
@@ -369,10 +383,9 @@ func (c *Client) repositoryToken(ctx context.Context, repo string) (string, erro
 		if len(reply.Repositories) != 1 || reply.Repositories[0].ID <= 0 || reply.Repositories[0].ID > 9007199254740991 || !strings.EqualFold(reply.Repositories[0].FullName, repo) || !strings.EqualFold(reply.Repositories[0].Owner.Login, owner) {
 			return "", errors.New("GitHub installation token repository scope mismatch")
 		}
-		if prior := c.verified[repo]; prior != 0 && prior != reply.Repositories[0].ID {
-			return "", errors.New("GitHub repository ID changed")
+		if err := c.verify(repo, reply.Repositories[0].ID); err != nil {
+			return "", err
 		}
-		c.verified[repo] = reply.Repositories[0].ID
 	}
 	c.tokens[repo] = cachedToken{reply.Token, reply.Expires}
 	return reply.Token, nil
@@ -420,10 +433,9 @@ func (c *Client) brokeredToken(ctx context.Context, repo string) (string, error)
 			return "", errors.New("GitHub installation token repository scope mismatch")
 		}
 	} else {
-		if prior := c.verified[repo]; prior != 0 && prior != minted.RepositoryID {
-			return "", errors.New("GitHub repository ID changed")
+		if err := c.verify(repo, minted.RepositoryID); err != nil {
+			return "", err
 		}
-		c.verified[repo] = minted.RepositoryID
 	}
 	c.tokens[repo] = cachedToken{minted.Token, minted.ExpiresAt}
 	return minted.Token, nil
