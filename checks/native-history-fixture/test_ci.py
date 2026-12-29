@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -229,6 +230,24 @@ class PublicFailureTests(unittest.TestCase):
                 self.assertEqual(result['monitor_exit'], 1)
                 self.assertEqual(result['command_exit'], 7)
                 self.assertIn('command_exit_nonzero', result['reasons'])
+
+
+class MonitorMessageTests(unittest.TestCase):
+    @unittest.skipIf(os.getuid() == 0, 'the monitor refuses to run as root')
+    def test_failure_message_names_the_reasons(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            result = subprocess.run(
+                [sys.executable, '-I', '-S', '-B', str(Path(__file__).with_name('budget.py')),
+                 '--label', 'go-version', '--seconds', '5', '--rss-mib', '256',
+                 '--log-dir', str(work / 'logs'), '--receipt', str(work / 'receipt.json'),
+                 '--allow-unmeasured', '--', sys.executable, '-I', '-S', '-c',
+                 'import sys,time; print("SECRET", file=sys.stderr); time.sleep(.2); sys.exit(7)'],
+                capture_output=True, text=True, timeout=30)
+            failures = json.loads((work / 'receipt.json').read_text())['failures']
+            self.assertIn('command_exit_nonzero', failures)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, 'budget: failed: ' + ', '.join(failures) + '\n')
 
 
 class SamplingPolicyTests(unittest.TestCase):

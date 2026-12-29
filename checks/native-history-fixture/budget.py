@@ -686,7 +686,9 @@ def main():
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
     if result:
-        print('budget: failed; inspect the new receipt if available', file=sys.stderr)
+        # Failure codes are constant and public (MonitorProblem).
+        print('budget: failed: ' + (', '.join(monitor.failures) or 'receipt_unavailable'),
+              file=sys.stderr)
     return result
 
 
