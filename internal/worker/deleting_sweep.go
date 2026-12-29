@@ -122,9 +122,9 @@ func (e *Engine) sweepStaleDeletingDirs(ctx context.Context, idle bool) (finishe
 	}
 	dir, baseStat, _, err := e.tempDirCache.open(sweepCtx, owner, gid)
 	sweep("job temp dir", dir, baseStat, err, sweepRules{tree: isDeletingDeviceDirName, ibtoold: idle})
-	if idle {
+	if idle && e.sharedTempDir != "" {
 		// The worker's own account, root, owns the shared directory.
-		dir, baseStat, err := openJobTempDir(e.tempDirCache.base, sharedTempDir, uint32(os.Geteuid()))
+		dir, baseStat, err := openOwnedDir("/", e.sharedTempDir, uint32(os.Geteuid()))
 		sweep(sharedTempDir, dir, baseStat, err, sweepRules{tree: isSimulatorTempDirName, shared: true})
 	}
 	return finished
@@ -224,9 +224,9 @@ func sweepLeftovers(ctx context.Context, dir *os.File, baseStat unix.Stat_t, own
 // removeDirSameDevice recursively removes directory name beneath parentFD
 // using descriptor-relative operations without following symlinks. listed is
 // the directory's lstat the caller judged: another directory opened under the
-// name is refused untouched, as is any entry on another device at every
-// level. ctx is checked between entries so a single tree cannot overrun the
-// sweep deadline.
+// name is refused untouched, as is any entry on another device or of another
+// owner at every level. ctx is checked between entries so a single tree
+// cannot overrun the sweep deadline.
 // A directory cut short gets back the mtime it was opened with, which the
 // removals reset, so that the tree stays stale and the next sweep continues it.
 func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed *unix.Stat_t) error {
@@ -278,6 +278,10 @@ func removeDirSameDevice(ctx context.Context, parentFD int, name string, listed 
 		}
 		if st.Dev != listed.Dev {
 			failures.add(fmt.Errorf("%s: foreign filesystem", strconv.Quote(entryName)))
+			continue
+		}
+		if st.Uid != listed.Uid {
+			failures.add(fmt.Errorf("%s: foreign ownership", strconv.Quote(entryName)))
 			continue
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {

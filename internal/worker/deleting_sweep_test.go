@@ -23,10 +23,8 @@ func tempDirFixture(t *testing.T) (base, raw, realDir string) {
 	}
 	raw = "/var/folders/ab/cdef0123456789/T/"
 	realDir = filepath.Join(base, "private", "var", "folders", "ab", "cdef0123456789", "T")
-	for _, dir := range []string{realDir, filepath.Join(base, sharedTempDir)} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
 	}
 	return base, raw, realDir
 }
@@ -482,12 +480,54 @@ func TestRecoverKeepsForeignIBToolPipes(t *testing.T) {
 	}
 }
 
+// sharedSweepFixture is an idleSweepFixture that also sweeps the returned
+// directory as sharedTempDir.
+func sharedSweepFixture(t *testing.T, now *time.Time) (*Engine, string, *[]string) {
+	t.Helper()
+	engine, _, logs := idleSweepFixture(t, &fakeRunner{}, now)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.sharedTempDir = dir
+	return engine, dir, logs
+}
+
+// A simulator directory that holds another account's file stays, with the
+// file, and is logged: the worker is root and could remove both.
+func TestRecoverKeepsForeignEntriesInsideSimulatorLeftovers(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	engine, shared, logs := sharedSweepFixture(t, &now)
+	dir := filepath.Join(shared, "com.apple.launchd.uDKKWYh0Eu")
+	agedDir(t, dir, now.Add(-2*time.Hour))
+	foreign := filepath.Join(dir, "data", "foreign")
+	if err := os.WriteFile(foreign, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := lstatAt
+	t.Cleanup(func() { lstatAt = saved })
+	lstatAt = func(fd int, name string, st *unix.Stat_t, flags int) error {
+		err := saved(fd, name, st, flags)
+		if err == nil && name == "foreign" {
+			st.Uid++
+		}
+		return err
+	}
+	if err := engine.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireEntry(t, foreign, true)
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], "foreign ownership") {
+		t.Fatalf("logs = %v", *logs)
+	}
+}
+
 // #273: every simulator boot leaves directories in /private/var/tmp.
 func TestRecoverSweepsSimulatorLeftoversInSharedTempDir(t *testing.T) {
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-2 * time.Hour)
-	engine, _, logs := idleSweepFixture(t, &fakeRunner{}, &now)
-	path := func(name string) string { return filepath.Join(engine.tempDirCache.base, sharedTempDir, name) }
+	engine, shared, logs := sharedSweepFixture(t, &now)
+	path := func(name string) string { return filepath.Join(shared, name) }
 
 	device := path("com.apple.CoreSimulator.SimDevice.11111111-2222-3333-4444-555555555555")
 	launchd := path("com.apple.launchd.uDKKWYh0Eu")
@@ -546,8 +586,8 @@ func TestRecoverSweepsSimulatorLeftoversInSharedTempDir(t *testing.T) {
 // A backlog larger than one sweep's time is continued at the next Recover.
 func TestRecoverContinuesASharedTempDirSweepCutShort(t *testing.T) {
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-	engine, _, _ := idleSweepFixture(t, &fakeRunner{}, &now)
-	dir := filepath.Join(engine.tempDirCache.base, sharedTempDir, "com.apple.launchd.uDKKWYh0Eu")
+	engine, shared, _ := sharedSweepFixture(t, &now)
+	dir := filepath.Join(shared, "com.apple.launchd.uDKKWYh0Eu")
 	agedDir(t, dir, now.Add(-2*time.Hour))
 	saved := lstatAt
 	t.Cleanup(func() { lstatAt = saved })

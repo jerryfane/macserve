@@ -105,7 +105,7 @@ type Engine struct {
 	// sweepMu avoids concurrent sweeps racing on the same Deleting-* entries
 	// when multiple lanes finish together.
 	sweepMu sync.Mutex
-	// nextIdleSweep is when Recover next sweeps the job temp dir (sweepIdle);
+	// nextIdleSweep is when Recover next sweeps the job account's leftovers (sweepIdle);
 	// only Recover, which never runs twice at once, uses it.
 	nextIdleSweep time.Time
 	// sweepLog logs non-fatal sweep failures (log.Printf when nil).
@@ -115,6 +115,9 @@ type Engine struct {
 	// points nativeRunner engines at defaultJobTempDirCache; tests install a
 	// cache configured once for a temp root.
 	tempDirCache *jobTempDirCache
+	// sharedTempDir is the directory whose simulator leftovers the idle sweep
+	// removes: the constant for the native runner, else empty and not swept.
+	sharedTempDir string
 	// workspaceMonitorInterval overrides the 5 s workspace budget monitor
 	// ticker in tests when positive.
 	workspaceMonitorInterval time.Duration
@@ -317,6 +320,7 @@ func New(options Options) (*Engine, error) {
 	e := &Engine{options: options, root: root, exports: exports, workspaces: workspaces, lock: lock, recording: map[string]*Result{}, verified: map[string]string{}, running: map[string]*laneEntry{}, changed: make(chan struct{}), recoverTurn: make(chan struct{}, 1), mounts: mounttable.Read, pause: contextPause}
 	if _, native := options.Runner.(*nativeRunner); native {
 		e.tempDirCache = &defaultJobTempDirCache
+		e.sharedTempDir = sharedTempDir
 	}
 	if lanes, ok := options.Runner.(laneRunner); ok {
 		// Every lane census first has the running parallel-testing and
@@ -460,7 +464,7 @@ func (e *Engine) registryNames() ([]string, error) {
 // unattributed; once it settles, admission is checked once more, and a
 // refused cleanup keeps the admission's refusal. Passing admission ends a
 // drain. Before the admission check, and whatever its verdict, it sweeps the
-// job temp dir when that is due (sweepIdle).
+// job account's leftovers when that is due (sweepIdle).
 func (e *Engine) Recover(ctx context.Context) error {
 	e.mu.Lock()
 	if e.closed {

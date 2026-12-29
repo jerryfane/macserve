@@ -270,7 +270,8 @@ running build can hold such a pipe for longer than an hour, so the post-job swee
 job, leaves them alone. For the same reason only the idle sweep removes what the job account's simulators leave
 in `/private/var/tmp` at every boot: directories named `com.apple.launchd.<10 letters or digits>` and
 `com.apple.CoreSimulator.SimDevice.<UDID>`, under the same age and filesystem rules and within the same 15 s
-budget. Every account writes there; entries of other accounts are skipped.
+budget. Every account writes there; entries of other accounts are skipped, and one inside such a directory
+keeps the directory.
 
 Reset holds the exclusive broker lock, updates the audited baseline, retries owned-resource cleanup
 and clears the marker only after full clean verification. It removes recorded simulator UDIDs; for an

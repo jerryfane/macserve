@@ -29,15 +29,15 @@ func canonicalJobTempDir(raw string) (string, error) {
 	return tmp, nil
 }
 
-// openJobTempDir opens canonicalPath beneath base ("/" in production) without
+// openOwnedDir opens canonicalPath beneath base ("/" in production) without
 // following any symlink along its ancestors or at the leaf, and verifies that
-// the opened directory is owned by jobUID.
-func openJobTempDir(base, canonicalPath string, jobUID uint32) (*os.File, unix.Stat_t, error) {
+// the opened directory is owned by owner.
+func openOwnedDir(base, canonicalPath string, owner uint32) (*os.File, unix.Stat_t, error) {
 	if base == "" {
 		base = "/"
 	}
 	if !filepath.IsAbs(canonicalPath) || filepath.Clean(canonicalPath) != canonicalPath || canonicalPath == "/" {
-		return nil, unix.Stat_t{}, errors.New("invalid job temporary directory path")
+		return nil, unix.Stat_t{}, fmt.Errorf("invalid directory path %s", strconv.Quote(canonicalPath))
 	}
 	fd, err := unix.Openat(unix.AT_FDCWD, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -48,7 +48,7 @@ func openJobTempDir(base, canonicalPath string, jobUID uint32) (*os.File, unix.S
 		next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		unix.Close(fd)
 		if e != nil {
-			return nil, unix.Stat_t{}, fmt.Errorf("job temp dir %s: component %s: %w", canonicalPath, strconv.Quote(part), e)
+			return nil, unix.Stat_t{}, fmt.Errorf("%s: component %s: %w", canonicalPath, strconv.Quote(part), e)
 		}
 		fd = next
 	}
@@ -56,15 +56,15 @@ func openJobTempDir(base, canonicalPath string, jobUID uint32) (*os.File, unix.S
 	var st unix.Stat_t
 	if err := fstatFD(fd, &st); err != nil {
 		file.Close()
-		return nil, unix.Stat_t{}, fmt.Errorf("stat job temp dir %s: %w", canonicalPath, err)
+		return nil, unix.Stat_t{}, fmt.Errorf("stat %s: %w", canonicalPath, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		file.Close()
-		return nil, unix.Stat_t{}, errors.New("job temporary directory is not a directory")
+		return nil, unix.Stat_t{}, fmt.Errorf("%s is not a directory", canonicalPath)
 	}
-	if st.Uid != jobUID {
+	if st.Uid != owner {
 		file.Close()
-		return nil, unix.Stat_t{}, fmt.Errorf("job temporary directory owned by uid %d, want %d", st.Uid, jobUID)
+		return nil, unix.Stat_t{}, fmt.Errorf("%s owned by uid %d, want %d", canonicalPath, st.Uid, owner)
 	}
 	return file, st, nil
 }
@@ -100,7 +100,7 @@ func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.
 	c.mu.Unlock()
 
 	if cached != "" {
-		if f, st, err := openJobTempDir(c.base, cached, jobUID); err == nil {
+		if f, st, err := openOwnedDir(c.base, cached, jobUID); err == nil {
 			return f, st, cached, nil
 		}
 		c.mu.Lock()
@@ -118,7 +118,7 @@ func (c *jobTempDirCache) open(ctx context.Context, jobUID, jobGID uint32) (*os.
 	if err != nil {
 		return nil, unix.Stat_t{}, "", err
 	}
-	f, st, err := openJobTempDir(c.base, canonical, jobUID)
+	f, st, err := openOwnedDir(c.base, canonical, jobUID)
 	if err != nil {
 		return nil, unix.Stat_t{}, "", err
 	}

@@ -384,6 +384,36 @@ func TestSignCleansUpOnToolFailure(t *testing.T) {
 	}
 }
 
+// A signer killed during a signing leaves its private archive copy; the next
+// start removes it and signing still works.
+func TestClearWorkRemovesKilledSignings(t *testing.T) {
+	w := newWorld(t)
+	if err := w.engine.ClearWork(); err != nil {
+		t.Fatalf("without a work directory: %v", err)
+	}
+	base := filepath.Join(w.config.StateDir, "work")
+	left := filepath.Join(base, "job-killed-0011223344556677")
+	if err := os.MkdirAll(left, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(left, "archive.tar"), []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.engine.ClearWork(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
+		t.Fatalf("work directories left: %v %v", entries, err)
+	}
+	signed, err := w.sign(w.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signed.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Ready requires the configured identity after unlocking.
 func TestReadyRequiresIdentity(t *testing.T) {
 	w := newWorld(t)
