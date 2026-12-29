@@ -398,6 +398,78 @@ func (e *escalation) survivor(p processSample, sampled time.Time) bool {
 // bound.
 func (e *escalation) settled(sampled time.Time) bool { return !sampled.Before(e.settleUntil) }
 
+// quiesceView is what one quiesce makes of a snapshot.
+type quiesceView struct {
+	tolerated []processSample // signalled, never awaited
+	residual  []processSample // signalled until gone
+	// leaving reports a process that is not signalled but may still be
+	// listed: the snapshot is not an empty one.
+	leaving bool
+	// verify, if set, decides right before p's signal whether to send it;
+	// the next snapshot judges a process that was left out.
+	verify func(p processSample) bool
+	// remain is the error for a residual process that survived its SIGKILL
+	// (survivor) or is still listed past the settle bound.
+	remain func(survivor bool) error
+}
+
+// settle is the census-and-settle loop of every quiesce, begun at begun: look
+// judges each fresh snapshot (settled: it is past the settle bound), its
+// residual processes are signalled by escalation, and a second empty snapshot
+// after a settling interval ends it. Never waive a failed observation, signal,
+// changed baseline or deadline as successful cleanup. look's errors are
+// returned as they are.
+func (s *processScope) settle(ctx context.Context, begun time.Time, look func(samples []processSample, settled bool) (quiesceView, error)) error {
+	e := newEscalation(begun, s.grace)
+	empty := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(ErrCleanup, err)
+		}
+		sampled := time.Now()
+		samples, err := s.sample(ctx)
+		if err != nil {
+			return errors.Join(ErrCleanup, err)
+		}
+		v, err := look(samples, e.settled(sampled))
+		if err != nil {
+			return err
+		}
+		for _, p := range v.tolerated {
+			if err := e.send(ctx, s.signal, p); err != nil {
+				return errors.Join(ErrCleanup, err)
+			}
+		}
+		if len(v.residual) == 0 {
+			if empty && !v.leaving {
+				return nil
+			}
+			empty = !v.leaving
+		} else {
+			survivor := slices.ContainsFunc(v.residual, func(p processSample) bool { return e.survivor(p, sampled) })
+			if survivor || e.settled(sampled) {
+				return v.remain(survivor)
+			}
+			empty = false
+			for _, p := range v.residual {
+				if v.verify != nil && !v.verify(p) {
+					continue
+				}
+				if err := e.send(ctx, s.signal, p); err != nil {
+					return errors.Join(ErrCleanup, err)
+				}
+			}
+		}
+		timer := time.NewTimer(s.interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(ErrCleanup, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
 // quiesce terminates residual job processes by escalation: SIGTERM within the
 // first grace, SIGKILL after, and an instance still listed a grace after its
 // SIGKILL completed is a survivor. An instance that first appears late, such
@@ -413,64 +485,23 @@ func (e *escalation) settled(sampled time.Time) bool { return !sampled.Before(e.
 // (heard respawns every second, the CoreSimulator/CoreDevice stack within
 // seconds).
 func (s *processScope) quiesce(ctx context.Context) error {
-	e := newEscalation(time.Now(), s.grace)
-	// Require a second empty snapshot after a settling interval. Never waive a
-	// failed observation, signal, changed baseline or deadline as successful cleanup.
-	empty := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(ErrCleanup, err)
-		}
-		sampled := time.Now()
-		samples, err := s.sample(ctx)
-		if err != nil {
-			return errors.Join(ErrCleanup, err)
-		}
+	return s.settle(ctx, time.Now(), func(samples []processSample, _ bool) (quiesceView, error) {
 		c, err := s.census(ctx, samples)
 		if err != nil {
-			return errors.Join(ErrCleanup, err)
+			return quiesceView{}, errors.Join(ErrCleanup, err)
 		}
-		for _, p := range c.tolerated {
-			if err := e.send(ctx, s.signal, p); err != nil {
-				return errors.Join(ErrCleanup, err)
+		// A snapshot whose only refused processes vanished before
+		// verification is not settled; nothing is left to signal.
+		return quiesceView{tolerated: c.tolerated, residual: c.residual, leaving: len(c.vanished) != 0, remain: func(survivor bool) error {
+			if c.unresolved {
+				return errors.Join(ErrCleanup, s.relaunchUnverified(c))
 			}
-		}
-		if len(c.residual) == 0 {
-			// A snapshot whose only refused processes vanished before
-			// verification is not settled; nothing is left to signal.
-			if empty && len(c.vanished) == 0 {
-				return nil
+			if survivor {
+				return s.contaminated("job processes remain after termination", c)
 			}
-			empty = len(c.vanished) == 0
-		} else {
-			survivor := false
-			for _, p := range c.residual {
-				survivor = survivor || e.survivor(p, sampled)
-			}
-			if survivor || e.settled(sampled) {
-				if c.unresolved {
-					return errors.Join(ErrCleanup, s.relaunchUnverified(c))
-				}
-				if survivor {
-					return s.contaminated("job processes remain after termination", c)
-				}
-				return s.contaminated("job processes keep appearing after termination", c)
-			}
-			empty = false
-			for _, p := range c.residual {
-				if err := e.send(ctx, s.signal, p); err != nil {
-					return errors.Join(ErrCleanup, err)
-				}
-			}
-		}
-		timer := time.NewTimer(s.interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(ErrCleanup, ctx.Err())
-		case <-timer.C:
-		}
-	}
+			return s.contaminated("job processes keep appearing after termination", c)
+		}}, nil
+	})
 }
 
 func (r *nativeRunner) Quiesce(ctx context.Context) error {

@@ -210,76 +210,45 @@ func (r *nativeRunner) QuiesceIdleAgents(ctx context.Context) error {
 // tolerated launch, and a snapshot holding anything else ends it
 // (errIdleAgentsRefused) before any signal of that snapshot.
 func (s *processScope) quiesceIdleAgents(ctx context.Context) error {
-	launchd, err := s.launchdUnique()
-	if err != nil {
-		return fmt.Errorf("%w: launchd's kernel lineage is unavailable: %w", errIdleAgentsRefused, err)
-	}
-	e := newEscalation(time.Now(), s.grace)
-	empty := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(ErrCleanup, err)
-		}
-		sampled := time.Now()
-		samples, err := s.sample(ctx)
-		if err != nil {
-			return errors.Join(ErrCleanup, err)
+	var launchd uint64 // no process has unique ID 0
+	return s.settle(ctx, time.Now(), func(samples []processSample, _ bool) (quiesceView, error) {
+		if launchd == 0 {
+			var err error
+			if launchd, err = s.launchdUnique(samples); err != nil {
+				return quiesceView{}, fmt.Errorf("%w: launchd's kernel lineage is unavailable: %w", errIdleAgentsRefused, err)
+			}
 		}
 		c, err := s.census(ctx, samples)
 		if err != nil {
-			return errors.Join(ErrCleanup, err)
+			return quiesceView{}, errors.Join(ErrCleanup, err)
 		}
-		if len(c.residual) == 0 {
-			// A snapshot whose only refused processes vanished before
-			// verification is not settled.
-			if empty && len(c.vanished) == 0 {
-				return nil
-			}
-			empty = len(c.vanished) == 0
-		} else {
-			if !c.unresolved || slices.ContainsFunc(c.residual, func(p processSample) bool { return !s.idleAgent(p, launchd) }) {
-				return fmt.Errorf("%w: not every unattributed process is a verified idle agent beside an audited process gone without a verified relaunch (unattributed: %s)", errIdleAgentsRefused, clip(s.candidateList(c.residual), relaunchDetailBytes))
-			}
-			if e.settled(sampled) || slices.ContainsFunc(c.residual, func(p processSample) bool { return e.survivor(p, sampled) }) {
-				return errors.Join(ErrCleanup, s.relaunchUnverified(c))
-			}
-			empty = false
-			for _, p := range c.residual {
-				// Verified again for its own instance right before its
-				// signal: one that no longer is (it exited, or its PID
-				// now names another process) is not signalled, and the
-				// next snapshot judges whatever is listed then.
-				if !s.idleAgent(p, launchd) {
-					continue
-				}
-				if err := e.send(ctx, s.signal, p); err != nil {
-					return errors.Join(ErrCleanup, err)
-				}
-			}
+		idle := func(p processSample) bool { return s.idleAgent(p, launchd) }
+		if len(c.residual) != 0 && (!c.unresolved || slices.ContainsFunc(c.residual, func(p processSample) bool { return !idle(p) })) {
+			return quiesceView{}, fmt.Errorf("%w: not every unattributed process is a verified idle agent beside an audited process gone without a verified relaunch (unattributed: %s)", errIdleAgentsRefused, clip(s.candidateList(c.residual), relaunchDetailBytes))
 		}
-		timer := time.NewTimer(s.interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(ErrCleanup, ctx.Err())
-		case <-timer.C:
-		}
-	}
+		// Each is verified again for its own instance right before its
+		// signal: one that no longer is an idle agent (it exited, or its
+		// PID now names another process) is not signalled.
+		return quiesceView{residual: c.residual, leaving: len(c.vanished) != 0, verify: idle, remain: func(bool) error {
+			return errors.Join(ErrCleanup, s.relaunchUnverified(c))
+		}}, nil
+	})
 }
 
 // launchdUnique returns launchd's kernel unique ID, read for the PID 1
-// instance the kernel lists now; unique IDs are never reused within a boot.
-// It fails without kernel lineage, kernel facts or a loaded baseline, and
-// then no process is an idle agent.
-func (s *processScope) launchdUnique() (uint64, error) {
+// instance samples list; unique IDs are never reused within a boot. Only its
+// identity is read, never its signature or executable. It fails without
+// kernel lineage, kernel facts or a loaded baseline, and then no process is
+// an idle agent.
+func (s *processScope) launchdUnique(samples []processSample) (uint64, error) {
 	if s.lineage == nil || s.agents == nil || s.baseline.Launchd == nil {
 		return 0, errors.New("kernel lineage, kernel facts or a loaded baseline unavailable")
 	}
-	facts, err := s.agents.kernel(1)
-	if err != nil {
-		return 0, err
+	i := slices.IndexFunc(samples, func(p processSample) bool { return p.pid == 1 })
+	if i < 0 {
+		return 0, errors.New("PID 1 is not listed")
 	}
-	unique, _, err := s.lineage(1, facts.start)
+	unique, _, err := s.lineage(1, samples[i].start)
 	return unique, err
 }
 

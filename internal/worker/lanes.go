@@ -621,26 +621,16 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 	s := r.scope
 	begun := time.Now()
 	window, running := tracker.quiesce(jobID, begun)
-	e := newEscalation(begun, s.grace)
 	// identified holds the crash agents kernel facts have named so far.
 	identified := map[processInstance]bool{}
-	empty := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(ErrCleanup, err)
-		}
-		sampled := time.Now()
-		samples, err := s.sample(ctx)
-		if err != nil {
-			return errors.Join(ErrCleanup, err)
-		}
+	return s.settle(ctx, begun, func(samples []processSample, settled bool) (quiesceView, error) {
 		tracker.update(samples)
 		mine, labelled, _ := tracker.classify(samples, jobID)
 		exiting := false
 		if running {
 			agents, leaving, err := r.crashResidue(ctx, samples, labelled, []crashWindow{window})
 			if err != nil {
-				return errors.Join(ErrCleanup, err)
+				return quiesceView{}, errors.Join(ErrCleanup, err)
 			}
 			for _, p := range slices.Concat(agents, leaving) {
 				identified[processInstance{p.pid, p.start}] = true
@@ -651,42 +641,16 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 			// waited for only until the settle bound, as it may not be the
 			// job's (#439).
 			exiting = len(leaving) != 0 || slices.ContainsFunc(r.unreadableExiting(samples, labelled, []crashWindow{window}), func(p processSample) bool {
-				return identified[processInstance{p.pid, p.start}] || !e.settled(sampled)
+				return identified[processInstance{p.pid, p.start}] || !settled
 			})
 		}
-		if len(mine) == 0 {
-			// A crash agent on its way out is not signalled, but the
-			// snapshot that lists it is not an empty one.
-			if empty && !exiting {
-				return nil
-			}
-			empty = !exiting
-		} else {
-			empty = false
-			survivor := false
-			for _, p := range mine {
-				survivor = survivor || e.survivor(p, sampled)
-			}
+		return quiesceView{residual: mine, leaving: exiting, remain: func(survivor bool) error {
 			if survivor {
 				return s.contaminated("job processes remain after lane termination", processCensus{residual: mine})
 			}
-			if e.settled(sampled) {
-				return s.contaminated("job processes keep appearing after lane termination", processCensus{residual: mine})
-			}
-			for _, p := range mine {
-				if err := e.send(ctx, s.signal, p); err != nil {
-					return errors.Join(ErrCleanup, err)
-				}
-			}
-		}
-		timer := time.NewTimer(s.interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(ErrCleanup, ctx.Err())
-		case <-timer.C:
-		}
-	}
+			return s.contaminated("job processes keep appearing after lane termination", processCensus{residual: mine})
+		}}, nil
+	})
 }
 
 // unattributedCensus is the census of samples without any job's labelled

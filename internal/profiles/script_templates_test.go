@@ -293,13 +293,12 @@ func TestScriptPrebuildOptOut(t *testing.T) {
 	// resolution stay.
 	config := parseConfig(t, withPrebuild("false"))
 	off, err := profiles.Derive(a.Profile, config)
-	if err != nil || !reflect.DeepEqual(off.Prepare, base.Prepare[:len(base.Prepare)-1]) || !reflect.DeepEqual(off.Run, base.Run) || !reflect.DeepEqual(off.Artifacts, base.Artifacts) {
-		t.Fatalf("prebuild:false derived %+v %v", off, err)
+	wantPrepare := []model.Command{
+		{Executable: "/Library/macserve/tools/xcodegen", Args: []string{"generate", "--spec", "project.yml"}},
+		{Executable: "/usr/bin/xcrun", Args: []string{"xcodebuild", "-project", "Herdr.xcodeproj", "-scheme", "Herdr", "-resolvePackageDependencies"}},
 	}
-	for _, c := range off.Prepare {
-		if c.Args[len(c.Args)-1] == "build" {
-			t.Fatalf("prebuild:false kept the build: %q", off.Prepare)
-		}
+	if err != nil || !reflect.DeepEqual(off.Prepare, wantPrepare) || !reflect.DeepEqual(off.Run, base.Run) || !reflect.DeepEqual(off.Artifacts, base.Artifacts) {
+		t.Fatalf("prebuild:false derived %+v %v", off, err)
 	}
 	// The receipt re-derivation round-trips through JSON and verifies.
 	recipe := model.RepoRecipe{ConfigSHA256: strings.Repeat("0", 64), Config: config, WorkDir: off.WorkDir, Prepare: off.Prepare, Run: off.Run, Shard: "duo-screenshots"}
