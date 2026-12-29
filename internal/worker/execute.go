@@ -342,7 +342,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		// Stop simulators and all escaped/orphan job-UID writers before running
 		// the pinned extractor. A second UID barrier follows that subprocess.
 		quietErr := e.stopWriters(finalCtx, &x.manifest, job.ID)
-		if watchErr := e.stopDeviceWatch(finalCtx, job.ID, false); watchErr != nil {
+		if watchErr := e.stopDeviceWatch(job.ID); watchErr != nil {
 			quietErr = errors.Join(quietErr, e.quarantine(watchErr))
 		}
 		cut("stop job processes", quietErr)
