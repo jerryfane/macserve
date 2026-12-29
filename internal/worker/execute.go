@@ -586,18 +586,20 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		if interval <= 0 {
 			interval = 5 * time.Second
 		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
 		for {
 			select {
 			case <-monitorCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
+				started := time.Now()
 				if err := x.budget(e.options.MaxWorkspaceBytes); err != nil {
 					diskFailure <- err
 					cancel()
 					return
 				}
+				timer.Reset(workspaceScanPause(interval, time.Since(started)))
 			}
 		}
 	}()
@@ -1033,6 +1035,19 @@ func noSymlinkPath(root *os.Root, name string) error {
 		}
 	}
 	return nil
+}
+
+// maxWorkspaceScanPause bounds the pause between two monitor scans, and so
+// how long a workspace can grow unseen.
+const maxWorkspaceScanPause = 30 * time.Second
+
+// workspaceScanPause is the pause after a monitor scan that took took: 19
+// times as long, so that scanning takes about a twentieth of one core at
+// most, but at least interval and at most maxWorkspaceScanPause. A scan opens
+// every directory: a UI test's workspace takes most of a second, which every
+// five seconds was most of the worker's CPU time (#272).
+func workspaceScanPause(interval, took time.Duration) time.Duration {
+	return max(interval, min(19*took, maxWorkspaceScanPause))
 }
 
 // workspaceBudget charges every regular file and symlink in the workspace
