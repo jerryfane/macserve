@@ -388,7 +388,7 @@ func nativeCommand(timeout time.Duration, output io.Writer, path string, args ..
 	cmd.Env = nativeEnv()
 	cmd.Stdin = os.Stdin
 	cmd.Stdout, cmd.Stderr = output, output
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = 30 * time.Second // a loaded host closes output late (#271)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s failed: %w", path, err)
 	}

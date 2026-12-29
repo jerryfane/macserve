@@ -20,7 +20,12 @@ var (
 // Like `cms -D` it does not verify the CMS signature: the profile file's
 // owner and mode are the trust boundary (Options.CheckProfileFile), and
 // parseProfile checks its team, App ID and certificate.
+//
+// Unlike `cms -D` it refuses BER, which some older Apple profiles use (#260).
 func decodeProfileCMS(der []byte) ([]byte, error) {
+	if len(der) > 1 && der[0] == 0x30 && der[1] == 0x80 {
+		return nil, errors.New("profile CMS is BER-encoded (indefinite length), but the signer reads only DER: generate the profile again in the Apple developer portal and download it")
+	}
 	// encoding/asn1 ignores explicit tags on RawValue fields, so Content
 	// is the [0] element itself and its body is the SignedData.
 	var info struct {
