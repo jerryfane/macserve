@@ -312,6 +312,28 @@ func TestOwnerRerunRefusesInvalidConfig(t *testing.T) {
 	}
 }
 
+// A shard that runs from a build's products is refused for the file too, not
+// for the products the refused build cannot have.
+func TestOwnerRerunNamesInvalidConfigBeforeMissingProducts(t *testing.T) {
+	f := newMatrixFixture(t, buildOncePolicy())
+	sha := headSHA('1')
+	f.pull(matrixRepo, matrixPull(1, sha), matrixConfig)
+	f.poll(t)
+	// The runs predate the refusal, as after an upgrade: only a run that was
+	// admitted or waited once is bound to its pull request.
+	f.remote.mu.Lock()
+	f.remote.files[matrixRepo+"@"+sha] = `{"version":2}`
+	f.remote.mu.Unlock()
+	f.restart(t)
+	f.poll(t)
+	if run := f.runsByCheck(t, sha)["mac-evidence/"+uiTemplate+"/ipad"]; run.Blocked == "" {
+		t.Fatalf("shard at a head now invalid: %+v", run)
+	}
+	if _, started, err := f.p.Rerun(context.Background(), matrixRepoID, matrixRepo, sha, uiTemplate, "ipad", f.options.Now()); started || !errors.Is(err, ErrIneligible) {
+		t.Fatalf("rerun at an invalid head: started %v, %v", started, err)
+	}
+}
+
 // Every check of a head whose .macserve.json is invalid, too large or no
 // regular file says what is wrong with it, the build template's included, and
 // none starts a job, a requested one neither (#160, #400, #401).

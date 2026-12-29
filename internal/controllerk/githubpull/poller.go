@@ -1069,7 +1069,9 @@ func (p *Poller) pollRepository(ctx context.Context, policy githubwire.Policy, o
 				// A draft gets no check of a held-back entry, so no refusal
 				// either: it would outlive a retarget to an allowed base. A
 				// check the head already has, whichever policy revision or
-				// pins its run had, is still replaced by the refusal.
+				// pins its run had, is still replaced by the refusal. Not so
+				// after the entry moved to another tier: its check has another
+				// name then, and the old one is no longer a policy check.
 				runs, err := p.options.Store.GitHubRunsByHead(ctx, policy.RepositoryID, "", pull.HeadSHA, run.Profile, run.Shard)
 				if err != nil {
 					return atHead(pull, run, err)
@@ -1232,7 +1234,7 @@ func (p *Poller) admitMatrix(ctx context.Context, policy githubwire.Policy, pull
 	if skipped, failure, err := p.skipRun(ctx, policy, pull, entry, input, observed, currentKeys, now); skipped || err != nil {
 		return failure, err
 	}
-	if reason := shardProblem(config, input.Admission.Profile); reason != "" {
+	if reason := configProblem(config, input.Admission.Profile); reason != "" {
 		currentKeys[key] = false
 		return p.options.Store.BlockGitHub(ctx, input.Run, reason, now), nil
 	}
@@ -1551,16 +1553,22 @@ func (p *Poller) templateProblem(ctx context.Context, policy githubwire.Policy, 
 		return "", nil
 	}
 	head, err := p.repoConfig(ctx, policy, input.Run.SHA, observed)
-	return head.problem, err
+	if err != nil {
+		return "", err
+	}
+	return configProblem(head, input.Admission.Profile), nil
 }
 
-// shardProblem is why a matrix entry's admitted snapshot cannot run at a head
-// whose .macserve.json is head (problem set: invalid; no config and no
-// problem: missing), "" when the worker derives its recipe. profiles.Derive,
-// which the worker repeats, is the one authority on which shards a file
-// declares.
-func shardProblem(head headConfig, snapshot model.Profile) string {
-	if head.problem != "" {
+// configProblem is why an admitted snapshot cannot run at a head whose
+// .macserve.json is head (problem set: invalid; no config and no problem:
+// missing), "" when it can. Only templates read the file, and only a matrix
+// entry's shard needs one that declares it: profiles.Derive, which the worker
+// repeats, is the one authority on which shards a file declares.
+func configProblem(head headConfig, snapshot model.Profile) string {
+	if snapshot.Template == nil {
+		return ""
+	}
+	if head.problem != "" || snapshot.Shard == "" {
 		return head.problem
 	}
 	if head.config == nil {
@@ -1649,18 +1657,7 @@ func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha,
 			if !eligible(policy, pull) || pull.Number != number || pull.HeadSHA != run.SHA || run.Shard != "" && policy.HoldsBack(policy.Tier(run.Profile, run.Shard), pull.Draft, pull.Labels) {
 				continue
 			}
-			var products *model.ProductsRef
-			if build := policy.Build(run.Profile, run.Shard); build != "" {
-				s, err := p.supply(ctx, policy, pull, build)
-				if err != nil {
-					return store.GitHubRun{}, false, err
-				}
-				if s.products == nil {
-					return store.GitHubRun{}, false, ErrNoProducts
-				}
-				products = s.products
-			}
-			input, err := p.admission(policy, pull, run.Profile, run.Shard, products)
+			input, err := p.admission(policy, pull, run.Profile, run.Shard, nil)
 			if errors.Is(err, ErrIneligible) {
 				continue
 			} else if err != nil {
@@ -1669,13 +1666,27 @@ func (p *Poller) Rerun(ctx context.Context, repositoryID int64, repository, sha,
 			if input.Run.Key != run.Key {
 				continue
 			}
+			// The file before the products: a build that the file refuses
+			// has none, and rerunning it would not help.
 			if snapshot := input.Admission.Profile; snapshot.Template != nil {
 				head, err := p.readRepoConfig(ctx, policy, run.SHA)
 				if err != nil {
 					return store.GitHubRun{}, false, err
 				}
-				if head.problem != "" || run.Shard != "" && shardProblem(head, snapshot) != "" {
+				if configProblem(head, snapshot) != "" {
 					return store.GitHubRun{}, false, ErrIneligible
+				}
+			}
+			if build := policy.Build(run.Profile, run.Shard); build != "" {
+				s, err := p.supply(ctx, policy, pull, build)
+				if err != nil {
+					return store.GitHubRun{}, false, err
+				}
+				if s.products == nil {
+					return store.GitHubRun{}, false, ErrNoProducts
+				}
+				if input, err = p.admission(policy, pull, run.Profile, run.Shard, s.products); err != nil {
+					return store.GitHubRun{}, false, err
 				}
 			}
 			input.Mode = "rerun"
