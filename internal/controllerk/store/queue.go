@@ -322,7 +322,7 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 	order := s.claimOrder(fair, classes)
 	job, ok := claimable(order, concurrentScripts >= model.MaxConcurrentScripts)
 	held := ""
-	if ok && holdSimulators && job.Request.Kind.UsesSimulator() && !(job.Exclusive() && len(running) > 0) {
+	if ok && holdSimulators && job.Request.Kind.UsesSimulator() {
 		held = job.ID
 		job, ok = passHeld(order, job, s.heldPassed(), running, gate, lanes)
 	}
@@ -364,7 +364,7 @@ func (s *Store) Claim(ctx context.Context, workerEpoch string, now time.Time, la
 		return model.Job{}, err
 	}
 	s.countPass(job, fair, classes)
-	s.notePassed(held, fair)
+	s.notePassed(held)
 	return job, nil
 }
 
