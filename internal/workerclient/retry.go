@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -104,6 +105,26 @@ func retry(ctx context.Context, clock *leaseClock, attempt func(context.Context)
 		if wait(ctx, delay) != nil {
 			return err
 		}
+		delay = min(2*delay, maxRetryBackoff)
+	}
+}
+
+// deliverRetrying is deliverReply, sent again after a backoff until ctx ends
+// when it failed transiently or with a conflict (409: an earlier attempt that
+// timed out here may still be ending the lease at the controller). The
+// controller accepts a repeated artifact and completion. An undelivered
+// completion ends the worker, which exits only after its other lanes: by then
+// the controller has interrupted the job and its result is lost (#210).
+func (c *Client) deliverRetrying(ctx context.Context, saved pending, reply *protocol.CompletionReply) error {
+	delay := retryBackoff
+	for {
+		err := c.deliverReply(ctx, saved, reply)
+		var status *HTTPError
+		conflict := errors.As(err, &status) && status.Status == http.StatusConflict
+		if err == nil || !transient(err) && !conflict || wait(ctx, delay) != nil {
+			return err
+		}
+		log.Printf("worker job %s completion not delivered; sending it again: %v", saved.Lease.Job.ID, err)
 		delay = min(2*delay, maxRetryBackoff)
 	}
 }

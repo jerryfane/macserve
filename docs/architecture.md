@@ -129,7 +129,9 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
   pause/resume control with movable deadlines, streamed logs and durable completion replay. Retrying delivery
   does not execute the job again. Uncertain cleanup stops dispatch.
   Transiently failed heartbeat, log and stage requests are retried within the controller's lease window; log
-  chunks carry a per-lease `seq` the store records once (see configuration, #174).
+  chunks carry a per-lease `seq` the store records once (see configuration, #174). A completion the controller did
+  not take (a timeout, a lost connection, a 5xx, 429 or 409 answer) is sent again for up to two minutes
+  (`protocol.DeliveryTimeout`); after that the worker exits and its next start replays it.
 - `internal/source`: isolated controller-side Git fetch, exact commit/tree verification and bounded deterministic
   full-tree tar export. Git archive attributes cannot omit or substitute committed bytes. Links, submodules and
   Git LFS requirements are rejected explicitly. Source exports default to a 2 GiB limit.

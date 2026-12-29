@@ -855,7 +855,7 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), protocol.DeliveryTimeout)
 	defer finalCancel()
 	var reply protocol.CompletionReply
-	if err := c.deliverReply(finalCtx, saved, &reply); err != nil {
+	if err := c.deliverRetrying(finalCtx, saved, &reply); err != nil {
 		return false, err
 	}
 	if !result.CleanupOK {
