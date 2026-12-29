@@ -197,6 +197,12 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	if err != nil {
 		return fmt.Errorf("pre-install coexistence: %w", err)
 	}
+	// Caught until every cleanup and report below has run: a second Ctrl-C, or
+	// the hangup that follows when the terminal's session ends, must not cut
+	// them short.
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGHUP)
+	defer signal.Stop(interrupts)
 	// This root-private journal survives success and partial failure. Preserve the
 	// before-state durably before staging, account creation, or installed writes.
 	evidenceDir, err := os.MkdirTemp("/private/var/root", ".macserve-install-evidence-")
@@ -298,6 +304,9 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	if err := requireAbsent(targets); err != nil {
 		return err
 	}
+	if err := interrupted(interrupts); err != nil {
+		return fmt.Errorf("nothing was installed: %w", err)
+	}
 	tokenDelivery := false
 	defer func() {
 		if result != nil {
@@ -313,7 +322,7 @@ func apply(o Options, e Environment, envData []byte, assets, rendered map[string
 	// No deadline: sysadminctl waits here for the administrator to type the job
 	// password. Killing bash would orphan it with the account half created
 	// (#17); Ctrl-C at the terminal ends both.
-	if err := runInterruptible(stderr, "/bin/bash", args...); err != nil {
+	if err := runInterruptible(interrupts, stderr, "/bin/bash", args...); err != nil {
 		return err
 	}
 	if err := installBinary(BinaryName, stagedBinary, o.SHA256); err != nil {
@@ -406,18 +415,23 @@ func runNative(ctx context.Context, output io.Writer, path string, args ...strin
 
 // runInterruptible is runNative without a deadline for a command the
 // administrator may end at the terminal. Ctrl-C or a hangup there reaches the
-// command itself; this process outlives it and returns an error, so the
-// caller's cleanup and failure report still run.
-func runInterruptible(output io.Writer, path string, args ...string) error {
-	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt, syscall.SIGHUP)
-	defer signal.Stop(interrupts)
+// command itself; the caller catches both in interrupts, so this process
+// outlives the command and returns an error.
+func runInterruptible(interrupts <-chan os.Signal, output io.Writer, path string, args ...string) error {
 	err := runNative(context.Background(), output, path, args...)
+	if signalled := interrupted(interrupts); signalled != nil {
+		return errors.Join(fmt.Errorf("%s: %w", path, signalled), err)
+	}
+	return err
+}
+
+// interrupted returns an error if a signal was caught since the last call.
+func interrupted(interrupts <-chan os.Signal) error {
 	select {
 	case s := <-interrupts:
-		return errors.Join(fmt.Errorf("%s interrupted: %v", path, s), err)
+		return fmt.Errorf("interrupted: %v", s)
 	default:
-		return err
+		return nil
 	}
 }
 

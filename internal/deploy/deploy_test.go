@@ -11,10 +11,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -464,16 +466,23 @@ func TestPlanDoesNotPersistCredentialsOrMutateInputs(t *testing.T) {
 	}
 }
 
-// The installer outlives an interrupt that ends its account helper, so that
-// its cleanup and failure report run. Without that, the signal ends this test
-// process.
+// The installer outlives an interrupt that ends its account helper, and a
+// second one after it, so that its cleanup and failure report run. If the
+// command stopped catching them, the second would end this test process.
 func TestInterruptedCommandReturnsToTheInstaller(t *testing.T) {
-	for _, signal := range []string{"INT", "HUP"} {
-		err := runInterruptible(io.Discard, "/bin/sh", "-c", "kill -"+signal+" $PPID; sleep 0.2; exit 7")
-		wantRefusal(t, err, "/bin/sh interrupted")
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGHUP)
+	defer signal.Stop(interrupts)
+	for _, name := range []string{"INT", "HUP"} {
+		err := runInterruptible(interrupts, io.Discard, "/bin/sh", "-c", "kill -"+name+" $PPID; sleep 0.2; exit 7")
+		wantRefusal(t, err, "/bin/sh: interrupted")
 		wantRefusal(t, err, "exit status 7")
+		if err := exec.Command("/bin/sh", "-c", "kill -"+name+" $PPID; sleep 0.2").Run(); err != nil {
+			t.Fatal(err)
+		}
+		wantRefusal(t, interrupted(interrupts), "interrupted")
 	}
-	if err := runInterruptible(io.Discard, "/bin/sh", "-c", "exit 0"); err != nil {
+	if err := runInterruptible(interrupts, io.Discard, "/bin/sh", "-c", "exit 0"); err != nil {
 		t.Fatalf("uninterrupted command: %v", err)
 	}
 }
