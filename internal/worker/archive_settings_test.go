@@ -156,6 +156,18 @@ func wantBundles(t *testing.T, m SigningManifest, want map[string][2]string) {
 	}
 }
 
+// appBundle is the fixture app's bundle in m.
+func appBundle(t *testing.T, m SigningManifest) SignableBundle {
+	t.Helper()
+	for _, bundle := range m.Bundles {
+		if profiles.ArchivePath+"/"+bundle.Path == fixtureApp {
+			return bundle
+		}
+	}
+	t.Fatalf("no %s in %+v", fixtureApp, m.Bundles)
+	return SignableBundle{}
+}
+
 // noTarget is the reason a bundle no build settings row produces is
 // unresolved.
 const noTarget = "no producing target in build settings"
@@ -616,6 +628,14 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 		"outside checkout": {targets: func(dir string) []map[string]string {
 			return app(map[string]string{"CODE_SIGN_ENTITLEMENTS": dir + "/App.xcarchive/Info.plist"})(dir)
 		}, want: "not a file below the checkout", unresolved: true},
+		"derived data": {targets: func(dir string) []map[string]string {
+			return app(map[string]string{"CODE_SIGN_ENTITLEMENTS": dir + "/derived-data/App.entitlements"})(dir)
+		}, special: func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, "derived-data"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "derived-data/App.entitlements"), notedEntitlements)
+		}, want: "not a file below the checkout", unresolved: true},
 		"symlinked file": {special: func(t *testing.T, dir string) {
 			replaceWithSymlink(t, filepath.Join(dir, "checkout/App/App.entitlements"), "../Other.entitlements")
 			writeFile(t, filepath.Join(dir, "checkout/Other.entitlements"), notedEntitlements)
@@ -675,10 +695,8 @@ func TestArchiveManifestRefusesUnsafeBuildSettingsEntitlements(t *testing.T) {
 				if err != nil {
 					t.Fatalf("unproven entitlements failed the archive: %v", err)
 				}
-				for _, b := range m.Bundles {
-					if b.Path == fixtureApp && (b.EntitlementsSource != EntitlementsUnresolved || !strings.Contains(b.UnresolvedReason, tc.want)) {
-						t.Fatalf("app %s %q, want unresolved with %s", b.EntitlementsSource, b.UnresolvedReason, tc.want)
-					}
+				if b := appBundle(t, m); b.EntitlementsSource != EntitlementsUnresolved || !strings.Contains(b.UnresolvedReason, tc.want) {
+					t.Fatalf("app %s %q, want unresolved with %s", b.EntitlementsSource, b.UnresolvedReason, tc.want)
 				}
 				return
 			}
@@ -1141,7 +1159,7 @@ func openWorkspaceFileProperty(t *testing.T, top, sibling string) {
 		if r.IntN(20) == 0 {
 			name = dir + "x/" + strings.Join(parts, "/")
 		}
-		file, rel, err := openWorkspaceFile(workspace, uint64(stat.Dev), dir, top, name, "entitlements")
+		file, rel, _, err := openWorkspaceFile(workspace, uint64(stat.Dev), dir, name, "entitlements", top)
 		wantRel, ok := walkBelow(dir, top, name)
 		if (err == nil) != ok || rel != wantRel {
 			t.Fatalf("case %d: %q opened %q %v, want %q %v", i, name, rel, err, wantRel, ok)
@@ -1574,8 +1592,9 @@ func anonymousTarget(checkout, product, plist string, extra map[string]string) m
 // A legacy app without PRODUCT_BUNDLE_IDENTIFIER or entitlements whose
 // INFOPLIST_FILE is generated into the job's DerivedData
 // ($(DERIVED_FILE_DIR)) resolves (#270). A plist outside the job's checkout
-// and DerivedData, one linked inside DerivedData and an unreadable checked-in
-// one prove nothing: the archive seals with the app unresolved.
+// and DerivedData, one inside DerivedData that is linked or cannot be opened
+// and an unreadable checked-in one prove nothing: the archive seals with the
+// app unresolved.
 func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
 	replaceDerived := func(link func(oldname, newname string) error) func(t *testing.T, dir string) string {
 		return func(t *testing.T, dir string) string {
@@ -1602,6 +1621,9 @@ func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
 		"elsewhere in the job": func(t *testing.T, dir string) string {
 			writeFile(t, filepath.Join(dir, "Info.plist"), `{"CFBundleIdentifier":"com.example.app"}`)
 			return dir + "/derived-data/../Info.plist"
+		},
+		"derived data over-long name": func(_ *testing.T, dir string) string {
+			return dir + "/derived-data/" + strings.Repeat("a", 300) + "/Info.plist"
 		},
 		"derived data symlink":   replaceDerived(os.Symlink),
 		"derived data hard link": replaceDerived(os.Link),
@@ -1645,6 +1667,43 @@ func TestArchiveManifestSealsWithGeneratedInfoPlist(t *testing.T) {
 				fixtureApp + "/Frameworks/Lib.framework": {EntitlementsUnresolved, noTarget},
 				fixtureApp + "/Watch/Watch.app":          {EntitlementsNoneDeclared, `{}`},
 			})
+		})
+	}
+}
+
+// An Info.plist path that enters the checkout and is unsafe there fails the
+// archive, also when it would lead on into DerivedData.
+func TestArchiveManifestRefusesUnsafeCheckoutInfoPlist(t *testing.T) {
+	for name, tc := range map[string]struct {
+		special func(dir string) error
+		plist   string
+		want    string
+	}{
+		"hard link": {func(dir string) error {
+			return os.Link(filepath.Join(dir, "checkout/App/Info.plist"), filepath.Join(dir, "checkout/Copy.plist"))
+		}, "checkout/App/Info.plist", "not a singly linked regular file"},
+		"through a checkout symlink into derived data": {func(dir string) error {
+			return os.Symlink("App", filepath.Join(dir, "checkout/link"))
+		}, "checkout/link/../../" + derivedInfoPlist, `open "checkout/link"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := settingsFixture(`{}`)
+			files[derivedInfoPlist] = archiveFile{`{"CFBundleIdentifier":"com.example.app"}`, 0644}
+			files["checkout/App/Info.plist"] = archiveFile{`{"CFBundleIdentifier":"com.example.app"}`, 0644}
+			dir, workspace := archiveWorkspace(t, files)
+			if err := tc.special(dir); err != nil {
+				t.Fatal(err)
+			}
+			rows := fixtureTargets(dir+"/checkout", nil)
+			rows[0] = anonymousTarget(dir+"/checkout", "App.app", dir+"/"+tc.plist, nil)
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, jsonPlists, fixtureLimits, &archiveBuildSettings{workspace: dir, scheme: rows, all: rows})
+			if err == nil {
+				tree.root.Close()
+				t.Fatalf("sealed: %+v", m.Bundles)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
 		})
 	}
 }
@@ -1831,26 +1890,33 @@ func TestArchiveManifestDecoderFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, b := range m.Bundles {
-				if b.Path == fixtureApp && b.EntitlementsSource != EntitlementsUnresolved {
-					t.Fatalf("app %s, want unresolved", b.EntitlementsSource)
-				}
+			if b := appBundle(t, m); b.EntitlementsSource != EntitlementsUnresolved {
+				t.Fatalf("app %s, want unresolved", b.EntitlementsSource)
 			}
 		})
 	}
 }
 
-// A decoder that fails itself on a scheme target's Info.plist fails the
-// archive too: a project target naming the bundle does not speak for it.
+// A decoder that fails itself on a scheme target's Info.plist, checked in or
+// generated, fails the archive too: a project target naming the bundle does
+// not speak for it.
 func TestArchiveManifestInfoPlistDecoderFailure(t *testing.T) {
-	for name, failure := range map[string]error{
-		"timeout": fmt.Errorf("plutil: %w", context.DeadlineExceeded),
-		"missing": fmt.Errorf("plutil: %w", &fs.PathError{Op: "fork/exec", Path: "/usr/bin/plutil", Err: fs.ErrNotExist}),
+	timeout := fmt.Errorf("plutil: %w", context.DeadlineExceeded)
+	missing := fmt.Errorf("plutil: %w", &fs.PathError{Op: "fork/exec", Path: "/usr/bin/plutil", Err: fs.ErrNotExist})
+	for name, tc := range map[string]struct {
+		failure error
+		plist   string
+	}{
+		"timeout":           {timeout, "checkout/Widget/Info.plist"},
+		"missing":           {missing, "checkout/Widget/Info.plist"},
+		"generated timeout": {timeout, derivedInfoPlist},
+		"generated missing": {missing, derivedInfoPlist},
 	} {
 		t.Run(name, func(t *testing.T) {
+			failure := tc.failure
 			const marker = `{"CFBundleIdentifier":"com.example.app.widget","marker":true}`
 			files := settingsFixture(`{}`)
-			files["checkout/Widget/Info.plist"] = archiveFile{marker, 0644}
+			files[tc.plist] = archiveFile{marker, 0644}
 			files["checkout/Decoy/Decoy.entitlements"] = archiveFile{`{"com.apple.security.application-groups":["group.decoy"]}`, 0644}
 			dir, workspace := archiveWorkspace(t, files)
 			checkout := dir + "/checkout"
@@ -1861,7 +1927,7 @@ func TestArchiveManifestInfoPlistDecoderFailure(t *testing.T) {
 				return jsonPlists(ctx, data)
 			}
 			scheme := []map[string]string{target(checkout, "App.app", "com.example.app", nil), target(checkout, "Watch.app", "com.example.app.watchkitapp", nil), target(checkout, "Lib.framework", "com.example.lib", nil),
-				anonymousTarget(checkout, "Widget.appex", "Widget/Info.plist", nil)}
+				anonymousTarget(checkout, "Widget.appex", dir+"/"+tc.plist, nil)}
 			all := append(slices.Clone(scheme), target(checkout, "Widget.appex", "com.example.app.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Decoy/Decoy.entitlements"}))
 			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, decode, fixtureLimits, &archiveBuildSettings{workspace: dir, scheme: scheme, all: all})
 			if err == nil {

@@ -362,7 +362,7 @@ only it would have listed are unresolved, the reason naming the failed query); a
 or oversized query, an entitlements or `INFOPLIST_FILE` file in the checkout reached through a symlink or mount point
 or that is a hard link, a plist decoder that fails or times out, or an expansion over 64 KiB fails the job. An
 entitlements file outside the checkout or an `INFOPLIST_FILE` file outside the checkout and the job's derived data
-(never read), an `INFOPLIST_FILE` file in derived data that is linked in one of these ways, and either file when it is
+(never read), an `INFOPLIST_FILE` file in derived data that cannot be opened or is linked, and either file when it is
 unreadable, not a regular file, over 1 MiB or malformed prove nothing: such a file identifies no target, and a bundle
 whose entitlements file it is stays `unresolved`. Apps and app extensions must carry `build_name` and
 `build_number` (frameworks are exempt); a duplicate bundle identifier, a Mach-O file under `Products` that is not
