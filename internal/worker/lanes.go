@@ -634,18 +634,21 @@ func (r *nativeRunner) QuiesceJob(ctx context.Context, jobID string) error {
 		}
 		tracker.update(samples)
 		mine, labelled, _ := tracker.classify(samples, jobID)
+		exiting := false
 		if running {
-			agents, err := r.crashResidue(ctx, samples, labelled, []crashWindow{window})
-			if err != nil {
+			var agents []processSample
+			if agents, exiting, err = r.crashResidue(ctx, samples, labelled, []crashWindow{window}); err != nil {
 				return errors.Join(ErrCleanup, err)
 			}
 			mine = append(mine, agents...)
 		}
 		if len(mine) == 0 {
-			if empty {
+			// A crash agent on its way out is not signalled, but the
+			// snapshot that lists it is not an empty one.
+			if empty && !exiting {
 				return nil
 			}
-			empty = true
+			empty = !exiting
 		} else {
 			empty = false
 			survivor := false
@@ -697,16 +700,19 @@ func (r *nativeRunner) unattributedCensus(ctx context.Context, samples []process
 // launchd relaunch of an audited process, a tolerated Apple-defined or
 // developer-tool launch, or a process that vanished before verification is
 // never a crash agent, whatever its executable. The census runs only when a
-// sample holds a candidate.
-func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample, labelled map[processInstance]bool, windows []crashWindow) ([]processSample, error) {
-	if len(r.crashAgents(samples, labelled, windows)) == 0 {
-		return nil, nil
+// sample holds a candidate. exiting reports that a candidate vanished before
+// its verification (processCensus.vanished): it may still be listed, exiting.
+func (r *nativeRunner) crashResidue(ctx context.Context, samples []processSample, labelled map[processInstance]bool, windows []crashWindow) (agents []processSample, exiting bool, err error) {
+	candidates := r.crashAgents(samples, labelled, windows)
+	if len(candidates) == 0 {
+		return nil, false, nil
 	}
 	c, labelled, err := r.unattributedCensus(ctx, samples)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return r.crashAgents(c.residual, labelled, windows), nil
+	exiting = slices.ContainsFunc(c.vanished, func(p processSample) bool { return slices.Contains(candidates, p) })
+	return r.crashAgents(c.residual, labelled, windows), exiting, nil
 }
 
 // laneCensus is the census of samples without any job's labelled instances

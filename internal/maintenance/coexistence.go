@@ -147,16 +147,11 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	pfRemaining, serviceRemaining := 4<<20, 4<<20
-	pfCtx := ctx
-	query := func(command coexistenceCommand, isPF bool, args ...string) (string, error) {
-		commandParent := ctx
-		if isPF {
-			commandParent = pfCtx
-		}
-		if err := commandParent.Err(); err != nil {
+	query := func(parent context.Context, command coexistenceCommand, isPF bool, args ...string) (string, error) {
+		if err := parent.Err(); err != nil {
 			return "", err
 		}
-		commandCtx, commandCancel := context.WithTimeout(commandParent, 2*time.Second)
+		commandCtx, commandCancel := context.WithTimeout(parent, 2*time.Second)
 		defer commandCancel()
 		out, err := command(commandCtx, args...)
 		if commandCtx.Err() != nil {
@@ -189,11 +184,11 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 	// Required service observations have their own budget and run first so PF
 	// unavailability cannot consume their bounded observation window.
 	for _, label := range c.CoexistingServices {
-		text, err := query(launchctl, false, "print", "system/"+label)
+		text, err := query(ctx, launchctl, false, "print", "system/"+label)
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			// One retry within the observation's own budget: a loaded host
 			// can miss the command's 2 s once (#251).
-			text, err = query(launchctl, false, "print", "system/"+label)
+			text, err = query(ctx, launchctl, false, "print", "system/"+label)
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == launchctlNotLoaded {
@@ -209,19 +204,18 @@ func observeCoexistenceWithCommands(ctx context.Context, c Config, pf, launchctl
 		state.Services = append(state.Services, ServicePID{label, pid})
 	}
 	// PF's window starts after the services, so a slow one does not use it up.
-	var pfCancel context.CancelFunc
-	pfCtx, pfCancel = context.WithTimeout(ctx, 2*time.Second)
+	pfCtx, pfCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer pfCancel()
-	mainFilter, filterErr := query(pf, true, "-sr")
-	mainTranslation, translationErr := query(pf, true, "-sn")
+	mainFilter, filterErr := query(pfCtx, pf, true, "-sr")
+	mainTranslation, translationErr := query(pfCtx, pf, true, "-sn")
 	if filterErr == nil && translationErr == nil {
 		state.MainRulesStatus = "available"
 		state.MainRulesSHA256 = coexistenceMainDigest(mainFilter, mainTranslation)
 	}
 	for _, path := range c.CoexistingAnchors {
 		anchor := AnchorRulesDigest{Path: path, Status: "unavailable"}
-		filter, filterErr := query(pf, true, "-a", path, "-sr")
-		translation, translationErr := query(pf, true, "-a", path, "-sn")
+		filter, filterErr := query(pfCtx, pf, true, "-a", path, "-sr")
+		translation, translationErr := query(pfCtx, pf, true, "-a", path, "-sn")
 		if filterErr == nil && translationErr == nil {
 			anchor.Status = "available"
 			anchor.FilterSHA256 = digest([]byte(filter))

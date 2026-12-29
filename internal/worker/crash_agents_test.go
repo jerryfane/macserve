@@ -138,6 +138,35 @@ func TestLaneCensusLeavesCrashAgentsToRunningJobs(t *testing.T) {
 	}
 }
 
+// A crash agent that is already exiting is not signalled, but the lane
+// quiesce does not end while it is still listed (#431 review).
+func TestLaneQuiesceWaitsForAnExitingCrashAgent(t *testing.T) {
+	h := newCrashHost()
+	now := time.Now()
+	h.runner.lanes.begin("a", now.Add(-time.Minute))
+	h.add(100, 1, now.Add(-time.Second), problemReporter, true)
+	h.mu.Lock()
+	p := h.live[100]
+	p.exiting = true
+	h.live[100] = p
+	h.mu.Unlock()
+	h.runner.lanes.update(h.samples())
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := h.runner.QuiesceJob(ctx, "a"); !errors.Is(err, ErrCleanup) {
+		t.Fatalf("QuiesceJob with a listed exiting agent = %v, want ErrCleanup", err)
+	}
+	if len(h.signalled) != 0 {
+		t.Fatalf("signalled %v", h.signalled)
+	}
+	h.mu.Lock()
+	delete(h.live, 100)
+	h.mu.Unlock()
+	if err := h.runner.QuiesceJob(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A job's lane quiesce stops the crash agents that started while it ran,
 // with the quiesce's signals, and none that started before it began: those
 // are an older job's to stop. One that starts after the lane quiesce of
