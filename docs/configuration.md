@@ -79,7 +79,8 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   reserves of the active jobs and the next job do not fit the free-space floor or accounted disk budget), `next in
   line` (this job is claimed on the worker's next request), or `jobs ahead are starting` (a lane is free and the job
   ahead of it is claimed first).
-  The last six describe the claim order's head, which holds the jobs behind it too. `waiting` is advisory and
+  The last six describe the claim order's head, which holds the jobs behind it too, except that a build passing a head
+  held by the start stagger is `next in line`. `waiting` is advisory and
   approximate: it is read from the queue, service state, readiness gate and controller state without claiming, a
   claim may land a moment later, and the claim order of jobs behind the head shifts each time a repository's job
   is claimed. A job no longer queued has none.
@@ -766,9 +767,11 @@ Simulator jobs (`unit_test`, `simulator_ui_test`, `simulator_script`) start one 
 from its claim until it reports `running` (after its source extraction, toolchain observation, simulator boot and
 prepare commands, such as a template's build-for-testing) or until one minute after its lease was delivered, whichever
 comes first; one whose source is still being prepared, or that waits for the worker to ask for it, is starting
-however long that takes. While one is starting, a simulator job at the head of the queue waits and, as behind a job
-that runs alone, nothing behind it is claimed, so the fair order is unchanged; a `build` at the head is claimed beside
-it as usual. Six queued simulator jobs fill six lanes over about five minutes instead of in one burst: on the Studio
+however long that takes. While one is starting, a simulator job at the head of the queue waits; a `build` at the head
+is claimed beside it as usual. The first `build` behind a waiting head passes it when the head would still fit beside
+that build (a free lane, the memory cap and the disk reserves), no job that runs alone is ahead of it, and no build
+has passed that head before. Nothing else behind the head is claimed. Six queued simulator jobs fill six lanes over
+about five minutes instead of in one burst: on the Studio
 four simulator jobs claimed within 8 s (2026-11-13) slowed every maintenance probe past its deadline for about 50 s,
 until the last valid health expired and readiness cancelled them, while jobs started one at a time did not; booting
 simulators kept the GUI-baseline check near the probe deadline for over 40 s (see above). The waiting head is claimed

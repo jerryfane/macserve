@@ -149,9 +149,9 @@ func repoAdmission(repo string, simulator bool) model.Admission {
 }
 
 // While another simulator job is starting (holdSimulators), a simulator job at
-// the fair head waits and nothing behind it is claimed, as behind an exclusive
-// head; a build at the fair head is claimed beside the starting job.
-func TestHeldSimulatorHeadWaitsWithTheJobsBehindIt(t *testing.T) {
+// the fair head waits and one build behind it passes; a build at the fair head
+// is claimed beside the starting job.
+func TestHeldSimulatorHeadLetsOneBuildPass(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newStore(t, Options{})
 	enqueue := func(key, repo string, simulator bool, at time.Time) model.Job {
@@ -164,7 +164,9 @@ func TestHeldSimulatorHeadWaitsWithTheJobsBehindIt(t *testing.T) {
 	}
 	first := enqueue("ui-1", "example-org/example-app", true, testNow)
 	second := enqueue("ui-2", "example-org/example-app", true, testNow.Add(time.Second))
+	third := enqueue("ui-3", "example-org/example-app", true, testNow.Add(time.Second))
 	behind := enqueue("build-app", "example-org/example-app", false, testNow.Add(2*time.Second))
+	last := enqueue("build-app-2", "example-org/example-app", false, testNow.Add(2*time.Second))
 	other := enqueue("build-library", "example-org/example-library", false, testNow.Add(3*time.Second))
 	claim := func(at time.Duration, hold bool, want model.Job) {
 		t.Helper()
@@ -176,15 +178,54 @@ func TestHeldSimulatorHeadWaitsWithTheJobsBehindIt(t *testing.T) {
 	// The library has waited longer since its last claim: its build, the fair
 	// head, starts beside the starting simulator job.
 	claim(5*time.Second, true, other)
-	_, err := s.Claim(ctx, "epoch", testNow.Add(6*time.Second), 6, true, testGate)
+	// The build passes both held simulator jobs, once: the next build waits
+	// for the head, however many builds are queued.
+	claim(6*time.Second, true, behind)
+	_, err := s.Claim(ctx, "epoch", testNow.Add(7*time.Second), 6, true, testGate)
 	requireError(t, err, ErrNoJob)
-	for _, job := range []model.Job{second, behind} {
-		if got := getJob(t, s, job.ID); got.State != model.Queued {
-			t.Fatalf("%s jumped or ignored the held simulator head: %s", job.ID, got.State)
+	claim(8*time.Second, false, second)
+	// The new head has not been passed yet.
+	claim(9*time.Second, true, last)
+	claim(10*time.Second, false, third)
+}
+
+// A build passes a held simulator head only while the head would still fit
+// beside it, and never passes a job that runs alone.
+func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
+	const repo = "example-org/example-app"
+	job := func(id string, simulator bool, memoryMiB int) model.Job {
+		admission := repoAdmission(repo, simulator)
+		admission.Profile.MemoryLimitMiB = memoryMiB
+		return model.Job{ID: id, Request: admission.Request, Profile: admission.Profile}
+	}
+	starting, held, build := job("starting", true, 32<<10), job("held", true, 32<<10), job("build", false, 32<<10)
+	archive := job("archive", false, 32<<10)
+	archive.Request.Kind, archive.Profile.Kind = model.IOSArchive, model.IOSArchive
+	need := DiskReserve(starting) + DiskReserve(held) + DiskReserve(build)
+	tight := testGate
+	tight.FreeBytes = health.AdmissionFloorBytes + need
+	full := tight
+	full.FreeBytes--
+	for name, tc := range map[string]struct {
+		order []model.Job
+		gate  health.GateState
+		lanes int
+		want  bool
+	}{
+		"fits exactly":            {[]model.Job{held, build}, tight, 3, true},
+		"last free lane":          {[]model.Job{held, build}, testGate, 2, false},
+		"disk for one only":       {[]model.Job{held, build}, full, 3, false},
+		"memory for one only":     {[]model.Job{held, job("big", false, ConcurrentMemoryCapMiB-64<<10+1)}, testGate, 3, false},
+		"memory for both":         {[]model.Job{held, job("big", false, ConcurrentMemoryCapMiB-64<<10)}, testGate, 3, true},
+		"behind a job run alone":  {[]model.Job{held, archive, build}, testGate, 3, false},
+		"only simulator jobs":     {[]model.Job{held, job("ui", true, 32<<10)}, testGate, 3, false},
+		"before a job run alone":  {[]model.Job{held, build, archive}, testGate, 3, true},
+		"behind another held job": {[]model.Job{held, job("ui", true, 32<<10), build}, testGate, 3, true},
+	} {
+		if got, ok := passHeld(tc.order, held, nil, []model.Job{starting}, tc.gate, tc.lanes); ok != tc.want || ok && got.Request.Kind != model.Build {
+			t.Errorf("%s: passes %t (%s), want %t", name, ok, got.ID, tc.want)
 		}
 	}
-	claim(7*time.Second, false, second)
-	claim(8*time.Second, true, behind)
 }
 
 // A version 6 database's single active job takes lane 1 and stays active; it
