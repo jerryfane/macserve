@@ -1559,15 +1559,12 @@ func (p *Poller) templateProblem(ctx context.Context, policy githubwire.Policy, 
 	return configProblem(head, input.Admission.Profile), nil
 }
 
-// configProblem is why an admitted snapshot cannot run at a head whose
+// configProblem is why an admitted template snapshot cannot run at a head whose
 // .macserve.json is head (problem set: invalid; no config and no problem:
 // missing), "" when it can. Only templates read the file, and only a matrix
 // entry's shard needs one that declares it: profiles.Derive, which the worker
 // repeats, is the one authority on which shards a file declares.
 func configProblem(head headConfig, snapshot model.Profile) string {
-	if snapshot.Template == nil {
-		return ""
-	}
 	if head.problem != "" || snapshot.Shard == "" {
 		return head.problem
 	}
