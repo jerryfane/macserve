@@ -84,6 +84,24 @@ PS_STDOUT_LIMIT = 8 << 20
 PS_STDERR_LIMIT = 8 << 10
 
 
+# Every code a receipt or the public log may name; ci.py's allowlist is the same.
+FAILURE_CODES = frozenset({
+    'child_group_leftovers', 'cleanup_deadline_exceeded', 'cleanup_failure',
+    'cleanup_verification_failure', 'command_exit_nonzero', 'command_not_started',
+    'deadline_exceeded', 'descendant_escaped_owned_group', 'group_signal_failure',
+    'group_verification_failure', 'interrupted', 'invalid_arguments',
+    'invalid_budget', 'invalid_command', 'invalid_label', 'invalid_new_log_directory',
+    'invalid_ps_leader', 'invalid_ps_snapshot', 'leader_reap_failure',
+    'log_sync_failure', 'missing_command_separator', 'monitor_failure',
+    'noncanonical_output_path', 'output_drain_timeout', 'output_write_failure',
+    'owned_group_not_verified_gone', 'owned_group_remains', 'pipe_close_failure',
+    'ps_cleanup_failure', 'ps_deadline_exceeded', 'ps_failed',
+    'ps_output_limit_exceeded', 'receipt_unavailable', 'rss_budget_exceeded',
+    'rss_unmeasured', 'sampling_gap_exceeded', 'setup_failure',
+    'stdout_limit_exceeded', 'stderr_limit_exceeded', 'unsupported_python_version',
+})
+
+
 class MonitorProblem(Exception):
     """A constant, public failure code, never an exception containing paths."""
 
@@ -229,6 +247,8 @@ class Monitor:
         self.max_escaped_count = 0
 
     def fail(self, code):
+        if code not in FAILURE_CODES:
+            code = 'unclassified_failure'
         if code not in self.failures:
             self.failures.append(code)
 
@@ -680,15 +700,14 @@ def main():
         outputs.save_receipt(receipt)
     except BaseException:
         result = 1
+        monitor.fail('receipt_unavailable')
         print('budget: receipt persistence failed; result is not success', file=sys.stderr)
     finally:
         outputs.close()
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
     if result:
-        # Failure codes are constant and public (MonitorProblem).
-        print('budget: failed: ' + (', '.join(monitor.failures) or 'receipt_unavailable'),
-              file=sys.stderr)
+        print('budget: failed: ' + ', '.join(monitor.failures), file=sys.stderr)
     return result
 
 

@@ -249,6 +249,34 @@ class MonitorMessageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr, 'budget: failed: ' + ', '.join(failures) + '\n')
 
+    @unittest.skipIf(os.getuid() == 0, 'the monitor refuses to run as root')
+    def test_lost_receipt_is_named_beside_other_failures(self):
+        for code, want in ((0, 'receipt_unavailable'),
+                           (7, 'command_exit_nonzero, receipt_unavailable')):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory).resolve()
+                argv = ['budget.py', '--label', 'go-version', '--seconds', '5',
+                        '--rss-mib', '256', '--log-dir', str(work / 'logs'),
+                        '--receipt', str(work / 'receipt.json'), '--allow-unmeasured', '--',
+                        sys.executable, '-I', '-S', '-c',
+                        f'import sys,time; time.sleep(.2); sys.exit({code})']
+                report = io.StringIO()
+                with mock.patch.object(sys, 'argv', argv), \
+                        mock.patch.object(budget.Outputs, 'save_receipt',
+                                          side_effect=OSError('SECRET')), \
+                        contextlib.redirect_stderr(report):
+                    self.assertEqual(budget.main(), 1)
+                self.assertEqual(report.getvalue(),
+                                 'budget: receipt persistence failed; result is not success\n'
+                                 'budget: failed: ' + want + '\n')
+
+    def test_failure_codes_are_a_closed_public_set(self):
+        self.assertEqual(budget.FAILURE_CODES, ci.PUBLIC_FAILURE_CODES)
+        monitor = budget.Monitor(SimpleNamespace(rss_mib=1), None)
+        for code in ('SECRET\nforged log', 'ps_failed', '/SECRET/path'):
+            monitor.fail(code)
+        self.assertEqual(monitor.failures, ['unclassified_failure', 'ps_failed'])
+
 
 class SamplingPolicyTests(unittest.TestCase):
     def sample(self):
