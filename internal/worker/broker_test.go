@@ -98,43 +98,45 @@ func TestScopeTerminatesEscapedAndOrphanProcessesOnly(t *testing.T) {
 func TestScopeDistinguishesResidualProcessesFromInspectionFailure(t *testing.T) {
 	for _, mode := range []string{"sample-error", "signal-error", "residual", "baseline-reused", "baseline-zombie", "baseline-foreign"} {
 		t.Run(mode, func(t *testing.T) {
-			s := scopeFixture()
-			s.sample = func(context.Context) ([]processSample, error) {
-				baseline := trustedGUI()
-				switch mode {
-				case "sample-error":
-					return nil, errors.New("kernel snapshot unavailable")
-				case "baseline-zombie":
-					baseline.zombie = true
-				case "baseline-reused":
-					baseline.start = "replacement"
-				case "baseline-foreign":
-					baseline.uid = 999
+			synctest.Test(t, func(t *testing.T) {
+				s := scopeFixture()
+				s.sample = func(context.Context) ([]processSample, error) {
+					baseline := trustedGUI()
+					switch mode {
+					case "sample-error":
+						return nil, errors.New("kernel snapshot unavailable")
+					case "baseline-zombie":
+						baseline.zombie = true
+					case "baseline-reused":
+						baseline.start = "replacement"
+					case "baseline-foreign":
+						baseline.uid = 999
+					}
+					return []processSample{baseline, {pid: 200, uid: testJobUID, start: "escaped"}}, nil
 				}
-				return []processSample{baseline, {pid: 200, uid: testJobUID, start: "escaped"}}, nil
-			}
-			calls := 0
-			s.signal = func(context.Context, processSample, syscall.Signal) error {
-				calls++
-				if mode == "signal-error" {
-					return syscall.EPERM
+				calls := 0
+				s.signal = func(context.Context, processSample, syscall.Signal) error {
+					calls++
+					if mode == "signal-error" {
+						return syscall.EPERM
+					}
+					return nil
 				}
-				return nil
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-			defer cancel()
-			if err := s.quiesce(ctx); err == nil || errors.Is(err, ErrContamination) != (mode == "residual") {
-				t.Fatalf("incorrect cleanup classification: %v", err)
-			}
-			if (mode == "baseline-zombie" || mode == "baseline-foreign" || mode == "sample-error") && calls != 0 {
-				t.Fatal("signalled before validating protected baseline")
-			}
-			// macserve#108: a job process on a recycled audited PID number is not
-			// the audited process; it is the job's and is terminated, and the
-			// unresolved audited process keeps the failure free of contamination.
-			if mode == "baseline-reused" && calls == 0 {
-				t.Fatal("job process on a recycled audited PID number was not terminated")
-			}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				defer cancel()
+				if err := s.quiesce(ctx); err == nil || errors.Is(err, ErrContamination) != (mode == "residual") {
+					t.Fatalf("incorrect cleanup classification: %v", err)
+				}
+				if (mode == "baseline-zombie" || mode == "baseline-foreign" || mode == "sample-error") && calls != 0 {
+					t.Fatal("signalled before validating protected baseline")
+				}
+				// macserve#108: a job process on a recycled audited PID number is not
+				// the audited process; it is the job's and is terminated, and the
+				// unresolved audited process keeps the failure free of contamination.
+				if mode == "baseline-reused" && calls == 0 {
+					t.Fatal("job process on a recycled audited PID number was not terminated")
+				}
+			})
 		})
 	}
 }
