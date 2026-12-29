@@ -300,6 +300,10 @@ func later(a, b time.Time) time.Time {
 	return b
 }
 
+// jobHomeDir is the job's home in its workspace: every job command's HOME
+// (environment), under which CoreSimulator keeps testingSetPath.
+const jobHomeDir = "home"
+
 // environment is the whole environment of every job command. HOME, TMPDIR and
 // the caches point into the job workspace. USER and LOGNAME name the job
 // account (Options.JobUser, resolved from the configured job UID, never from
@@ -310,7 +314,7 @@ func later(a, b time.Time) time.Time {
 // default without it), SSH_AUTH_SOCK and every other launchd session variable,
 // which would hand the job the GUI session's agents.
 func environment(workspace, developer, account string) []string {
-	return []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "USER=" + account, "LOGNAME=" + account, "DEVELOPER_DIR=" + developer, "HOME=" + filepath.Join(workspace, "home"), "TMPDIR=" + filepath.Join(workspace, "tmp"), "TMP=" + filepath.Join(workspace, "tmp"), "TEMP=" + filepath.Join(workspace, "tmp"), "CFFIXED_USER_HOME=" + filepath.Join(workspace, "home"), "XDG_CACHE_HOME=" + filepath.Join(workspace, "caches"), "CLANG_MODULE_CACHE_PATH=" + filepath.Join(workspace, "caches", "clang"), "SWIFT_MODULECACHE_PATH=" + filepath.Join(workspace, "caches", "swift"), "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8"}
+	return []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "USER=" + account, "LOGNAME=" + account, "DEVELOPER_DIR=" + developer, "HOME=" + filepath.Join(workspace, jobHomeDir), "TMPDIR=" + filepath.Join(workspace, "tmp"), "TMP=" + filepath.Join(workspace, "tmp"), "TEMP=" + filepath.Join(workspace, "tmp"), "CFFIXED_USER_HOME=" + filepath.Join(workspace, jobHomeDir), "XDG_CACHE_HOME=" + filepath.Join(workspace, "caches"), "CLANG_MODULE_CACHE_PATH=" + filepath.Join(workspace, "caches", "clang"), "SWIFT_MODULECACHE_PATH=" + filepath.Join(workspace, "caches", "swift"), "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8"}
 }
 
 // stopWriters stops m's simulators (its own, those its script created and
@@ -712,7 +716,7 @@ const testingDeviceSet = "testing"
 // testingSetPath is jobID's testingDeviceSet directory, relative to the
 // workspace root: XCTestDevices in the job's home (environment).
 func testingSetPath(jobID string) string {
-	return filepath.Join(jobID, "home", "Library", "Developer", "XCTestDevices")
+	return filepath.Join(jobID, jobHomeDir, "Library", "Developer", "XCTestDevices")
 }
 
 // testCloneWatchInterval is how often a parallel-testing job's test run
