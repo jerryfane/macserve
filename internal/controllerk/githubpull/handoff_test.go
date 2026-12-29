@@ -20,6 +20,27 @@ func (f *ownerFixture) handoff(t *testing.T) {
 	}
 }
 
+// A rate limit counts wherever it stands among joined failures (#381).
+func TestRateLimitedReadsJoinedErrors(t *testing.T) {
+	missing := &githubapi.Error{Status: 404}
+	limit := &githubapi.Error{Status: 429, RetryAfter: time.Minute}
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"none":              {nil, false},
+		"no limit":          {errors.Join(missing, errors.New("other")), false},
+		"alone":             {limit, true},
+		"after another":     {errors.Join(missing, limit), true},
+		"in a nested join":  {errors.Join(missing, errors.Join(missing, limit)), true},
+		"before the others": {errors.Join(limit, missing), true},
+	} {
+		if got := rateLimited(c.err); got != c.want {
+			t.Errorf("%s: rateLimited = %t, want %t", name, got, c.want)
+		}
+	}
+}
+
 // lists is how often the matrix repository was polled.
 func (f *ownerFixture) lists() int {
 	f.remote.mu.Lock()
