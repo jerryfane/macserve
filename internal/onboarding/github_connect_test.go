@@ -272,3 +272,22 @@ func TestConnectInstallFailureIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An App whose configuration is written but not synced is connected: the
+// error must not tell the owner to delete it. Any other failure must.
+func TestConnectAdvisesDeletionOnlyOfAnUnconnectedApp(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		advise bool
+	}{{ErrConfigNotSynced, false}, {ErrKeyExists, true}} {
+		f := newFakeGitHub(t)
+		b, _, out, done, _ := startConnect(t, f, func(Confirmed) error { return tc.err })
+		out.waitFor(t, "Open this address")
+		b.get("/created?code=goodcode&state=" + formState(t, b))
+		out.waitFor(t, "installations/new")
+		b.get("/installed?installation_id=555")
+		if err := <-done; !errors.Is(err, tc.err) || strings.Contains(err.Error(), "delete it at") != tc.advise {
+			t.Fatalf("%v: advise deletion want %v: %v", tc.err, tc.advise, err)
+		}
+	}
+}

@@ -56,6 +56,31 @@ func TestAppKeyInstalledKeyholderOwned0600(t *testing.T) {
 	}
 }
 
+// The key goes to the keyholder, not to the root account that writes it.
+func TestAppKeyIsHandedToADistinctKeyholder(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("giving a file to another account needs root")
+	}
+	target := installRoot(t)
+	target.KeyholderUID, target.KeyholderGID = 411, 412
+	for _, dir := range []string{filepath.Dir(target.Dir()), target.Dir()} {
+		if err := os.Chown(dir, 411, 412); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, pemBytes := appKey(t)
+	if err := InstallAppKey(target, pemBytes); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(target.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, gid, _, _ := owner(info); uid != 411 || gid != 412 || info.Mode() != 0o600 {
+		t.Fatalf("key is %d:%d %v", uid, gid, info.Mode())
+	}
+}
+
 func TestAppKeyWriteRefusesOverwriteSymlinkAndWrongOwner(t *testing.T) {
 	_, pemBytes := appKey(t)
 	t.Run("existing key", func(t *testing.T) {
@@ -284,6 +309,28 @@ func TestWriteGitHubRemovesNewKeyWhenConfigReplaceFails(t *testing.T) {
 	}
 }
 
+// Once controller.json is replaced the App is connected: a failed directory
+// sync says so, and keeps the key and the new file.
+func TestWriteGitHubKeepsTheConnectionWhenTheDirectorySyncFails(t *testing.T) {
+	target := installRoot(t)
+	file := controllerFixture(t, target)
+	_, pemBytes := appKey(t)
+	original := syncConfigDir
+	t.Cleanup(func() { syncConfigDir = original })
+	injected := errors.New("injected sync failure")
+	syncConfigDir = func(string) error { return injected }
+	if err := file.WriteGitHub(enrollment(), target, pemBytes); !errors.Is(err, ErrConfigNotSynced) || !errors.Is(err, injected) {
+		t.Fatal(err)
+	}
+	c, err := controllerconfig.LoadConfig(file.Path)
+	if err != nil || c.GitHub == nil {
+		t.Fatalf("controller.json lost its github section: %v", err)
+	}
+	if exists, err := target.KeyInstalled(); !exists || err != nil {
+		t.Fatalf("key removed: %v %v", exists, err)
+	}
+}
+
 func TestRemoveAppKeyNeverRemovesAnotherFile(t *testing.T) {
 	target := installRoot(t)
 	_, pemBytes := appKey(t)
@@ -415,7 +462,7 @@ func TestPrepareRefusals(t *testing.T) {
 		}, "keyholder section"},
 		"existing key": {func(h *Host, k KeyTarget) {
 			_ = os.WriteFile(k.Path(), []byte("old"), 0o600)
-		}, "already installed"},
+		}, "/var/keyholder/secrets/github-app.pem and run connect-github again"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, target := hostFixture(t)

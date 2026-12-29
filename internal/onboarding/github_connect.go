@@ -118,7 +118,9 @@ func Connect(ctx context.Context, o ConnectOptions) (Confirmed, *RepoConfigStatu
 	if repo, err := client.Repository(ctx, o.Repository); err != nil || repo.ID != o.RepositoryID {
 		return Confirmed{}, nil, created(fmt.Errorf("the controller's GitHub client cannot use the installation on %s: %v", o.Repository, err))
 	}
-	if err := o.Install(confirmed); err != nil {
+	if err := o.Install(confirmed); errors.Is(err, ErrConfigNotSynced) {
+		return Confirmed{}, nil, err
+	} else if err != nil {
 		return Confirmed{}, nil, created(err)
 	}
 	status := repoConfigLoop(ctx, api, token, confirmed.Repository, lines, out)

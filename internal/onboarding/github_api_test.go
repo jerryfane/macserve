@@ -2,9 +2,16 @@ package onboarding
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestAPI(t *testing.T, f *fakeGitHub) *API {
@@ -175,6 +182,39 @@ func TestParseAppKeyRefusesNonRSAOrTrailingData(t *testing.T) {
 		}
 	}
 	if _, err := ParseAppKey(pemBytes); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// GitHub refuses an App JWT that lives longer than ten minutes or was issued
+// in the future by its clock.
+func TestAppJWTLifetime(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key, _ := appKey(t)
+	token, err := (&API{now: func() time.Time { return now }}).jwt(App{ID: 77, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims struct{ Iat, Exp, Iss int64 }
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims.Iss != 77 || claims.Iat != now.Unix()-60 || claims.Exp != now.Unix()+480 {
+		t.Fatalf("claims %+v at %d", claims, now.Unix())
+	}
+}
+
+func TestParseAppKeyRefusesAWeakKey(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if _, err := ParseAppKey(data); err == nil || !strings.Contains(err.Error(), "2048 bits") {
 		t.Fatal(err)
 	}
 }
