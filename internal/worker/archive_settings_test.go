@@ -1790,6 +1790,41 @@ func TestArchiveManifestDecoderFailure(t *testing.T) {
 	}
 }
 
+// A decoder that fails itself on a scheme target's Info.plist fails the
+// archive too: a project target naming the bundle does not speak for it.
+func TestArchiveManifestInfoPlistDecoderFailure(t *testing.T) {
+	for name, failure := range map[string]error{
+		"timeout": fmt.Errorf("plutil: %w", context.DeadlineExceeded),
+		"missing": fmt.Errorf("plutil: %w", &fs.PathError{Op: "fork/exec", Path: "/usr/bin/plutil", Err: fs.ErrNotExist}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			const marker = `{"CFBundleIdentifier":"com.example.app.widget","marker":true}`
+			files := settingsFixture(`{}`)
+			files["checkout/Widget/Info.plist"] = archiveFile{marker, 0644}
+			files["checkout/Decoy/Decoy.entitlements"] = archiveFile{`{"com.apple.security.application-groups":["group.decoy"]}`, 0644}
+			dir, workspace := archiveWorkspace(t, files)
+			checkout := dir + "/checkout"
+			decode := func(ctx context.Context, data []byte) ([]byte, error) {
+				if string(data) == marker {
+					return nil, failure
+				}
+				return jsonPlists(ctx, data)
+			}
+			scheme := []map[string]string{target(checkout, "App.app", "com.example.app", nil), target(checkout, "Watch.app", "com.example.app.watchkitapp", nil), target(checkout, "Lib.framework", "com.example.lib", nil),
+				anonymousTarget(checkout, "Widget.appex", "Widget/Info.plist", nil)}
+			all := append(slices.Clone(scheme), target(checkout, "Widget.appex", "com.example.app.widget", map[string]string{"CODE_SIGN_ENTITLEMENTS": "Decoy/Decoy.entitlements"}))
+			tree, m, err := archiveManifest(context.Background(), workspace, fixtureRelease, decode, fixtureLimits, &archiveBuildSettings{workspace: dir, scheme: scheme, all: all})
+			if err == nil {
+				tree.root.Close()
+				t.Fatalf("the decoder's failure was ignored: %+v", m.Bundles)
+			}
+			if !errors.Is(err, failure) {
+				t.Fatalf("got %v, want the decoder's failure", err)
+			}
+		})
+	}
+}
+
 // plutil refusing the bytes is ErrMalformedPlist; plutil not running (on
 // Linux it does not exist, elsewhere its context has ended) is not.
 func TestPlutilFailureClasses(t *testing.T) {

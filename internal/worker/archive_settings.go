@@ -547,10 +547,10 @@ func (s *archiveBuildSettings) targetEntitlements(ctx context.Context, workspace
 // point (openDirAt), with ".." returning only to a directory already opened
 // and never above the checkout, so the path means what it would to the
 // kernel. It returns the file, opened without following a symlink, and its
-// workspace-relative path. A missing component is an error wrapping
-// fs.ErrNotExist; a path not below the checkout, never opened, and an
-// unreadable component are unprovenFile; a symlink or mount point on the
-// way is a refusal.
+// workspace-relative path. A missing component (also wrapping
+// fs.ErrNotExist), an unreadable one and a path not below the checkout,
+// never opened, are unprovenFile; a symlink or mount point on the way is a
+// refusal.
 func openCheckoutFile(workspace *os.File, device uint64, workspacePath, name, kind string) (*os.File, string, error) {
 	outside := unprovenf("%s %s are not a file below the checkout", kind, strconv.Quote(name))
 	rel, ok := strings.CutPrefix(name, workspacePath+"/")

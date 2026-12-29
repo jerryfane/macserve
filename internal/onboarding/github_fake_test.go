@@ -65,9 +65,11 @@ type fakeGitHub struct {
 	installations map[int64]fakeInstallation
 	repos         []Repository
 	repoConfig    []byte
-	tree          []TreeEntry
-	tokenPerms    []map[string]string
-	calls         []string
+	// repoConfigLink makes .macserve.json a symlink to a file with these bytes.
+	repoConfigLink bool
+	tree           []TreeEntry
+	tokenPerms     []map[string]string
+	calls          []string
 }
 
 const (
@@ -203,7 +205,11 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			f.write(w, http.StatusNotFound, nil)
 			return
 		}
-		f.write(w, http.StatusOK, map[string]any{"type": "file", "size": len(f.repoConfig), "encoding": "base64", "content": base64.StdEncoding.EncodeToString(f.repoConfig)})
+		sha := githubapi.BlobSHA(f.repoConfig)
+		if f.repoConfigLink {
+			sha = githubapi.BlobSHA([]byte("other.json"))
+		}
+		f.write(w, http.StatusOK, map[string]any{"type": "file", "sha": sha, "size": len(f.repoConfig), "encoding": "base64", "content": base64.StdEncoding.EncodeToString(f.repoConfig)})
 	case path == "/repos/jdoe/myapp/git/trees/"+fakeTree:
 		f.write(w, http.StatusOK, map[string]any{"tree": f.tree, "truncated": false})
 	default:

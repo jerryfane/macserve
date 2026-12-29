@@ -195,6 +195,34 @@ func TestDraftIntoRefusedBaseKeepsNoHeldBackRefusals(t *testing.T) {
 	}
 }
 
+// A refused draft's older neutral check is replaced by the refusal although
+// the policy revision, and with it the run key, changed since (#406).
+func TestRefusedDraftReplacesChecksOfAnOlderPolicy(t *testing.T) {
+	f := skipDraftFixture(t)
+	sha, base := headSHA('1'), headSHA('b')
+	pull := matrixPull(1, sha)
+	pull.Draft, pull.BaseSHA = true, base
+	f.pull(matrixRepo, pull, tieredConfig)
+	f.remote.changed[matrixRepo+"@"+base+"..."+sha] = modified("README.md")
+	f.poll(t)
+	f.poll(t)
+	expect := func(when, conclusion string) {
+		t.Helper()
+		for _, name := range fullChecks {
+			if got := f.checksOf(sha)[name].Conclusion; got != conclusion {
+				t.Fatalf("%s: %s is %q, want %q", when, name, got, conclusion)
+			}
+		}
+	}
+	expect("skipped", "neutral")
+	f.bumpPolicy(t)
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.BaseRef = "feature" })
+	for range 3 {
+		f.poll(t)
+	}
+	expect("refused under a new policy revision", "action_required")
+}
+
 // skipDraftFixture is a tiered matrix with skip paths and two base branches.
 func skipDraftFixture(t *testing.T) *ownerFixture {
 	t.Helper()

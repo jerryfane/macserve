@@ -3,7 +3,9 @@ package githubapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,16 +145,27 @@ func (c *Client) listingToken(ctx context.Context, installation int64) (string, 
 	return reply.Token, nil
 }
 
-// ErrNotRegularFile and ErrFileTooLarge are RegularFile's refusals of a path
-// that exists but is no file a job reads.
-var (
-	ErrNotRegularFile = errors.New("must be a regular file, not a symlink, directory or submodule")
-	ErrFileTooLarge   = errors.New("file is too large")
-)
+// ErrUnusableFile is RegularFile's refusal of a path that exists but is no
+// file a job reads; the wrapping error says why.
+var ErrUnusableFile = errors.New("not a usable file")
+
+func notRegularFile() error {
+	return fmt.Errorf("%w: must be a regular file, not a symlink, directory or submodule", ErrUnusableFile)
+}
+
+// BlobSHA is the Git object ID of a file with these bytes. For a symlink to a
+// file of the repository the contents API answers with that file's type, size
+// and bytes, but with the link's own object ID: a mismatch exposes the link.
+func BlobSHA(data []byte) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(data))
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // RegularFile returns the bytes of the root file name at commit sha of repo.
-// found is false when the path is absent. A symlink, directory or submodule is
-// ErrNotRegularFile and a file over max bytes ErrFileTooLarge.
+// found is false when the path is absent. A symlink, directory, submodule or
+// file over max bytes is ErrUnusableFile.
 func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max int) (data []byte, found bool, err error) {
 	if c.appID == 0 {
 		return nil, false, errors.New("repository file reads require a GitHub App")
@@ -177,9 +190,10 @@ func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max in
 	}
 	// A directory answers with a JSON array.
 	if raw = bytes.TrimSpace(raw); len(raw) > 0 && raw[0] == '[' {
-		return nil, false, ErrNotRegularFile
+		return nil, false, notRegularFile()
 	}
 	var file struct {
+		SHA      string `json:"sha"`
 		Type     string `json:"type"`
 		Encoding string `json:"encoding"`
 		Size     int    `json:"size"`
@@ -189,10 +203,10 @@ func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max in
 		return nil, false, errors.New("invalid GitHub repository file response")
 	}
 	if file.Type != "file" {
-		return nil, false, ErrNotRegularFile
+		return nil, false, notRegularFile()
 	}
 	if file.Size > max {
-		return nil, false, fmt.Errorf("%w: over %d bytes", ErrFileTooLarge, max)
+		return nil, false, fmt.Errorf("%w: too large, over %d bytes", ErrUnusableFile, max)
 	}
 	if file.Encoding != "base64" {
 		return nil, false, errors.New("invalid GitHub repository file encoding")
@@ -200,6 +214,9 @@ func (c *Client) RegularFile(ctx context.Context, repo, sha, name string, max in
 	data, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(file.Content, "\n", ""))
 	if err != nil || len(data) != file.Size {
 		return nil, false, errors.New("invalid GitHub repository file content")
+	}
+	if file.SHA != BlobSHA(data) {
+		return nil, false, notRegularFile()
 	}
 	return data, true, nil
 }

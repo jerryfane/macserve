@@ -273,6 +273,45 @@ func TestMatrixMissingShardRequiresAction(t *testing.T) {
 	}
 }
 
+// The owner rerun starts no job of a template's run at a head whose
+// .macserve.json is invalid, neither for a run that had a job before nor for
+// one that skip paths skipped (#405).
+func TestOwnerRerunRefusesInvalidConfig(t *testing.T) {
+	policy := matrixPolicy()
+	policy.MatrixSkipPaths, policy.ProfileSkipPaths = herdrupSkipPaths(), true
+	f := newMatrixFixture(t, policy)
+	code, docs := matrixPull(1, headSHA('1')), matrixPull(2, headSHA('2'))
+	code.BaseSHA, docs.BaseSHA = headSHA('b'), headSHA('b')
+	f.pull(matrixRepo, code, matrixConfig)
+	f.pull(matrixRepo, docs, `{"version":2}`)
+	f.remote.changed[matrixRepo+"@"+headSHA('b')+"..."+headSHA('1')] = modified("App/Main.swift")
+	f.remote.changed[matrixRepo+"@"+headSHA('b')+"..."+headSHA('2')] = modified("README.md")
+	f.poll(t)
+	build := githubwire.CheckName(nativeBuild, "", "")
+	if run := f.runsByCheck(t, headSHA('1'))[build]; run.JobID == "" {
+		t.Fatalf("valid head: %+v", run)
+	}
+	if run := f.runsByCheck(t, headSHA('2'))[build]; run.JobID != "" || run.Skipped == "" {
+		t.Fatalf("docs head: %+v", run)
+	}
+	// The job predates the refusal, as after an upgrade.
+	f.remote.mu.Lock()
+	f.remote.files[matrixRepo+"@"+headSHA('1')] = `{"version":2}`
+	f.remote.mu.Unlock()
+	f.restart(t)
+	f.poll(t)
+	if run := f.runsByCheck(t, headSHA('1'))[build]; run.Blocked == "" || !f.job(t, run.JobID).State.Terminal() {
+		t.Fatalf("head now invalid: %+v", run)
+	}
+	for _, sha := range []string{headSHA('1'), headSHA('2')} {
+		for _, run := range []githubwire.MatrixEntry{{Profile: nativeBuild}, {Profile: uiTemplate, Shard: "ipad"}} {
+			if _, started, err := f.p.Rerun(context.Background(), matrixRepoID, matrixRepo, sha, run.Profile, run.Shard, f.options.Now()); started || !errors.Is(err, ErrIneligible) {
+				t.Errorf("rerun of %s %s at %s: started %v, %v", run.Profile, run.Shard, sha, started, err)
+			}
+		}
+	}
+}
+
 // Every check of a head whose .macserve.json is invalid, too large or no
 // regular file says what is wrong with it, the build template's included, and
 // none starts a job, a requested one neither (#160, #400, #401).
