@@ -132,14 +132,17 @@ func (e *relaunchUnverified) Error() string {
 func (e *relaunchUnverified) Unwrap() error { return errRelaunchUnverified }
 
 // relaunchDetailBytes bounds relaunchUnverified's names well inside a job
-// reason (4 KiB), half for each list, so a long one never hides the other.
+// reason (4 KiB): half for each list, so a long one never hides the other,
+// and whatever the other list leaves of its half.
 const relaunchDetailBytes = 2048
 
 // relaunchUnverified returns errRelaunchUnverified for census c, naming its
 // exited audited processes and its residual ones.
 func (s *processScope) relaunchUnverified(c processCensus) error {
-	return &relaunchUnverified{detail: "exited audited: " + clip(goneList(c.gone), relaunchDetailBytes/2) +
-		"; unattributed: " + clip(s.candidateList(c.residual), relaunchDetailBytes/2)}
+	exited, candidates := goneList(c.gone), s.candidateList(c.residual)
+	beside := func(other string) int { return max(relaunchDetailBytes/2, relaunchDetailBytes-len(other)) }
+	return &relaunchUnverified{detail: "exited audited: " + clip(exited, beside(candidates)) +
+		"; unattributed: " + clip(candidates, beside(exited))}
 }
 
 // candidateList names unattributed processes by their kernel identity, at
