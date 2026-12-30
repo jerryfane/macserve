@@ -40,7 +40,6 @@ var (
 	BuildNamePattern   = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,2}$`)
 	BuildNumberPattern = regexp.MustCompile(`^[0-9]{1,9}$`)
 	sha256Pattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	repositoryPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
 )
 
 // LoadReleaseScope reads a release scope. A missing file is reported as
@@ -64,7 +63,7 @@ func (s ReleaseScope) Validate() error {
 	}
 	ids := map[int64]bool{}
 	for repo, e := range s.Repositories {
-		if !repositoryPattern.MatchString(repo) || e.RepositoryID <= 0 || e.RepositoryID > 9007199254740991 || ids[e.RepositoryID] {
+		if !model.CanonicalRepository(repo) || e.RepositoryID <= 0 || e.RepositoryID > 9007199254740991 || ids[e.RepositoryID] {
 			return fmt.Errorf("release scope %s: canonical lowercase repository with a unique numeric ID required", repo)
 		}
 		ids[e.RepositoryID] = true

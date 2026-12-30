@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/jerryfane/macserve/internal/model"
 )
 
 const maxConfigBytes = 1 << 20
@@ -85,8 +87,6 @@ var (
 	teamPattern     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
 	keyIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
-	// repositoryPattern is the canonical lowercase name job receipts carry.
-	repositoryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
 )
 
 func decodeStrict(raw []byte, target any) error {
@@ -225,7 +225,7 @@ func (p Policy) Validate() error {
 		}
 	}
 	for id, app := range p.MacApps {
-		if !bundleIDPattern.MatchString(id) || !repositoryPattern.MatchString(app.Repository) || !teamPattern.MatchString(app.TeamID) {
+		if !bundleIDPattern.MatchString(id) || !model.CanonicalRepository(app.Repository) || !teamPattern.MatchString(app.TeamID) {
 			return fmt.Errorf("signer policy: mac app %q", id)
 		}
 		if _, ok := p.DeveloperID[app.TeamID]; !ok {

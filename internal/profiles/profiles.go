@@ -233,6 +233,10 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 		if err := ValidateRelease(*request.Release, t.Flutter != nil); err != nil {
 			return model.Admission{}, err
 		}
+		// The updater of a macOS app compares build numbers, so 0 is none.
+		if t.Kind == model.MacApp && request.Release.BuildNumber == "0" {
+			return model.Admission{}, fmt.Errorf("%w: mac_app release build_number must not be 0", ErrInvalid)
+		}
 	} else if request.Release != nil {
 		return model.Admission{}, fmt.Errorf("%w: only ios_archive and mac_app templates accept a release", ErrUnsupported)
 	}

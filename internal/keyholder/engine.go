@@ -70,7 +70,7 @@ type Policy struct {
 
 // Allows reports whether repo is a canonical repository the policy names.
 func (p Policy) Allows(repo string) bool {
-	if !repositoryPattern.MatchString(repo) {
+	if !model.CanonicalRepository(repo) {
 		return false
 	}
 	if p.Repositories[repo] > 0 {
@@ -187,7 +187,7 @@ func (e *Engine) Repositories(ctx context.Context, owner string) ([]githubapi.Re
 	repos := make([]githubapi.Repository, 0, len(listed))
 	for _, r := range listed {
 		name := strings.ToLower(r.FullName)
-		if r.Owner.ID == pin && strings.EqualFold(r.Owner.Login, owner) && strings.HasPrefix(name, owner+"/") && repositoryPattern.MatchString(name) {
+		if r.Owner.ID == pin && strings.EqualFold(r.Owner.Login, owner) && strings.HasPrefix(name, owner+"/") && model.CanonicalRepository(name) {
 			repos = append(repos, r)
 		}
 	}

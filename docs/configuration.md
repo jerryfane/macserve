@@ -386,7 +386,8 @@ kind; the request's `timeout_seconds` must still leave room for them. Signing an
 
 A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
 Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
-`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
+`dart_defines` (`build_number` must not be 0), needs the same two scopes and is bound to the default branch in the
+same way as an `ios_archive` job:
 
 ```json
 {"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}

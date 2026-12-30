@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -239,6 +240,14 @@ const (
 	ProvenanceGitHubApp     = "github_app"
 	ProvenanceQualification = "qualification"
 )
+
+var canonicalRepository = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
+
+// CanonicalRepository reports whether name is a repository in the lowercase
+// owner/name form that configuration pins and receipts carry.
+func CanonicalRepository(name string) bool {
+	return canonicalRepository.MatchString(name)
+}
 
 // ValidBranch reports whether name is a default-branch name a release is
 // bound to: 1 to 255 bytes of ASCII letters, digits, '.', '_', '-' and '/'
