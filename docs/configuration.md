@@ -403,6 +403,13 @@ The worker does not open the ZIP, so the job's receipt records the requested ver
 kind signs. The code signer signs a succeeded job on request (`POST /v1/jobs/{id}/sign`) and refuses an app whose
 version is not the requested one.
 
+The signer also refuses an app that does not have this form, although the build itself succeeds:
+
+- One `.app` in the ZIP, everything in it below `Contents`, no links.
+- Every program holds exactly arm64 and x86_64. Dynamic libraries are refused.
+- No nested bundles: a directory with an extension is refused, except `.lproj`, `.nib` and `.storyboardc`.
+- `Info.plist` is XML.
+
 **Build-for-testing producers.** A `build` request of a build template without a Flutter pin may set `"build_for_testing": true` (any other recipe,
 an explicit profile or a Flutter template refuses it; the field is omitted when false, so other requests keep
 their digest). The job keeps its profile, so a GitHub check named after it keeps its name; its run is

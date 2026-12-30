@@ -530,9 +530,9 @@ func (e *Engine) workDir(jobID string) (string, error) {
 	return work, nil
 }
 
-// copyArchive copies the inbox archive, a regular file of exactly the
-// manifest's size, into a private file while hashing it, requires the
-// manifest's SHA-256, and returns the copy open at offset 0.
+// copyArchive copies the inbox archive or app ZIP, a regular file of exactly
+// want's size, into a private file while hashing it, requires want's
+// SHA-256, and returns the copy open at offset 0.
 func copyArchive(ctx context.Context, source, target string, want worker.SealedArchive) (*os.File, error) {
 	in, err := os.OpenFile(source, os.O_RDONLY|noFollow, 0)
 	if err != nil {
@@ -541,7 +541,7 @@ func copyArchive(ctx context.Context, source, target string, want worker.SealedA
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != want.SizeBytes {
-		return nil, refusal("archive is not a regular file of the manifest's %d bytes", want.SizeBytes)
+		return nil, refusal("signing input is not a regular file of the expected %d bytes", want.SizeBytes)
 	}
 	out, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollow, 0o600)
 	if err != nil {
@@ -550,7 +550,7 @@ func copyArchive(ctx context.Context, source, target string, want worker.SealedA
 	hash := sha256.New()
 	copied, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(&contextReader{ctx, in}, want.SizeBytes+1))
 	if err == nil && (copied != want.SizeBytes || hex.EncodeToString(hash.Sum(nil)) != want.SHA256) {
-		err = refusal("archive SHA-256 or size differs from the signing manifest")
+		err = refusal("signing input differs from the expected SHA-256 or size")
 	}
 	if err == nil {
 		_, err = out.Seek(0, io.SeekStart)

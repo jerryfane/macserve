@@ -347,6 +347,28 @@ func TestSignMacAppStopsAtAFailedStep(t *testing.T) {
 	w.requireNoWork()
 }
 
+// notarytool accepts a whole number with one unit as its time limit.
+func TestNotarizeCommand(t *testing.T) {
+	dir := t.TempDir()
+	xcrun, args := filepath.Join(dir, "xcrun"), filepath.Join(dir, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + args + "'\necho '<plist version=\"1.0\"><dict><key>id</key><string>" + fixtureNotaryID + "</string><key>status</key><string>Accepted</string></dict></plist>'\n"
+	if err := os.WriteFile(xcrun, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key := NotaryKey{Path: "/keys/k.p8", KeyID: "ABCDE12345", Issuer: fixtureNotaryID}
+	if id, err := (ExecTools{Home: dir, xcrun: xcrun}).Notarize(t.Context(), "/work/app.zip", key); err != nil || id != fixtureNotaryID {
+		t.Fatalf("%q %v", id, err)
+	}
+	got, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "notarytool submit /work/app.zip --key /keys/k.p8 --key-id ABCDE12345 --issuer " + fixtureNotaryID + " --wait --timeout 600s --output-format plist"
+	if line := strings.Join(strings.Fields(string(got)), " "); line != want {
+		t.Fatalf("ran %q, want %q", line, want)
+	}
+}
+
 func TestNotaryVerdict(t *testing.T) {
 	plist := func(status, id string) []byte {
 		return []byte(`<plist version="1.0"><dict><key>id</key><string>` + id + `</string><key>status</key><string>` + status + `</string></dict></plist>`)

@@ -1,6 +1,7 @@
 package signer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -137,7 +138,9 @@ func checkDescription(description, team string, runtime bool) error {
 
 func (t ExecTools) Notarize(ctx context.Context, path string, key NotaryKey) (string, error) {
 	t.Timeout = notaryWait + time.Minute
-	out, err := t.run(ctx, nil, xcrunPath, "notarytool", "submit", path, "--key", key.Path, "--key-id", key.KeyID, "--issuer", key.Issuer, "--wait", "--timeout", notaryWait.String(), "--output-format", "plist")
+	// notarytool takes one whole number with one unit, not Go's "10m0s".
+	wait := fmt.Sprintf("%ds", int(notaryWait.Seconds()))
+	out, err := t.run(ctx, nil, cmp.Or(t.xcrun, xcrunPath), "notarytool", "submit", path, "--key", key.Path, "--key-id", key.KeyID, "--issuer", key.Issuer, "--wait", "--timeout", wait, "--output-format", "plist")
 	if err != nil {
 		return "", err
 	}

@@ -22,6 +22,11 @@ const (
 	maxInfoPlistBytes      = 1 << 20
 )
 
+// resourceDirs are the extensions of directories that hold resources, not
+// code. Any other directory with an extension may be a code bundle, which
+// would need a signature of its own.
+var resourceDirs = []string{".lproj", ".nib", ".storyboardc"}
+
 // macBundle is one unpacked macOS app: its directory name, its bundle
 // identifier and version, and its Mach-O files in signing order, the main
 // executable excluded because signing the bundle signs it.
@@ -125,7 +130,7 @@ func inspectMacApp(tree *os.Root, app string) (macBundle, error) {
 			return refusal("app has %s outside Contents", strconv.Quote(current))
 		}
 		if d.IsDir() {
-			if path.Ext(current) != "" {
+			if ext := path.Ext(current); ext != "" && !slices.Contains(resourceDirs, ext) {
 				return refusal("app has a nested bundle %s", strconv.Quote(current))
 			}
 			return nil

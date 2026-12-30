@@ -474,7 +474,11 @@ func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team strin
 			return result, err
 		}
 		if !found {
-			return result, errors.Join(fmt.Errorf("the signer keychain does not list identity %s after the import: the certificate is not valid for code signing there (missing Apple WWDR intermediate certificate, or not issued for the pending key)", identity), importErr)
+			intermediate := "Apple WWDR"
+			if kind == DeveloperID {
+				intermediate = "Developer ID Certification Authority"
+			}
+			return result, errors.Join(fmt.Errorf("the signer keychain does not list identity %s after the import: the certificate is not valid for code signing there (missing %s intermediate certificate, or not issued for the pending key)", identity, intermediate), importErr)
 		}
 	}
 	imported := now.UTC().Truncate(time.Second)

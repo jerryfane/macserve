@@ -116,6 +116,17 @@ func TestMacAppBundle(t *testing.T) {
 	}
 }
 
+// Localization and compiled interface folders hold resources, not code.
+func TestMacAppBundleTakesResourceFolders(t *testing.T) {
+	entries := append(macAppEntries(),
+		zipEntry{"Desk.app/Contents/Resources/en.lproj/InfoPlist.strings", 0o644, "x"},
+		zipEntry{"Desk.app/Contents/Resources/Base.lproj/Main.storyboardc/Info.plist", 0o644, "x"},
+		zipEntry{"Desk.app/Contents/Resources/Base.lproj/Menu.nib/keyedobjects.nib", 0o644, "x"})
+	if _, _, err := openMacApp(t, entries); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMacAppBundleRefusals(t *testing.T) {
 	program := universalFile(macho.TypeExec, macho.CpuAmd64, macho.CpuArm64)
 	replace := func(name, body string) func([]zipEntry) []zipEntry {
@@ -143,6 +154,7 @@ func TestMacAppBundleRefusals(t *testing.T) {
 		"case collision":    {add(zipEntry{"Desk.app/contents/info.plist", 0o644, "x"}), "collides by case"},
 		"beside Contents":   {add(zipEntry{"Desk.app/extra", 0o644, "x"}), "outside Contents"},
 		"nested bundle":     {add(zipEntry{"Desk.app/Contents/Frameworks/X.framework/X", 0o644, "x"}), "nested bundle"},
+		"resource bundle":   {add(zipEntry{"Desk.app/Contents/Resources/Desk_Desk.bundle/x", 0o644, "x"}), "nested bundle"},
 		"library":           {add(zipEntry{"Desk.app/Contents/Resources/lib", 0o755, universalFile(macho.TypeDylib, macho.CpuAmd64, macho.CpuArm64)}), "not an executable"},
 		"hidden program":    {add(zipEntry{"Desk.app/Contents/Resources/tool", 0o644, program}), "is not executable"},
 		"one slice":         {replace(helper, universalFile(macho.TypeExec, macho.CpuArm64)), "exactly arm64 and x86_64"},

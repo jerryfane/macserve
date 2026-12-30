@@ -36,6 +36,16 @@ func policyRefusesRelease(t *testing.T, kind model.Kind) {
 			t.Errorf("%s: policy accepted or wrong error: %v", name, err)
 		}
 	}
+	// The same for an owner-form policy.
+	release.Owners = []string{"jerryfane"}
+	policyOf := ownerPolicy("jerryfane", 900)
+	if _, err := newOrgFixture(t, append(orgTemplates(), release), policyOf); err != nil {
+		t.Fatalf("owner policy refused beside a release template: %v", err)
+	}
+	policyOf.Profiles = append(policyOf.Profiles, release.ID)
+	if _, err := newOrgFixture(t, append(orgTemplates(), release), policyOf); err == nil || err.Error() != "invalid GitHub profile policy" {
+		t.Errorf("owner policy accepted or wrong error: %v", err)
+	}
 	f, err := newFixtureWith(t, registry, []string{testTemplate})
 	if err != nil {
 		t.Fatalf("build template refused beside an archive template: %v", err)

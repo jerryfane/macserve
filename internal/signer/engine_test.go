@@ -236,7 +236,7 @@ func TestSignRefusesArchiveIdentityMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := w.sign(w.request())
-		requireRefusal(t, err, "manifest's")
+		requireRefusal(t, err, "not a regular file of the expected")
 	})
 	t.Run("symlink", func(t *testing.T) {
 		w := newWorld(t)
