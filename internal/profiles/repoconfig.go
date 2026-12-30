@@ -530,11 +530,10 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 			only[i] = "-only-testing:" + selector
 		}
 		p.RequiredTests = slices.Clone(selectors)
-		// The worker takes the selector from the warm-up's last argument.
 		var warmUp []string
 		built := only
 		if selector := section.WarmUp[snapshot.Shard]; selector != "" {
-			warmUp = []string{"-resultBundlePath", WarmUpBundle, "-only-testing:" + selector}
+			warmUp = warmUpArgs(selector)
 			built = append(slices.Clone(only), "-only-testing:"+selector)
 		}
 		if snapshot.Products != nil {

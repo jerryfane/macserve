@@ -14,8 +14,9 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 )
 
-// A shard runs only after its warm-up test was executed. xcodebuild's exit
-// status does not say so: it can be 0 when -only-testing matched nothing.
+// A shard runs only after its warm-up test was executed and passed.
+// xcodebuild's exit status alone does not say so: it can be 0 when
+// -only-testing matched nothing.
 func TestWarmUpMustRunItsTest(t *testing.T) {
 	report, err := os.ReadFile(filepath.Join("..", "evidence", "testdata", "herdrup-uitests.json"))
 	if err != nil {
@@ -36,6 +37,7 @@ func TestWarmUpMustRunItsTest(t *testing.T) {
 		"no test":      {warmUp: `{"testPlanConfigurations":[{"configurationId":"1","configurationName":"Test Scheme Action"}],"devices":[],"testNodes":[{"name":"Herdr","nodeType":"Test Plan","result":"unknown"}]}`},
 		"another test": {warmUp: strings.ReplaceAll(ran, "loads()", "other()")},
 		"skipped":      {warmUp: strings.ReplaceAll(ran, "Passed", "Skipped")},
+		"failed":       {warmUp: strings.ReplaceAll(ran, "Passed", "Failed")},
 		"no result":    {toolErr: errors.New("exit status 1")},
 	} {
 		t.Run(name, func(t *testing.T) {
