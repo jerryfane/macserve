@@ -409,9 +409,9 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		return model.Profile{}, fmt.Errorf("%w: template %s is a Flutter template and serves only a .macserve.json with a flutter section", ErrUnsupported, snapshot.Template.ID)
 	case flutter == nil && c.Flutter != nil:
 		return model.Profile{}, fmt.Errorf("%w: .macserve.json has a flutter section but template %s has no Flutter pin", ErrUnsupported, snapshot.Template.ID)
-	case flutter != nil && (!validFlutterPin(*flutter) || snapshot.Kind == model.SimulatorScript):
+	case flutter != nil && (!validFlutterPin(*flutter) || snapshot.Kind.RunsScript()):
 		return model.Profile{}, fmt.Errorf("%w: invalid Flutter template snapshot", ErrInvalid)
-	case scriptOnly(c) && snapshot.Kind != model.SimulatorScript:
+	case scriptOnly(c) && !snapshot.Kind.RunsScript():
 		return model.Profile{}, fmt.Errorf("%w: .macserve.json names no project or workspace, so it serves only script templates", ErrUnsupported)
 	case snapshot.BuildForTesting && snapshot.Kind != model.Build:
 		return model.Profile{}, fmt.Errorf("%w: only a build template snapshot may build for testing", ErrInvalid)
@@ -508,9 +508,13 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		test := []string{"-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}"}
 		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), only...)...))
 		p.Run = xcodebuild(append(append(slices.Clone(test), "-resultBundlePath", "${RESULT_BUNDLE}", "CODE_SIGNING_ALLOWED=NO", "test-without-building"), only...)...)
-	case model.SimulatorScript:
-		if !shardPattern.MatchString(snapshot.Shard) || snapshot.Simulator == nil {
+	case model.SimulatorScript, model.MacApp:
+		macApp := snapshot.Kind == model.MacApp
+		if !shardPattern.MatchString(snapshot.Shard) || macApp != (snapshot.Simulator == nil) {
 			return model.Profile{}, fmt.Errorf("%w: script template snapshot lacks its shard or simulator", ErrInvalid)
+		}
+		if macApp && (snapshot.Release == nil || ValidateRelease(*snapshot.Release, false) != nil) {
+			return model.Profile{}, fmt.Errorf("%w: mac_app template snapshot lacks a valid release", ErrInvalid)
 		}
 		var shards map[string]model.ScriptShard
 		if c.Script != nil {
@@ -525,6 +529,13 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		}
 		p.Run = model.Command{Executable: "/bin/bash", Args: []string{ScriptCheckoutPrefix + path.Join(c.WorkDir, script.Run)}}
 		p.Artifacts = []model.ArtifactRule{{Path: ScriptOutputDir, Required: true}}
+		if macApp {
+			// The simulator build a prebuild makes is no part of a macOS app.
+			if prebuilds(script) {
+				return model.Profile{}, fmt.Errorf("%w: a mac_app template serves only a script shard with prebuild false", ErrUnsupported)
+			}
+			p.Artifacts = []model.ArtifactRule{{Path: MacAppArtifact, Required: true}}
+		}
 	default:
 		return model.Profile{}, fmt.Errorf("%w: template job kind", ErrUnsupported)
 	}

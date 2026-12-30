@@ -325,13 +325,13 @@ func (o *Options) defaultBudgets() {
 // FinalizingWindow is how long a delivered lease of request lives once it
 // began finalizing or its cancellation was requested, under options (unset
 // budgets take their defaults): the worker's finalization, its delivery and
-// heartbeat grace, and an ios_archive job's archive evidence or a
+// heartbeat grace, and a release job's archive or app evidence or a
 // build-for-testing job's test products window. Neither heartbeats nor
 // repeated stage requests extend it.
 func FinalizingWindow(options Options, request model.Request) time.Duration {
 	options.defaultBudgets()
 	window := options.CleanupTimeout + options.DeliveryTimeout + options.HeartbeatTimeout
-	if request.Kind == model.IOSArchive || request.BuildForTesting {
+	if request.Kind.Releases() || request.BuildForTesting {
 		// The worker seals and exports the archive evidence or test
 		// products in its own window after the job has stopped.
 		window += worker.ArchiveEvidenceTimeout

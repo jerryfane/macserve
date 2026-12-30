@@ -25,7 +25,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, p controllercon
 		writeError(w, store.ErrInvalid)
 		return
 	}
-	if !p.AllowsRepository(request.Repo) || request.Kind == model.IOSArchive && !p.HasScope("release:archive") {
+	if !p.AllowsRepository(request.Repo) || request.Kind.Releases() && !p.HasScope("release:archive") {
 		writeError(w, ErrForbidden)
 		return
 	}

@@ -18,6 +18,10 @@ const (
 	// canonical signing manifest, both exported by the worker's sealing step.
 	ArchiveArtifact         = "App.xcarchive.tar"
 	SigningManifestArtifact = "signing-manifest.json"
+	// MacAppArtifact is a mac_app job's one required artifact: the only ZIP
+	// its script left below ScriptOutputDir, exported by the worker's
+	// sealing step.
+	MacAppArtifact = "App.zip"
 )
 
 // Release request limits. The aggregate bound is measured on the JSON
@@ -37,7 +41,7 @@ var (
 	dartDefineKeyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 )
 
-// ValidateRelease checks an ios_archive request's release: build_name is one
+// ValidateRelease checks a release request's release: build_name is one
 // to three dot-separated numbers of one to four digits, build_number one to
 // nine digits without a leading zero (except "0"), and dart_defines, only
 // for a Flutter template, at most 32 entries whose keys match

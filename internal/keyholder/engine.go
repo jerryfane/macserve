@@ -222,7 +222,7 @@ func ApprovalFromContext(ctx context.Context, _ model.Job) (receipt.Approval, er
 var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // Seal re-validates a receipt request against the root worker's seal and,
-// for a succeeded ios_archive job, the release scope and the keyholder's own
+// for a succeeded release job, the release scope and the keyholder's own
 // GitHub check, then signs the receipt.
 func (e *Engine) Seal(ctx context.Context, req SealRequest) (json.RawMessage, error) {
 	job := req.Job
@@ -250,9 +250,9 @@ func (e *Engine) Seal(ctx context.Context, req SealRequest) (json.RawMessage, er
 		return nil, err
 	}
 	// Controller-supplied release provenance never reaches a receipt: a
-	// succeeded ios_archive job carries only the keyholder's own.
+	// succeeded release job carries only the keyholder's own.
 	job.ReleaseProvenance = nil
-	if job.Request.Kind == model.IOSArchive && req.Result.State == model.Succeeded {
+	if job.Request.Kind.Releases() && req.Result.State == model.Succeeded {
 		provenance, err := e.verifyRelease(ctx, job, seal, req.Seal.SealDigest(), req.Result)
 		if err != nil {
 			return nil, err
@@ -365,7 +365,7 @@ func artifactDigest(artifacts []evidence.Artifact, name string) string {
 	return ""
 }
 
-// verifyRelease decides a succeeded ios_archive receipt: the worker's sealed
+// verifyRelease decides a succeeded release receipt: the worker's sealed
 // build must match the root-owned release scope exactly (version labels
 // aside), and the keyholder's own GitHub check must find the scoped
 // repository ID, the job's commit at the default-branch head (or replaced
@@ -391,7 +391,11 @@ func (e *Engine) verifyRelease(ctx context.Context, job model.Job, seal buildsea
 	if !sha40.MatchString(seal.SourceTree) || seal.Source.Commit != job.Request.SHA {
 		return nil, refusal("the worker computed no source tree for the job's commit")
 	}
-	if seal.SigningManifestSHA256 == "" || seal.SigningManifestSHA256 != artifactDigest(result.Artifacts, profiles.SigningManifestArtifact) || seal.ArchiveSHA256 == "" || seal.ArchiveSHA256 != artifactDigest(result.Artifacts, profiles.ArchiveArtifact) {
+	if job.Request.Kind == model.MacApp {
+		if seal.AppSHA256 == "" || seal.AppSHA256 != artifactDigest(result.Artifacts, profiles.MacAppArtifact) {
+			return nil, refusal("app digest differs from the worker's seal")
+		}
+	} else if seal.SigningManifestSHA256 == "" || seal.SigningManifestSHA256 != artifactDigest(result.Artifacts, profiles.SigningManifestArtifact) || seal.ArchiveSHA256 == "" || seal.ArchiveSHA256 != artifactDigest(result.Artifacts, profiles.ArchiveArtifact) {
 		return nil, refusal("archive and signing manifest digests differ from the worker's seal")
 	}
 	e.mu.Lock()

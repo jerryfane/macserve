@@ -273,7 +273,7 @@ func (p *Poller) ownerPolicy(policy githubwire.Policy) error {
 	seen := make(map[string]bool)
 	for _, id := range policy.Profiles {
 		template, ok := p.tmpls[id]
-		if !ok || !profilePattern.MatchString(id) || seen[id] || template.Kind == model.IOSArchive || template.Kind.UsesSimulator() || !slices.Contains(template.Owners, policy.Owner) {
+		if !ok || !profilePattern.MatchString(id) || seen[id] || template.Kind.Releases() || template.Kind.UsesSimulator() || !slices.Contains(template.Owners, policy.Owner) {
 			return errors.New("invalid GitHub profile policy")
 		}
 		seen[id] = true
@@ -624,15 +624,15 @@ func eligible(policy githubwire.Policy, pull githubapi.PullRequest) bool {
 // recipe returns the admitted recipe snapshot that profile id names for the
 // policy repository: an explicit profile of that repository, or a template
 // whose owners include the repository owner while the repository has no
-// explicit profile of the template's kind. A pull request never selects an
-// ios_archive template: a release archive is admitted only at the default
-// branch's head through the private API.
+// explicit profile of the template's kind. A pull request never selects a
+// release template: a release is admitted only at the default branch's head
+// through the private API.
 func (p *Poller) recipe(policy githubwire.Policy, id string) (model.Profile, bool) {
 	if profile, ok := p.recipes[id]; ok {
 		return profile, !policy.OwnerScoped() && profile.Repo == policy.Repository
 	}
 	template, ok := p.tmpls[id]
-	if !ok || template.Kind == model.IOSArchive {
+	if !ok || template.Kind.Releases() {
 		return model.Profile{}, false
 	}
 	owner, _, _ := strings.Cut(policy.Repository, "/")

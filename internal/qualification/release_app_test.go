@@ -563,7 +563,7 @@ func TestRebindReleaseAppRefusesInvalidAppOrApproval(t *testing.T) {
 		"build template": {func(w *appWorld) {
 			w.addApp()
 			w.scope(func(m map[string]keyholder.ReleaseEntry) { m[newRepo] = w.entry(20, buildID) })
-		}, "does not build release archives"},
+		}, "does not build releases"},
 		"unknown template":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileID = "other" }), "not the approved one"},
 		"template version":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileVersion = 9 }), "differs from the approved template"},
 		"Xcode":                   {entry(func(e *keyholder.ReleaseEntry) { e.Xcode.Build = "27A999" }), "differs from the approved template"},

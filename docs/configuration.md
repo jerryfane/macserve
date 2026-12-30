@@ -202,8 +202,8 @@ JOB=$(jq -n --arg sha "$(git rev-parse HEAD)" --argjson xcode "$XCODE" \
 the `jobs:submit` and `jobs:read` scopes for that repository (or an `owner/*` entry). Resending the identical
 request with the same `Idempotency-Key` returns the existing job; a different request under that key is refused.
 
-Job kinds are `build`, `unit_test`, `simulator_ui_test`, `simulator_script` and `ios_archive`; the last two run only
-from an org template. A `simulator_script` request names a `shard` of the repository's `.macserve.json` `script` section,
+Job kinds are `build`, `unit_test`, `simulator_ui_test`, `simulator_script`, `ios_archive` and `mac_app`; the last
+three run only from an org template. A `simulator_script` request names a `shard` of the repository's `.macserve.json` `script` section,
 `{"script": {"shards": {"duo-screenshots": {"run": "Tools/ci/duo-screenshots.sh"}}}}`, where `run` is a relative path
 (no absolute path, `..`, empty or `.` component) resolved against `work_dir` and the optional boolean
 `prebuild` (default `true`) controls the build below; an omitted simulator is the
@@ -323,7 +323,8 @@ without a leading zero. `dart_defines` is for Flutter templates only (other arch
 entries, keys matching `^[A-Z][A-Z0-9_]{0,63}$`, values of at most 1024 printable ASCII characters without `$`, at
 most 4096 bytes in all, counting keys plus values as JSON encodes them (`<`, `>` and `&` count six bytes, `"` and `\`
 two). Dart defines are non-secret app configuration: they are stored in the job
-record and the signed receipt. Every other kind refuses `release`, and configured profiles cannot be `ios_archive`.
+record and the signed receipt. Only `ios_archive` and `mac_app` accept `release`, and configured profiles can be
+neither.
 
 Admission binds the archive to the repository's default branch: the controller's GitHub App reads the numeric
 repository ID, the default branch and that branch's head commit (`GET /repos/<repo>` and
@@ -336,6 +337,20 @@ the head for more than 24 hours or was removed from the branch ([receipts-and-gi
 and an idempotent replay returns the admitted job without a
 new lookup. Pull-mode GitHub policies cannot select `ios_archive` templates, `macserve build` never chooses one
 and `macserve wait` refuses the kind.
+
+A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
+Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
+`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
+
+```json
+{"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}
+```
+
+The shard must set `"prebuild": false`: nothing is built before the script. The script gets `MACSERVE_OUTPUT` and
+`MACSERVE_JOB_ID` as above plus `MACSERVE_BUILD_NAME` and `MACSERVE_BUILD_NUMBER`, the version the app must carry. It
+leaves exactly one non-empty `.zip` anywhere below `MACSERVE_OUTPUT`. Once every job process has stopped, the worker
+(as root) copies that file as the job's only build artifact `App.zip`; no ZIP or a second one, a symlink or a hard
+link fails the job. Nothing in this kind signs, and the code signer refuses it.
 
 The native run is `xcrun xcodebuild (-project P | -workspace W) -scheme S -configuration Release -sdk iphoneos
 -destination generic/platform=iOS -archivePath ${WORKSPACE}/App.xcarchive -derivedDataPath ${DERIVED_DATA}
@@ -519,7 +534,7 @@ qualification is the controller's own comparison and appears only in its lines.
 Disk admission preserves 120 GiB free (below 100 GiB free active work is cancelled). For the first lane, the
 readiness gate reserves a flat 30 GiB (requiring at least 150 GiB free and at most budget − 30 GiB accounted). For
 each lane beyond the first, the controller checks per-kind disk reserves against the active jobs and the next job:
-`build` (including `build_for_testing` producers) and `ios_archive` reserve 30 GiB, `simulator_script` 20 GiB,
+`build` (including `build_for_testing` producers), `ios_archive` and `mac_app` reserve 30 GiB, `simulator_script` 20 GiB,
 `unit_test` and `simulator_ui_test` 15 GiB, and test-kind consumers (`products` set) 10 GiB. A job is claimed
 beside running ones only with at least `120 + sum(reserve(running)) + reserve(next)` GiB free and at most
 `budget − (sum(reserve(running)) + reserve(next))` GiB accounted. The total accounted mutable-data budget remains
@@ -758,8 +773,8 @@ section, `POST /v1/jobs/{id}/sign` reports signing unavailable.
 `controller.json` and `worker.json` each take `max_concurrent_jobs` (1–6; omitted means 1). The controller leases at
 most the smaller of its own value and the `lanes` the worker registers; with 1 the service runs one job at a time
 exactly as before. Each claimed job gets a `lane` (1-based, shown in the job view; a unique index forbids two active
-jobs in one lane, store schema version 7). The fair per-repository order still chooses the next job. `simulator_script`
-and `ios_archive` run alone: such a job at the head of the queue waits for every running job to finish, and nothing
+jobs in one lane, store schema version 7). The fair per-repository order still chooses the next job. `simulator_script`,
+`ios_archive` and `mac_app` run alone: such a job at the head of the queue waits for every running job to finish, and nothing
 starts beside it. A `simulator_script` job of a template with `"concurrent": true` (see the script contract above) is
 the exception: it is claimed like a test job, beside other jobs and they beside it, up to two such jobs at once; while
 two run, the next waits without holding up the jobs behind it, which are claimed in the fair order. A lane beyond the

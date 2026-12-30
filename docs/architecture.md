@@ -34,8 +34,8 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
 
 ## Implemented packages
 
-- `internal/model`: job states, the five job kinds (`build`, `unit_test`, `simulator_ui_test` and the
-  template-only `simulator_script` and `ios_archive`), exact toolchain pins and controller-owned argv recipes.
+- `internal/model`: job states, the six job kinds (`build`, `unit_test`, `simulator_ui_test` and the
+  template-only `simulator_script`, `ios_archive` and `mac_app`), exact toolchain pins and controller-owned argv recipes.
 - `internal/profiles`: strict JSON loading (`{"profiles": [...]}`), immutable recipe snapshots, exact-SHA
   admission, pinned Xcode/runtime matching, timeout limits and SHA-256 recipe digests. Relative paths cannot
   contain `..`; command placeholders are limited to `CHECKOUT`, `WORKSPACE`, `DERIVED_DATA`, `RESULT_BUNDLE`,
@@ -614,7 +614,7 @@ delivered a minute ago ([configuration](configuration.md#concurrent-jobs-max_con
 several manifests recovers all of them at idle (full quiesce, then each job's simulator and workspace). Each completion
 is saved as `pending-<job>.json` until acknowledged (a pre-lane `pending.json` is still delivered).
 
-**Concurrent scripts.** `simulator_script` and `ios_archive` jobs run alone (`model.Job.Exclusive`), except a script
+**Concurrent scripts.** `simulator_script`, `ios_archive` and `mac_app` jobs run alone (`model.Job.Exclusive`), except a simulator script
 job of a template with `"concurrent": true` (`model.Profile.Concurrent`), which the controller claims and the engine
 admits beside other jobs and up to `model.MaxConcurrentScripts` (2) such jobs at once. Its script runs arbitrary
 repository shell, and the simulators it creates with `simctl` are booted by CoreSimulator, not by the script, so

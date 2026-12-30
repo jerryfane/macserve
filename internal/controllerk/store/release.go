@@ -8,7 +8,7 @@ import (
 	"github.com/jerryfane/macserve/internal/profiles"
 )
 
-// An ios_archive job's release provenance: the controller's server-derived
+// A release job's release provenance: the controller's server-derived
 // default-branch facts at admission. Rows admitted before this column read
 // back with no provenance.
 const releaseSchema = `
@@ -17,13 +17,13 @@ PRAGMA user_version=4;
 `
 
 // releaseBytes checks the kind-specific release binding of an admission and
-// returns its provenance column value: for an ios_archive job the snapshot's
+// returns its provenance column value: for a release job the snapshot's
 // release equals the request's and the provenance names the default-branch
 // head the request builds, resolved through the GitHub App; every other kind
 // carries neither, and its column is NULL.
 func releaseBytes(admission model.Admission) ([]byte, error) {
 	request, profile, provenance := admission.Request, admission.Profile, admission.ReleaseProvenance
-	if request.Kind != model.IOSArchive {
+	if !request.Kind.Releases() {
 		if request.Release != nil || profile.Release != nil || provenance != nil {
 			return nil, ErrInvalid
 		}

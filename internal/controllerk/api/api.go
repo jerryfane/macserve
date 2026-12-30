@@ -36,7 +36,7 @@ type Options struct {
 	Artifact        func(context.Context, string, string) (*os.File, evidence.Artifact, error)
 	Receipt         func(context.Context, string) (json.RawMessage, error)
 	ReceiptManifest func(context.Context, string, string) (json.RawMessage, error)
-	// GitHub is the controller's GitHub App; nil refuses ios_archive
+	// GitHub is the controller's GitHub App; nil refuses release
 	// admission and leaves a template job's .macserve.json to the worker.
 	GitHub GitHub
 	// Sign starts or returns a succeeded ios_archive job's signing
@@ -84,22 +84,22 @@ type GitHub interface {
 
 var ErrForbidden = errors.New("scope or repository denied")
 
-// ErrNoGitHubApp refuses an ios_archive admission on a controller without a
+// ErrNoGitHubApp refuses a release admission on a controller without a
 // GitHub App to resolve the default-branch head.
-var ErrNoGitHubApp = errors.New("ios_archive admission requires the controller's GitHub App")
+var ErrNoGitHubApp = errors.New("release admission requires the controller's GitHub App")
 
 // errHeadUnavailable is a failed default-branch resolution; the GitHub error
 // itself is not returned to the client.
 var errHeadUnavailable = errors.New("default-branch head could not be resolved")
 
-// HeadMismatchError refuses an ios_archive request whose commit is not its
+// HeadMismatchError refuses a release request whose commit is not its
 // repository's current default-branch head.
 type HeadMismatchError struct {
 	SHA, Branch, Head string
 }
 
 func (e *HeadMismatchError) Error() string {
-	return "ios_archive sha " + e.SHA + " is not the " + e.Branch + " default-branch head " + e.Head
+	return "release sha " + e.SHA + " is not the " + e.Branch + " default-branch head " + e.Head
 }
 
 // RepoConfigError refuses a template request that the .macserve.json of its
@@ -157,12 +157,12 @@ func New(o Options) (http.Handler, error) {
 
 // Submit is shared by HTTP and authenticated coordinator integrations. Replays
 // normalize defaults using the admitted snapshot, never today's profile registry.
-// An ios_archive job also needs the release:archive scope, and is admitted
+// A release job also needs the release:archive scope, and is admitted
 // only at its repository's default-branch head as github resolves it now; a
 // replay keeps its first admission's provenance. A template job is refused
 // when its commit's .macserve.json cannot serve it (checkRepoConfig).
 func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, github GitHub, principal controllerconfig.Principal, key string, request model.Request, now time.Time) (model.Job, bool, error) {
-	if !principal.HasScope("jobs:submit") || !principal.AllowsRepository(request.Repo) || request.Kind == model.IOSArchive && !principal.HasScope("release:archive") {
+	if !principal.HasScope("jobs:submit") || !principal.AllowsRepository(request.Repo) || request.Kind.Releases() && !principal.HasScope("release:archive") {
 		return model.Job{}, false, ErrForbidden
 	}
 	original, err := db.Replay(ctx, principal.ID, key, request)
@@ -176,7 +176,7 @@ func Submit(ctx context.Context, db *store.Store, registry *profiles.Registry, g
 	if err != nil {
 		return model.Job{}, false, err
 	}
-	if admission.Request.Kind == model.IOSArchive {
+	if admission.Request.Kind.Releases() {
 		if github == nil {
 			return model.Job{}, false, ErrNoGitHubApp
 		}

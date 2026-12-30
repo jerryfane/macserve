@@ -55,9 +55,9 @@ type SourcePins struct {
 // root-owned at sourcesDir/<sha256>.tar. A template pin also names the
 // repository the archive came from (its owner must be a template owner); the
 // archive must contain a valid .macserve.json. A test or script template pin
-// also names the .macserve.json shard the run executes; other pins must not.
-// An ios_archive template pin names the release the archive is built at;
-// other pins must not.
+// (mac_app included) also names the .macserve.json shard the run executes;
+// other pins must not. A release template pin names the release the app is
+// built at; other pins must not.
 type SourcePin struct {
 	Profile   string `json:"profile"`
 	Repo      string `json:"repo,omitempty"`
@@ -66,7 +66,7 @@ type SourcePin struct {
 	Tree      string `json:"tree"`
 	SHA256    string `json:"sha256"`
 	SizeBytes int64  `json:"size_bytes"`
-	// Release is an ios_archive template pin's build name, build number and,
+	// Release is a release template pin's build name, build number and,
 	// for a Flutter template, Dart defines.
 	Release *model.ReleaseRequest `json:"release,omitempty"`
 }
@@ -180,7 +180,7 @@ func loadSourcePins(list []model.Profile) (SourcePins, string, error) {
 
 // checkSourcePins requires one pin per profile or template; a template pin
 // must admit (a repository of one of its owners, a shard exactly for a test
-// or script template and a release exactly for an ios_archive template), and
+// or script template and a release exactly for a release template), and
 // a profile pin names neither shard nor release.
 func checkSourcePins(pins SourcePins, list []model.Profile) error {
 	if pins.Schema != 1 {
@@ -193,7 +193,7 @@ func checkSourcePins(pins SourcePins, list []model.Profile) error {
 		}
 		if p.Template != nil {
 			if _, err := pinRequest(p, pin, 0); err != nil {
-				return fmt.Errorf("qualification source pin for template %s must name a repository of a template owner, a shard exactly when it is a test or script template and a release exactly when it is an ios_archive template: %w", p.ID, err)
+				return fmt.Errorf("qualification source pin for template %s must name a repository of a template owner, a shard exactly when it is a test or script template and a release exactly when it is an ios_archive or mac_app template: %w", p.ID, err)
 			}
 		} else if pin.Shard != "" || pin.Release != nil {
 			return fmt.Errorf("qualification source pin for profile %s must not name a shard or release", p.ID)
@@ -355,7 +355,7 @@ func runProfile(ctx context.Context, engine *worker.Engine, c Challenge, p model
 	}
 	now := time.Now().UTC()
 	job := model.Job{ID: fmt.Sprintf("qualify-%s-%d", c.ID[:16], index), Principal: "qualification", Request: admission.Request, Profile: admission.Profile, ProfileDigest: admission.ProfileDigest, RequestDigest: hex.EncodeToString(requestDigest[:]), State: model.Preparing, CreatedAt: now, UpdatedAt: now, Deadline: &deadline, WorkerEpoch: "qualify-" + c.ID[:16], LeaseToken: hex.EncodeToString(token)}
-	if p.Kind == model.IOSArchive {
+	if p.Kind.Releases() {
 		// The pinned source stands in for the default-branch head the GitHub
 		// App resolves at admission; a qualification run seals no receipt.
 		job.ReleaseProvenance = &model.ReleaseProvenance{HeadSHA: pin.Commit, ResolvedAt: now, Source: model.ProvenanceQualification}
@@ -509,6 +509,22 @@ func archiveRunPasses(p model.Profile, r worker.Result) bool {
 	return ok && r.ExitCode != nil && *r.ExitCode == 0 && r.Signal == ""
 }
 
+// macAppRunPasses is the mac_app part of a run's tool evidence: the script
+// exited 0 and exported exactly one app ZIP, not empty. Other recipes pass
+// trivially.
+func macAppRunPasses(p model.Profile, r worker.Result) bool {
+	if p.Kind != model.MacApp {
+		return true
+	}
+	apps := 0
+	for _, a := range r.Artifacts {
+		if a.Name == profiles.MacAppArtifact && a.SizeBytes > 0 {
+			apps++
+		}
+	}
+	return apps == 1 && r.ExitCode != nil && *r.ExitCode == 0 && r.Signal == ""
+}
+
 // toolEvidencePasses checks the root-written evidence for every profile.
 func toolEvidencePasses(dir string, c Challenge, raw []byte) ([]byte, bool, string) {
 	b, err := protectedRead(filepath.Join(dir, toolEvidenceFile))
@@ -529,7 +545,7 @@ func toolEvidencePasses(dir string, c Challenge, raw []byte) ([]byte, bool, stri
 			// A template run must also report the recipe it derived from the
 			// pinned source's .macserve.json, and a Flutter template run the
 			// pinned Flutter and CocoaPods it observed.
-			if run.Profile == p.ID && run.Error == "" && run.ProfileDigest == c.Observation.Profiles[p.ID] && run.Result.State == model.Succeeded && run.Result.CleanupOK && run.Result.Observation.Xcode == p.Xcode && (p.Template == nil) == (run.Result.Observation.Recipe == nil) && scriptRunPasses(p, run.Result) && flutterRunPasses(p, run.Result) && archiveRunPasses(p, run.Result) {
+			if run.Profile == p.ID && run.Error == "" && run.ProfileDigest == c.Observation.Profiles[p.ID] && run.Result.State == model.Succeeded && run.Result.CleanupOK && run.Result.Observation.Xcode == p.Xcode && (p.Template == nil) == (run.Result.Observation.Recipe == nil) && scriptRunPasses(p, run.Result) && macAppRunPasses(p, run.Result) && flutterRunPasses(p, run.Result) && archiveRunPasses(p, run.Result) {
 				ok = true
 			}
 		}

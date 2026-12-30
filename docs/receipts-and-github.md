@@ -48,7 +48,9 @@ requires `source` `github_app`, `repository_id` equal to the receipt's repositor
 and source commit, a `resolved_at` not after sealing, `superseded_by` and `superseded_at` either both absent (the
 commit still was the head) or naming the head that replaced it and when, at most 24 hours before `resolved_at`,
 both required artifacts `App.xcarchive.tar` and
-`signing-manifest.json`, and the manifest digest equal to that artifact's. A receipt of any other kind with one of
+`signing-manifest.json`, and the manifest digest equal to that artifact's. A `mac_app` receipt carries `release` and
+`release_provenance` under the same rules and, instead of the manifest digest, `app_sha256`, the SHA-256 of its
+required `App.zip` artifact. A receipt of any other kind with one of
 these fields is refused; their absence keeps other receipts' bytes unchanged. The receipt proves an unsigned
 archive of a commit that is the default-branch head or was within the last 24 hours; it does not sign or upload
 anything.
@@ -56,7 +58,7 @@ anything.
 Receipts are signed by the keyholder (`org.macserve.keyholder`, account `_macserve_key`), which alone holds the
 receipt key; the controller asks for each one and never reads the key. The keyholder first verifies the root
 worker's build seal over the job and its result (docs/architecture.md, K threat model). It signs an `ios_archive`
-success receipt only when the seal matches the repository's entry in the root-owned
+or `mac_app` success receipt only when the seal matches the repository's entry in the root-owned
 `/Library/macserve/config/release-scope.json` (profile id, version and digest, Xcode and Flutter pins, the exact
 `dart_defines` map; `build_name` `^[0-9]+(\.[0-9]+){0,2}$`, `build_number` `^[0-9]{1,9}$`) and its own GitHub check
 finds the scoped repository ID, the commit at the default-branch head and that commit's tree equal to the tree the
@@ -230,7 +232,7 @@ An owner-form policy builds pull requests in every repository of one GitHub acco
 `owner` is the lowercase account login and `owner_id` its numeric ID (`GET /users/<login>` `id`), pinned when the
 policy is written. The owner must be in `receipt.owners` and in each named template's `owners`; at most one policy
 per owner. `base_branches` lists allowed bases and `default_branch: true` adds each repository's current default
-branch; at least one is required. `profiles` name org build templates only (no `ios_archive`, no simulator test or
+branch; at least one is required. `profiles` name org build templates only (no `ios_archive` or `mac_app`, no simulator test or
 script template, no explicit profile); for each eligible head the controller reads its root `.macserve.json` at
 the head commit and runs the first listed template that file admits (the same derivation the worker repeats), and
 nothing when the file is missing or admits none. The parsed file is cached per repository ID and head commit;

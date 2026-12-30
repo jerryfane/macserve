@@ -359,7 +359,7 @@ func scanJobSequence(row scanner, sequence *int64) (model.Job, error) {
 	if err := json.Unmarshal(profile, &job.Profile); err != nil {
 		return job, err
 	}
-	// NULL for every job but an ios_archive one, including all rows admitted
+	// NULL for every job but a release one, including all rows admitted
 	// before schema version 4.
 	if provenance != nil {
 		job.ReleaseProvenance = new(model.ReleaseProvenance)

@@ -181,7 +181,7 @@ func (r *Registry) Resolve(request model.Request) (model.Admission, error) {
 		return model.Admission{}, fmt.Errorf("%w: only Flutter templates accept a Flutter version", ErrUnsupported)
 	}
 	if request.Release != nil {
-		return model.Admission{}, fmt.Errorf("%w: only ios_archive templates accept a release", ErrUnsupported)
+		return model.Admission{}, fmt.Errorf("%w: only ios_archive and mac_app templates accept a release", ErrUnsupported)
 	}
 	if request.BuildForTesting {
 		return model.Admission{}, fmt.Errorf("%w: only build templates without a Flutter pin build for testing", ErrUnsupported)
@@ -226,15 +226,15 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 	request.Flutter = cloneFlutterRequest(request.Flutter)
 	// An archive's version, and a Flutter archive's Dart defines, are fixed
 	// at admission and derive its recipe; no other kind takes a release.
-	if t.Kind == model.IOSArchive {
+	if t.Kind.Releases() {
 		if request.Release == nil {
-			return model.Admission{}, fmt.Errorf("%w: ios_archive templates require a release build_name and build_number", ErrInvalid)
+			return model.Admission{}, fmt.Errorf("%w: %s templates require a release build_name and build_number", ErrInvalid, t.Kind)
 		}
 		if err := ValidateRelease(*request.Release, t.Flutter != nil); err != nil {
 			return model.Admission{}, err
 		}
 	} else if request.Release != nil {
-		return model.Admission{}, fmt.Errorf("%w: only ios_archive templates accept a release", ErrUnsupported)
+		return model.Admission{}, fmt.Errorf("%w: only ios_archive and mac_app templates accept a release", ErrUnsupported)
 	}
 	request.Release = cloneRelease(request.Release)
 	// A build-for-testing producer is a build template job; Flutter
@@ -267,17 +267,16 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 		}
 	}
 	request.Only = slices.Clone(request.Only)
-	if !t.Kind.UsesSimulator() {
-		if request.Simulator != nil {
-			return model.Admission{}, fmt.Errorf("%w: repository, kind or toolchain pins", ErrUnsupported)
-		}
-		if request.Shard != "" {
-			return model.Admission{}, fmt.Errorf("%w: only test and script templates accept a shard", ErrUnsupported)
-		}
-	} else {
-		if request.Shard == "" {
-			return model.Admission{}, fmt.Errorf("%w: test and script templates require a shard", ErrInvalid)
-		}
+	if !t.Kind.UsesSimulator() && request.Simulator != nil {
+		return model.Admission{}, fmt.Errorf("%w: repository, kind or toolchain pins", ErrUnsupported)
+	}
+	if !t.Kind.TakesShard() && request.Shard != "" {
+		return model.Admission{}, fmt.Errorf("%w: only test and script templates accept a shard", ErrUnsupported)
+	}
+	if t.Kind.TakesShard() && request.Shard == "" {
+		return model.Admission{}, fmt.Errorf("%w: test and script templates require a shard", ErrInvalid)
+	}
+	if t.Kind.UsesSimulator() {
 		// The device is fixed at admission: an omitted simulator is the
 		// template's first pin, any other must be one of its pins.
 		if request.Simulator == nil {
@@ -308,7 +307,7 @@ func (r *Registry) resolveTemplate(request model.Request) (model.Admission, erro
 // the template's identity, pins and budgets with no recipe commands, which the
 // worker derives from the repository's .macserve.json. Admission of a test or
 // script template job adds the request's simulator and shard, and of an
-// ios_archive template job the request's release.
+// release template job the request's release.
 func TemplateSnapshot(t model.Template, repo string) model.Profile {
 	snapshot := cloneTemplate(t)
 	return model.Profile{ID: t.ID, Version: t.Version, Repo: repo, Kind: t.Kind, Xcode: t.Xcode, DeveloperDir: t.DeveloperDir, DefaultTimeoutSeconds: t.DefaultTimeoutSeconds, MaxTimeoutSeconds: t.MaxTimeoutSeconds, MemoryLimitMiB: t.MemoryLimitMiB, Template: &snapshot}
@@ -349,9 +348,9 @@ func normalizeTemplate(t *model.Template) error {
 		return fmt.Errorf("%w: ID or version", ErrInvalid)
 	}
 	switch t.Kind {
-	case model.Build, model.IOSArchive:
+	case model.Build, model.IOSArchive, model.MacApp:
 		if len(t.Simulators) != 0 {
-			return fmt.Errorf("%w: build and ios_archive templates pin no simulator", ErrInvalid)
+			return fmt.Errorf("%w: %s templates pin no simulator", ErrInvalid, t.Kind)
 		}
 	case model.UnitTest, model.SimulatorUITest, model.SimulatorScript:
 		if len(t.Simulators) == 0 || len(t.Simulators) > 4 {
@@ -363,7 +362,7 @@ func normalizeTemplate(t *model.Template) error {
 			}
 		}
 	default:
-		return fmt.Errorf("%w: templates support only build, unit_test, simulator_ui_test, simulator_script and ios_archive jobs", ErrUnsupported)
+		return fmt.Errorf("%w: templates support only build, unit_test, simulator_ui_test, simulator_script, ios_archive and mac_app jobs", ErrUnsupported)
 	}
 	if t.Concurrent && t.Kind != model.SimulatorScript {
 		return fmt.Errorf("%w: only simulator_script templates may set concurrent", ErrInvalid)
@@ -514,7 +513,7 @@ func normalizeProfile(p *model.Profile) error {
 	if !p.Kind.Known() {
 		return fmt.Errorf("%w: job kind", ErrUnsupported)
 	}
-	if p.Kind == model.SimulatorScript || p.Kind == model.IOSArchive {
+	if p.Kind.RunsScript() || p.Kind.Releases() {
 		return fmt.Errorf("%w: %s jobs run only from templates", ErrUnsupported, p.Kind)
 	}
 	if !versionPattern.MatchString(p.Xcode.Version) || !buildPattern.MatchString(p.Xcode.Build) {
@@ -561,7 +560,7 @@ func normalizeBudgets(kind model.Kind, defaultTimeout, maxTimeout, memory *int) 
 		switch kind {
 		case model.SimulatorUITest:
 			*defaultTimeout = 2400
-		case model.SimulatorScript, model.IOSArchive:
+		case model.SimulatorScript, model.IOSArchive, model.MacApp:
 			*defaultTimeout = 3600
 		}
 	}
