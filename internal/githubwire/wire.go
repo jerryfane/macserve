@@ -45,7 +45,8 @@ import (
 // MatrixSkipDrafts a draft pull request's head admits no untiered or full
 // matrix entry (fast ones run on drafts too), unless it carries the
 // MatrixFullLabel, which admits the full entries; marking it ready admits
-// them, and converting it back to a draft or removing the label ends none.
+// them, and converting it back to a draft or removing the label withdraws
+// those whose job is still queued and ends no started one.
 // A new head is admitted afresh, so it has no full check until a trigger
 // holds for it. With MatrixSkipPaths a head whose every changed file (against
 // its base, as GitHub compares them) is one the paths match (SkipPaths.Match)

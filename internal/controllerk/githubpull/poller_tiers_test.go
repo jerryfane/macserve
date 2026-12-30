@@ -52,7 +52,7 @@ func sorted(names ...string) []string {
 
 // A draft head of a tiered policy runs the build and the fast tier; the
 // ready-to-merge label adds the full tier under its mac-evidence/full/<shard>
-// names; removing the label or the draft state cancels nothing; a new push
+// names; removing the label withdraws the queued full jobs; a new push
 // leaves the new head without full checks until it is labelled or ready.
 func TestTiersDraftRunsFastAndLabelAddsFull(t *testing.T) {
 	f := newMatrixFixture(t, tieredPolicy())
@@ -87,11 +87,11 @@ func TestTiersDraftRunsFastAndLabelAddsFull(t *testing.T) {
 	f.poll(t)
 	f.poll(t)
 	for _, name := range fullChecks {
-		if job := f.job(t, labelled[name].JobID); job.State != model.Queued {
+		if job := f.job(t, labelled[name].JobID); job.State != model.Cancelled {
 			t.Fatalf("%s: unlabelled job %s", name, job.State)
 		}
 	}
-	if active := f.active(t, matrixRepoID); len(active) != 6 {
+	if active := f.active(t, matrixRepoID); len(active) != 2 {
 		t.Fatalf("active runs after removing the label: %v", active)
 	}
 

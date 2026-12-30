@@ -786,6 +786,53 @@ func (s *Store) GitHubRequests(ctx context.Context, runKey, jobID string) ([]Git
 	return requests, rows.Err()
 }
 
+// WithdrawGitHub cancels the current job of run key if it is still queued and
+// leaves the run without a job, so its check waits and the next ensure
+// admission starts a first attempt. A job that left the queue is untouched.
+func (s *Store) WithdrawGitHub(ctx context.Context, key, reason string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	run, err := scanGitHubRun(tx.QueryRowContext(ctx, "SELECT "+githubRunColumns+" FROM github_runs WHERE run_key=?", key))
+	if err != nil {
+		return err
+	}
+	if run.JobID == "" {
+		return nil
+	}
+	job, err := getTx(ctx, tx, run.JobID)
+	if errors.Is(err, ErrNotFound) || err == nil && job.State != model.Queued {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Keep the check's update ordered after a live publication, as BlockGitHub does.
+	var publishing bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", key, now.UnixNano()).Scan(&publishing); err != nil {
+		return err
+	}
+	if publishing {
+		return ErrFull
+	}
+	if err = cancelTx(ctx, tx, job, reason, model.CancelReason{Source: model.CancelGitHub, Detail: reason}, now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE github_runs SET current_job='',attempt_id='' WHERE run_key=?", key); err != nil {
+		return err
+	}
+	if err = githubDirty(ctx, tx, key); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.published(job)
+	return nil
+}
+
 // BlockGitHub records a non-success requirement without ever admitting code.
 // Existing active work is cancelled atomically with the publication request,
 // and the cancellation is published to the OnCancel observer.

@@ -373,7 +373,8 @@ func TestMatrixInvalidConfigNamesTheError(t *testing.T) {
 }
 
 // With matrix_skip_drafts a draft head runs only the build; marking it ready
-// admits its matrix, and converting it back to a draft cancels nothing.
+// admits its matrix, and converting it back to a draft withdraws the matrix
+// jobs that are still queued, while a started one and the build stay.
 func TestMatrixSkipsDraftsUntilReady(t *testing.T) {
 	policy := matrixPolicy()
 	policy.MatrixSkipDrafts = true
@@ -395,21 +396,83 @@ func TestMatrixSkipsDraftsUntilReady(t *testing.T) {
 		t.Fatalf("ready head: runs %v", ready)
 	}
 
+	started := f.startShard(t)
 	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.Draft = true })
 	f.poll(t)
 	f.poll(t)
+	drafted, checks := f.runsByCheck(t, headSHA('1')), f.checksOf(headSHA('1'))
+	withdrawn := 0
 	for name, run := range ready {
-		if job := f.job(t, run.JobID); job.State != model.Queued {
-			t.Fatalf("%s: back-to-draft job %s", name, job.State)
+		job := f.job(t, run.JobID)
+		if name == build || run.JobID == started.ID {
+			if job.State.Terminal() || job.CancelRequested || drafted[name].JobID != run.JobID {
+				t.Fatalf("%s: back-to-draft run %+v job %s", name, drafted[name], job.State)
+			}
+			continue
+		}
+		withdrawn++
+		check := checks[name]
+		if job.State != model.Cancelled || job.CancelReason == nil || job.CancelReason.Source != model.CancelGitHub || drafted[name].JobID != "" {
+			t.Fatalf("%s: queued job not withdrawn: run %+v job %s", name, drafted[name], job.State)
+		}
+		if check.ID != run.CheckID || check.Status != "queued" || check.Output.Title != "Waiting to start" {
+			t.Fatalf("%s: withdrawn check %+v", name, check)
 		}
 	}
-	if active := f.active(t, matrixRepoID); len(active) != 5 {
-		t.Fatalf("active runs after back to draft: %v", active)
+	if withdrawn != 3 {
+		t.Fatalf("%d jobs withdrawn, want 3", withdrawn)
 	}
-	// The kept matrix jobs still pass the dispatch recheck.
-	job := f.job(t, ready["mac-evidence/org-ios-sim-uitest-v1/ipad"].JobID)
-	if err := f.p.checkDispatch(context.Background(), job); err != nil {
+	// The started matrix job still passes the dispatch recheck.
+	if err := f.p.checkDispatch(context.Background(), f.job(t, started.ID)); err != nil {
 		t.Fatalf("dispatch of a kept matrix job: %v", err)
+	}
+
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.Draft = false })
+	f.poll(t)
+	again, checks := f.runsByCheck(t, headSHA('1')), f.checksOf(headSHA('1'))
+	for name, run := range ready {
+		if name == build || run.JobID == started.ID {
+			if again[name].JobID != run.JobID {
+				t.Fatalf("%s: ready again replaced job %s by %s", name, run.JobID, again[name].JobID)
+			}
+			continue
+		}
+		if again[name].JobID == "" || again[name].JobID == run.JobID || f.job(t, again[name].JobID).State != model.Queued || checks[name].ID != run.CheckID || checks[name].ExternalID != again[name].JobID {
+			t.Fatalf("%s: ready again run %+v check %+v", name, again[name], checks[name])
+		}
+	}
+}
+
+// startShard claims queued jobs until one of a matrix entry has started.
+func (f *ownerFixture) startShard(t *testing.T) model.Job {
+	t.Helper()
+	for {
+		job, err := f.s.Claim(context.Background(), "epoch-draft", f.options.Now(), model.MaxConcurrentJobs, false, testGate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Request.Shard != "" {
+			return job
+		}
+	}
+}
+
+// A run that a ready pull request shares keeps its queued job when the other
+// pull request at that head goes back to draft.
+func TestBackToDraftKeepsSharedRuns(t *testing.T) {
+	policy := matrixPolicy()
+	policy.MatrixSkipDrafts = true
+	f := newMatrixFixture(t, policy)
+	f.pull(matrixRepo, matrixPull(1, headSHA('1')), matrixConfig)
+	f.pull(matrixRepo, matrixPull(2, headSHA('1')), "")
+	f.poll(t)
+	before := f.runsByCheck(t, headSHA('1'))
+	f.setPull(matrixRepo, func(p *githubapi.PullRequest) { p.Draft = true })
+	f.poll(t)
+	for name, run := range f.runsByCheck(t, headSHA('1')) {
+		if run.JobID == "" || run.JobID != before[name].JobID || f.job(t, run.JobID).State != model.Queued {
+			t.Fatalf("%s: shared run %+v, was %+v", name, run, before[name])
+		}
 	}
 }
 
@@ -517,7 +580,7 @@ func TestRunLogsHeadsAFullQueueLeavesUnadmitted(t *testing.T) {
 }
 
 // A head admitted while the queue is full gets each run recorded waiting, a
-// queued "Waiting for queue space" check per run and no job. A run that
+// queued "Waiting to start" check per run and no job. A run that
 // keeps waiting is not republished, and when a job ends the next poll gives
 // its slot to the first waiting run in admission order, whose check becomes
 // its job's.
@@ -543,7 +606,7 @@ func TestMatrixHeadWaitsForQueueSpace(t *testing.T) {
 	}
 	for _, name := range matrixChecks {
 		run, check := waiting[name], checks[name]
-		if run.JobID != "" || run.Blocked != "" || run.Skipped != "" || check.Status != "queued" || check.Conclusion != "" || check.Output.Title != "Waiting for queue space" || check.ExternalID != "waiting:"+run.Key {
+		if run.JobID != "" || run.Blocked != "" || run.Skipped != "" || check.Status != "queued" || check.Conclusion != "" || check.Output.Title != "Waiting to start" || check.ExternalID != "waiting:"+run.Key {
 			t.Fatalf("%s: run %+v check %+v", name, run, check)
 		}
 	}
@@ -573,7 +636,7 @@ func TestMatrixHeadWaitsForQueueSpace(t *testing.T) {
 			}
 			continue
 		}
-		if run.JobID != "" || check.Output.Title != "Waiting for queue space" {
+		if run.JobID != "" || check.Output.Title != "Waiting to start" {
 			t.Fatalf("%s took no free slot but: run %+v check %+v", name, run, check)
 		}
 	}
