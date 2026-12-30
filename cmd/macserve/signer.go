@@ -55,7 +55,7 @@ func runSigner(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	engine, err := signer.NewEngine(signer.Options{
-		Config: config, Policy: policy, Tools: signer.ExecTools{Home: config.StateDir},
+		Config: config, Policy: policy, Tools: signer.ExecTools{Home: config.StateDir}, Mac: signer.ExecTools{Home: config.StateDir},
 		PrivateKey: key, ReceiptKeys: receiptKeys, KeychainSecret: secret,
 		CheckProfileFile: hostguard.RootConfig,
 	})

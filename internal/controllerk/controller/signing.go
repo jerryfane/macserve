@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ var ErrSigningUnavailable = errors.New("signing is not configured")
 // SignClient is the signer RPC (signer.Client in production).
 type SignClient interface {
 	Sign(ctx context.Context, req signer.Request, ipa io.Writer) (signer.Result, error)
+	SignMacApp(ctx context.Context, req signer.Request, zip, image io.Writer) (signer.MacResult, error)
 }
 
 // SignerOptions connects the controller to the signer daemon.
@@ -52,7 +54,7 @@ func (signingInputsError) Error() string {
 }
 func (signingInputsError) Is(target error) bool { return target == ErrExpired }
 
-// Sign starts signing a succeeded ios_archive job, or returns its signing
+// Sign starts signing a succeeded release job, or returns its signing
 // in progress or done (idempotent). A started signing runs in the
 // background; its record moves to signed or sign_failed.
 //
@@ -86,7 +88,7 @@ func (c *Controller) Sign(ctx context.Context, id string) (store.SigningRecord, 
 	if err != nil {
 		return store.SigningRecord{}, err
 	}
-	if job.Request.Kind != model.IOSArchive || job.State != model.Succeeded {
+	if !job.Request.Kind.Releases() || job.State != model.Succeeded {
 		return store.SigningRecord{}, store.ErrTransition
 	}
 	if _, err := c.signingInputs(ctx, job, true); err != nil {
@@ -109,16 +111,16 @@ func (c *Controller) Sign(ctx context.Context, id string) (store.SigningRecord, 
 	return record, nil
 }
 
-// signingInput is a succeeded ios_archive job's receipt and its archive and
-// signing manifest artifacts.
+// signingInput is a succeeded release job's receipt and the artifacts its
+// signer reads: an ios_archive job's archive and signing manifest, or a
+// mac_app job's app ZIP alone.
 type signingInput struct {
-	receipt           json.RawMessage
-	archive, manifest evidence.Artifact
+	receipt   json.RawMessage
+	artifacts []evidence.Artifact
 }
 
-// signingInputs returns a job's signing inputs; with stored, the archive
-// and manifest must still be in the artifact store, unexpired and of their
-// recorded size.
+// signingInputs returns a job's signing inputs; with stored, the artifacts
+// must still be in the artifact store, unexpired and of their recorded size.
 func (c *Controller) signingInputs(ctx context.Context, job model.Job, stored bool) (signingInput, error) {
 	var in signingInput
 	var completion Completion
@@ -129,19 +131,19 @@ func (c *Controller) signingInputs(ctx context.Context, job model.Job, stored bo
 		return in, ErrNotReady
 	}
 	in.receipt = completion.Receipt
-	for _, a := range completion.Result.Artifacts {
-		switch a.Name {
-		case profiles.ArchiveArtifact:
-			in.archive = a
-		case profiles.SigningManifestArtifact:
-			in.manifest = a
-		}
+	names := []string{profiles.ArchiveArtifact, profiles.SigningManifestArtifact}
+	if job.Request.Kind == model.MacApp {
+		names = []string{profiles.MacAppArtifact}
 	}
-	if in.archive.ID == "" || in.manifest.ID == "" {
-		return in, errors.New("job has no archive and signing manifest artifacts")
+	for _, name := range names {
+		at := slices.IndexFunc(completion.Result.Artifacts, func(a evidence.Artifact) bool { return a.Name == name })
+		if at < 0 || completion.Result.Artifacts[at].ID == "" {
+			return in, fmt.Errorf("job has no %s artifact", name)
+		}
+		in.artifacts = append(in.artifacts, completion.Result.Artifacts[at])
 	}
 	if stored {
-		for _, a := range []evidence.Artifact{in.archive, in.manifest} {
+		for _, a := range in.artifacts {
 			file, _, err := c.Artifact(ctx, job.ID, a.ID)
 			if errors.Is(err, ErrExpired) || errors.Is(err, store.ErrNotFound) || errors.Is(err, evidence.ErrArtifact) {
 				return in, ErrSigningInputs
@@ -188,25 +190,42 @@ func (c *Controller) SigningStatus(ctx context.Context, id string) (store.Signin
 	return c.options.Store.GetSigning(ctx, id)
 }
 
-// sign hands the job's receipt, archive and manifest to the signer, checks
-// the returned signer receipt against them, and stores the ipa and signer
-// receipt as the job's App.ipa and signer-receipt.json artifacts.
+// signedFile is one signed output: its unpublished file below the artifact
+// store and the identity its signer receipt names.
+type signedFile struct {
+	temporary string
+	file      *os.File
+	ref       signer.DigestRef
+}
+
+// sign hands the job's receipt and artifacts to the signer, checks the
+// returned signer receipt against them, and stores the signed files and the
+// signer receipt as the job's artifacts: App.ipa, or App-signed.zip and
+// App.dmg.
 func (c *Controller) sign(ctx context.Context, id string) ([]evidence.Artifact, error) {
 	options := c.options.Signer
 	job, err := c.options.Store.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if job.Request.Kind != model.IOSArchive || job.State != model.Succeeded {
+	if !job.Request.Kind.Releases() || job.State != model.Succeeded {
 		return nil, store.ErrTransition
 	}
 	in, err := c.signingInputs(ctx, job, false)
 	if err != nil {
 		return nil, err
 	}
-	archive, manifest := in.archive, in.manifest
-	archivePath, manifestPath := signer.RequestPaths(options.Inbox, id)
-	inbox := filepath.Dir(archivePath)
+	request := signer.Request{JobID: id, Receipt: in.receipt}
+	targets := []string{signer.MacRequestPath(options.Inbox, id)}
+	outputs := make([]signedFile, 2)
+	if job.Request.Kind == model.IOSArchive {
+		archive, manifest := signer.RequestPaths(options.Inbox, id)
+		targets = []string{archive, manifest}
+		outputs = outputs[:1]
+		request.ManifestPath = manifest
+	}
+	request.ArchivePath = targets[0]
+	inbox := filepath.Dir(targets[0])
 	if err := os.RemoveAll(inbox); err != nil {
 		return nil, err
 	}
@@ -217,59 +236,108 @@ func (c *Controller) sign(ctx context.Context, id string) ([]evidence.Artifact, 
 	if err := errors.Join(os.Chown(inbox, -1, options.RPCGID), os.Chmod(inbox, 0o750)); err != nil {
 		return nil, err
 	}
-	for _, item := range []struct {
-		artifact evidence.Artifact
-		target   string
-	}{{archive, archivePath}, {manifest, manifestPath}} {
-		if err := c.handOver(ctx, id, item.artifact, item.target, options.RPCGID); err != nil {
-			return nil, fmt.Errorf("hand over %s: %w", item.artifact.Name, err)
+	for i, artifact := range in.artifacts {
+		if err := c.handOver(ctx, id, artifact, targets[i], options.RPCGID); err != nil {
+			return nil, fmt.Errorf("hand over %s: %w", artifact.Name, err)
 		}
 	}
 	directory := "artifacts/" + id
-	temporary, err := randomName()
+	for i := range outputs {
+		name, err := randomName()
+		if err != nil {
+			return nil, err
+		}
+		o := &outputs[i]
+		o.temporary = directory + "/" + name
+		if o.file, err = c.root.OpenFile(o.temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600); err != nil {
+			return nil, err
+		}
+		defer c.root.Remove(o.temporary)
+		defer o.file.Close()
+	}
+	var raw []byte
+	if job.Request.Kind == model.MacApp {
+		raw, err = c.signMacApp(ctx, request, in, outputs)
+	} else {
+		raw, err = c.signArchive(ctx, request, in, outputs)
+	}
 	if err != nil {
 		return nil, err
-	}
-	temporary = directory + "/" + temporary
-	ipa, err := c.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	defer c.root.Remove(temporary)
-	result, signErr := options.Client.Sign(ctx, signer.Request{JobID: id, Receipt: in.receipt, ArchivePath: archivePath, ManifestPath: manifestPath}, ipa)
-	if signErr == nil {
-		signErr = ipa.Sync()
-	}
-	if err := errors.Join(signErr, ipa.Close()); err != nil {
-		return nil, err
-	}
-	payload, err := signer.VerifyReceipt(result.Receipt, options.Keys)
-	if err != nil {
-		return nil, err
-	}
-	receiptDigest := sha256.Sum256(in.receipt)
-	if payload.JobID != id || payload.IPA.SHA256 != result.IPASHA256 || payload.IPA.SizeBytes != result.IPASize || payload.Archive.SHA256 != archive.SHA256 || payload.Archive.SizeBytes != archive.SizeBytes || payload.SigningManifestSHA256 != manifest.SHA256 || payload.JobReceiptSHA256 != hex.EncodeToString(receiptDigest[:]) {
-		return nil, errors.New("signer receipt does not match the job, its artifacts or the received ipa")
 	}
 	expires := c.options.Now().Add(7 * 24 * time.Hour)
-	ipaArtifact := evidence.Artifact{ID: result.IPASHA256, Name: signer.IPAArtifact, MediaType: "application/octet-stream", SizeBytes: result.IPASize, SHA256: result.IPASHA256, ExpiresAt: expires}
-	receiptDigestOut := sha256.Sum256(result.Receipt)
-	receiptHex := hex.EncodeToString(receiptDigestOut[:])
-	receiptArtifact := evidence.Artifact{ID: receiptHex, Name: signer.ReceiptArtifact, MediaType: "application/json", SizeBytes: int64(len(result.Receipt)), SHA256: receiptHex, ExpiresAt: expires}
+	receiptHex := digest(raw)
+	receiptArtifact := evidence.Artifact{ID: receiptHex, Name: signer.ReceiptArtifact, MediaType: "application/json", SizeBytes: int64(len(raw)), SHA256: receiptHex, ExpiresAt: expires}
+	total := receiptArtifact.SizeBytes
+	for _, o := range outputs {
+		if err := errors.Join(o.file.Sync(), o.file.Close()); err != nil {
+			return nil, err
+		}
+		total += o.ref.SizeBytes
+	}
 	c.evidenceMu.Lock()
 	defer c.evidenceMu.Unlock()
-	if err := c.trimPool(ctx, result.IPASize+receiptArtifact.SizeBytes, maxArtifactPoolBytes); err != nil {
+	if err := c.trimPool(ctx, total, maxArtifactPoolBytes); err != nil {
 		return nil, err
 	}
-	if err := c.root.Rename(temporary, directory+"/"+ipaArtifact.ID); err != nil {
-		return nil, err
+	var artifacts []evidence.Artifact
+	for _, o := range outputs {
+		if err := c.root.Rename(o.temporary, directory+"/"+o.ref.SHA256); err != nil {
+			return nil, err
+		}
+		c.poolBytes += o.ref.SizeBytes
+		artifacts = append(artifacts, evidence.Artifact{ID: o.ref.SHA256, Name: o.ref.Name, MediaType: "application/octet-stream", SizeBytes: o.ref.SizeBytes, SHA256: o.ref.SHA256, ExpiresAt: expires})
 	}
-	c.poolBytes += result.IPASize
-	if err := c.durable(directory+"/"+receiptArtifact.ID, result.Receipt); err != nil {
+	if err := c.durable(directory+"/"+receiptArtifact.ID, raw); err != nil {
 		return nil, err
 	}
 	c.poolBytes += receiptArtifact.SizeBytes
-	return []evidence.Artifact{ipaArtifact, receiptArtifact}, nil
+	return append(artifacts, receiptArtifact), nil
+}
+
+// errSignerReceipt refuses a signing whose receipt is about something else.
+var errSignerReceipt = errors.New("signer receipt does not match the job, its artifacts or the received files")
+
+// signArchive has an ios_archive job signed into outputs[0] and returns the
+// checked signer receipt.
+func (c *Controller) signArchive(ctx context.Context, request signer.Request, in signingInput, outputs []signedFile) ([]byte, error) {
+	result, err := c.options.Signer.Client.Sign(ctx, request, outputs[0].file)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := signer.VerifyReceipt(result.Receipt, c.options.Signer.Keys)
+	if err != nil {
+		return nil, err
+	}
+	archive, manifest := in.artifacts[0], in.artifacts[1]
+	if payload.JobID != request.JobID || payload.JobReceiptSHA256 != digest(in.receipt) || payload.IPA.SHA256 != result.IPASHA256 || payload.IPA.SizeBytes != result.IPASize || payload.Archive.SHA256 != archive.SHA256 || payload.Archive.SizeBytes != archive.SizeBytes || payload.SigningManifestSHA256 != manifest.SHA256 {
+		return nil, errSignerReceipt
+	}
+	outputs[0].ref = payload.IPA
+	return result.Receipt, nil
+}
+
+// signMacApp has a mac_app job signed into outputs, the ZIP and the disk
+// image, and returns the checked signer receipt.
+func (c *Controller) signMacApp(ctx context.Context, request signer.Request, in signingInput, outputs []signedFile) ([]byte, error) {
+	result, err := c.options.Signer.Client.SignMacApp(ctx, request, outputs[0].file, outputs[1].file)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := signer.VerifyMacReceipt(result.Receipt, c.options.Signer.Keys)
+	if err != nil {
+		return nil, err
+	}
+	app := in.artifacts[0]
+	if payload.JobID != request.JobID || payload.JobReceiptSHA256 != digest(in.receipt) || payload.App.SHA256 != app.SHA256 || payload.App.SizeBytes != app.SizeBytes || payload.Zip != result.Zip || payload.Image != result.Image {
+		return nil, errSignerReceipt
+	}
+	outputs[0].ref, outputs[1].ref = payload.Zip, payload.Image
+	return result.Receipt, nil
+}
+
+func digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // handOver copies a stored artifact, checking its size and digest, into the

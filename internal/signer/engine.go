@@ -45,9 +45,11 @@ var (
 
 // Options configures an Engine.
 type Options struct {
-	Config      Config
-	Policy      Policy
-	Tools       Tools
+	Config Config
+	Policy Policy
+	Tools  Tools
+	// Mac runs the tools of macOS signings; nil refuses them.
+	Mac         MacTools
 	PrivateKey  ed25519.PrivateKey
 	ReceiptKeys map[string]ed25519.PublicKey
 	// KeychainSecret unlocks Config.Keychain before every signing.
@@ -346,7 +348,7 @@ func (e *Engine) Sign(ctx context.Context, req Request) (*Signed, error) {
 		}
 		result.Bundles = append(result.Bundles, entry)
 	}
-	envelope, err := sealReceipt(result, e.options.PrivateKey)
+	envelope, err := sealReceipt(result, c.KeyID, e.options.PrivateKey)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package signer
 
 import (
 	"archive/zip"
+	"bytes"
 	"debug/macho"
 	"encoding/binary"
 	"io/fs"
@@ -59,15 +60,10 @@ func macAppEntries() []zipEntry {
 	}
 }
 
-func openMacApp(t *testing.T, entries []zipEntry) (macBundle, *os.Root, error) {
+func zipOf(t *testing.T, entries []zipEntry) []byte {
 	t.Helper()
-	dir := t.TempDir()
-	file, err := os.Create(filepath.Join(dir, "App.zip"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	zw := zip.NewWriter(file)
+	var out bytes.Buffer
+	zw := zip.NewWriter(&out)
 	for _, e := range entries {
 		header := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
 		if e.mode.IsDir() {
@@ -85,24 +81,25 @@ func openMacApp(t *testing.T, entries []zipEntry) (macBundle, *os.Root, error) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	info, err := file.Stat()
+	return out.Bytes()
+}
+
+// openMacApp unpacks and checks entries as an app ZIP and returns the
+// bundle and the directory it was unpacked into.
+func openMacApp(t *testing.T, entries []zipEntry) (macBundle, string, error) {
+	t.Helper()
+	dir := t.TempDir()
+	raw := zipOf(t, entries)
+	name, tree := filepath.Join(dir, "App.zip"), filepath.Join(dir, "tree")
+	if err := os.WriteFile(name, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(dir, "tree")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	tree, err := os.OpenRoot(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { tree.Close() })
-	app, err := extractMacApp(t.Context(), file, info.Size(), tree)
-	if err != nil {
-		return macBundle{}, tree, err
-	}
-	b, err := inspectMacApp(tree, app)
+	defer file.Close()
+	b, err := unpackInto(t.Context(), file, int64(len(raw)), tree)
 	return b, tree, err
 }
 
@@ -114,7 +111,7 @@ func TestMacAppBundle(t *testing.T) {
 	if b.app != "Desk.app" || b.bundleID != "com.example.desk" || b.version != "1.2.3" || b.build != "45" || b.executable != "Desk.app/Contents/MacOS/Desk" || !slices.Equal(b.executables, []string{"Desk.app/Contents/Resources/bin/helper"}) {
 		t.Fatalf("bundle %+v", b)
 	}
-	if _, err := tree.Stat("__MACOSX"); err == nil {
+	if _, err := os.Stat(filepath.Join(tree, "__MACOSX")); err == nil {
 		t.Fatal("AppleDouble files were unpacked")
 	}
 }

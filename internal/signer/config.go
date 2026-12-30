@@ -61,6 +61,8 @@ type Policy struct {
 	// MacApps are the macOS apps, by bundle identifier, that may be signed
 	// for distribution outside the App Store.
 	MacApps map[string]MacAppPolicy `json:"mac_apps,omitempty"`
+	// NotaryKeys maps a MacApps team to its notarization key.
+	NotaryKeys map[string]NotaryKey `json:"notary_keys,omitempty"`
 }
 
 // MacAppPolicy is one allowed macOS app: the only repository whose builds
@@ -228,6 +230,9 @@ func (p Policy) Validate() error {
 		}
 		if _, ok := p.DeveloperID[app.TeamID]; !ok {
 			return fmt.Errorf("signer policy: mac app %q is of team %s, which has no Developer ID identity", id, app.TeamID)
+		}
+		if key, ok := p.NotaryKeys[app.TeamID]; !ok || !cleanAbsolute(key.Path) || !notaryKeyIDPattern.MatchString(key.KeyID) || !notaryIDPattern.MatchString(key.Issuer) {
+			return fmt.Errorf("signer policy: mac app %q is of team %s, which has no valid notary key", id, app.TeamID)
 		}
 		if _, ok := p.Apps[id]; ok {
 			return fmt.Errorf("signer policy: %q is listed as an iOS and a macOS app", id)

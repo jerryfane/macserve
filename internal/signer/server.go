@@ -20,6 +20,7 @@ import (
 // signingEngine is the Engine surface the server needs.
 type signingEngine interface {
 	Sign(context.Context, Request) (*Signed, error)
+	SignMacApp(context.Context, Request) (*SignedMacApp, error)
 }
 
 // Server serves signing requests on a Unix socket to exactly one peer UID,
@@ -114,15 +115,13 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		writeResponse(conn, response{Error: "malformed request"})
 		return
 	}
+	if req.MacApp {
+		s.signMacApp(ctx, conn, req)
+		return
+	}
 	signed, err := s.Engine.Sign(ctx, req)
 	if err != nil {
-		s.logf("signer: job %s: %v", req.JobID, err)
-		reason := "signer failure: " + err.Error()
-		var refused *RefusalError
-		if errors.As(err, &refused) {
-			reason = refused.Reason
-		}
-		writeResponse(conn, response{Error: reason})
+		s.fail(conn, req, err)
 		return
 	}
 	defer signed.Close()
@@ -134,6 +133,36 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	s.logf("signer: job %s signed, ipa %s", req.JobID, signed.IPASHA256)
+}
+
+// signMacApp answers a Developer ID signing request.
+func (s *Server) signMacApp(ctx context.Context, conn net.Conn, req Request) {
+	signed, err := s.Engine.SignMacApp(ctx, req)
+	if err != nil {
+		s.fail(conn, req, err)
+		return
+	}
+	defer signed.Close()
+	zip, image := signed.Payload.Zip, signed.Payload.Image
+	if err := writeResponse(conn, response{OK: true, Receipt: signed.Receipt, Files: []DigestRef{zip, image}}); err != nil {
+		return
+	}
+	if _, err := io.Copy(conn, io.MultiReader(io.LimitReader(signed.Zip, zip.SizeBytes), io.LimitReader(signed.Image, image.SizeBytes))); err != nil {
+		s.logf("signer: job %s: send app: %v", req.JobID, err)
+		return
+	}
+	s.logf("signer: job %s signed, zip %s, disk image %s", req.JobID, zip.SHA256, image.SHA256)
+}
+
+// fail logs a signing error and answers with its reason.
+func (s *Server) fail(conn net.Conn, req Request, err error) {
+	s.logf("signer: job %s: %v", req.JobID, err)
+	reason := "signer failure: " + err.Error()
+	var refused *RefusalError
+	if errors.As(err, &refused) {
+		reason = refused.Reason
+	}
+	writeResponse(conn, response{Error: reason})
 }
 
 func writeResponse(w io.Writer, resp response) error {

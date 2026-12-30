@@ -29,7 +29,7 @@ The TLS 1.3 listener requires a literal assigned tailnet address and port. Allow
 `100.64.0.0/10` and `fd7a:115c:a1e0::/48`; configuration can narrow these ranges, not enable LAN/public,
 wildcard or loopback listeners. Client authorization is independent of network membership.
 Each principal has `id`, `token_sha256`, `repositories`, `scopes`, and optional `revoked`. Scopes are
-`jobs:submit`, `jobs:read`, `jobs:cancel`, `release:archive`, `release:sign`, `service:admin`. Only SHA-256 digests are persisted; plaintext
+`jobs:submit`, `jobs:read`, `jobs:cancel`, `release:archive`, `release:sign`, `release:sign-mac`, `service:admin`. Only SHA-256 digests are persisted; plaintext
 high-entropy bearer credentials belong in the caller's private credential storage.
 `keyholder` connects the controller to the [keyholder](#keyholder); the controller refuses to start without it.
 Optional `signer` connects the controller to the [code signer](#code-signer).
@@ -171,7 +171,11 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
 - `POST /v1/jobs/{id}/sign` (scope `release:sign`; the job's own principal or `service:admin`) signs a succeeded
   `ios_archive` job through the code signer: `202` while signing, `200` once signed, a failed signing is retried.
   `GET /v1/jobs/{id}/signing` reports the signing sub-status. The agent then uploads the signed `App.ipa` with
-  `macserve testflight-upload` ([TestFlight](testflight.md)); macserve never contacts App Store Connect.
+  `macserve testflight-upload` ([TestFlight](testflight.md)); macserve never uploads an app to App Store Connect.
+  A succeeded `mac_app` job is signed the same way with scope `release:sign-mac` instead, which `release:sign` does not
+  include: the signer signs the app with the team's Developer ID identity, has Apple notarize it and returns
+  `App-signed.zip`, `App.dmg` and `signer-receipt.json`. It refuses an app whose bundle ID and repository are not in
+  `mac_apps` of `signer-policy.json` or whose version is not the release's.
 
 ### Example: submit a job with curl
 
@@ -765,7 +769,8 @@ the admin policy and the controller section are root-owned `0644` files with unk
 | `developer_id_identities` | optional; object mapping an Apple team ID to the SHA-1 of that team's Developer ID Application identity, used only for `mac_apps`. An identity may not also be listed in `identities`, and the signer starts only if it is in its keychain |
 | `mac_apps` | optional; object keyed by the bundle ID of a macOS app distributed outside the App Store. A bundle ID may not also be in `apps` |
 | `mac_apps.<bundle_id>.repository` | the only repository, as lowercase `owner/name`, whose builds may carry this bundle ID |
-| `mac_apps.<bundle_id>.team_id` | the 10-character Apple team ID; it must be a key of `developer_id_identities` |
+| `mac_apps.<bundle_id>.team_id` | the 10-character Apple team ID; it must be a key of `developer_id_identities` and `notary_keys` |
+| `notary_keys` | optional; object keyed by team ID: `key_path` (absolute path of an App Store Connect API private key only the signer account can read), `key_id` and `issuer_id`, used only by `notarytool` |
 
 Controller `signer` section (printed by `deploy-install` from `signer-init`'s `{"key_id","public_key"}` line):
 `{"signer":{"socket":"/Library/macserve/var/signer-run/signer.sock","uid":<signer UID>,"rpc_gid":<_macserve_signrpc GID>,"inbox":"/Library/macserve/var/signer-inbox","key_id":"<signer key_id>","public_key":"<base64>"}}`.

@@ -230,7 +230,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if strings.HasSuffix(path, "/cancel") {
 		scope = "jobs:cancel"
 	} else if strings.HasSuffix(path, "/sign") && r.Method == http.MethodPost {
-		scope = "release:sign"
+		// The handler checks which of the two the job's kind needs.
+		if scope = signScope(model.IOSArchive); !p.HasScope(scope) {
+			scope = signScope(model.MacApp)
+		}
 	}
 	if !p.HasScope(scope) {
 		writeError(w, ErrForbidden)

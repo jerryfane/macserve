@@ -110,6 +110,9 @@ func extractMacApp(ctx context.Context, file *os.File, size int64, dest *os.Root
 // x86_64, and Info.plist names an executable that exists.
 func inspectMacApp(tree *os.Root, app string) (macBundle, error) {
 	b := macBundle{app: app}
+	if !macAppNamePattern.MatchString(app) {
+		return b, refusal("app name %s", strconv.Quote(app))
+	}
 	contents := path.Join(app, "Contents")
 	err := fs.WalkDir(tree.FS(), app, func(current string, d fs.DirEntry, err error) error {
 		if err != nil {

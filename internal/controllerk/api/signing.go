@@ -10,12 +10,22 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 )
 
-// sign is POST /v1/jobs/<id>/sign (scope release:sign, checked by
-// ServeHTTP): the job's own principal or an admin starts signing a
-// succeeded ios_archive job. Idempotent: 202 while signing (started now or
-// before), 200 once signed; a failed signing is retried.
+// signScope is the scope that may have a succeeded job of kind signed. A
+// macOS app has its own: its signature lets anyone run the app outside the
+// App Store, so an iOS release client does not hold it.
+func signScope(kind model.Kind) string {
+	if kind == model.MacApp {
+		return "release:sign-mac"
+	}
+	return "release:sign"
+}
+
+// sign is POST /v1/jobs/<id>/sign (scope signScope of the job's kind): the
+// job's own principal or an admin starts signing a succeeded release job.
+// Idempotent: 202 while signing (started now or before), 200 once signed; a
+// failed signing is retried.
 func (h *handler) sign(w http.ResponseWriter, r *http.Request, p controllerconfig.Principal, job model.Job) {
-	if p.ID != job.Principal && !p.HasScope("service:admin") {
+	if !p.HasScope(signScope(job.Request.Kind)) || p.ID != job.Principal && !p.HasScope("service:admin") {
 		writeError(w, ErrForbidden)
 		return
 	}
@@ -23,7 +33,7 @@ func (h *handler) sign(w http.ResponseWriter, r *http.Request, p controllerconfi
 		writeError(w, controller.ErrSigningUnavailable)
 		return
 	}
-	if job.Request.Kind != model.IOSArchive {
+	if !job.Request.Kind.Releases() {
 		writeError(w, store.ErrInvalid)
 		return
 	}
@@ -45,7 +55,7 @@ func (h *handler) sign(w http.ResponseWriter, r *http.Request, p controllerconfi
 
 // signing is GET /v1/jobs/<id>/signing: the job's signing sub-status.
 func (h *handler) signing(w http.ResponseWriter, r *http.Request, job model.Job) {
-	if job.Request.Kind != model.IOSArchive {
+	if !job.Request.Kind.Releases() {
 		writeError(w, store.ErrNotFound)
 		return
 	}

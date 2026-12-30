@@ -51,14 +51,18 @@ const (
 	hdiutilPath = "/usr/bin/hdiutil"
 	spctlPath   = "/usr/sbin/spctl"
 	xcrunPath   = "/usr/bin/xcrun"
-	// notaryWait bounds Apple's verdict on one submission.
-	notaryWait = 20 * time.Minute
+	// notaryWait bounds Apple's verdict on one submission. A signing makes
+	// two, and an ipa signing waiting behind it must stay within Client's
+	// timeout.
+	notaryWait = 10 * time.Minute
 )
 
 var (
-	notaryIDPattern  = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
-	runtimePattern   = regexp.MustCompile(`(?m)^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)`)
-	timestampPattern = regexp.MustCompile(`(?m)^Timestamp=(.+)$`)
+	notaryIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+	// notaryKeyIDPattern is an App Store Connect API key ID.
+	notaryKeyIDPattern = regexp.MustCompile(`^[A-Z0-9]{10}$`)
+	runtimePattern     = regexp.MustCompile(`(?m)^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)`)
+	timestampPattern   = regexp.MustCompile(`(?m)^Timestamp=(.+)$`)
 )
 
 func (t ExecTools) SignDeveloperID(ctx context.Context, path, identity, keychain string, runtime bool) error {
@@ -132,7 +136,7 @@ func checkDescription(description, team string, runtime bool) error {
 }
 
 func (t ExecTools) Notarize(ctx context.Context, path string, key NotaryKey) (string, error) {
-	t.Timeout = notaryWait + 5*time.Minute
+	t.Timeout = notaryWait + time.Minute
 	out, err := t.run(ctx, nil, xcrunPath, "notarytool", "submit", path, "--key", key.Path, "--key-id", key.KeyID, "--issuer", key.Issuer, "--wait", "--timeout", notaryWait.String(), "--output-format", "plist")
 	if err != nil {
 		return "", err

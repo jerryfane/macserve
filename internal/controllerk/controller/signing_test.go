@@ -87,14 +87,21 @@ func (f *fakeSignClient) Sign(_ context.Context, req signer.Request, ipa io.Writ
 // manifest artifacts on disk.
 func signableJob(t *testing.T, f *runtimeFixture, client *fakeSignClient) model.Job {
 	t.Helper()
+	return succeededRelease(t, f, model.IOSArchive, "", map[string][]byte{profiles.ArchiveArtifact: client.archive, profiles.SigningManifestArtifact: client.manifest})
+}
+
+// succeededRelease stores a succeeded release job of kind with files as its
+// artifacts on disk.
+func succeededRelease(t *testing.T, f *runtimeFixture, kind model.Kind, shard string, files map[string][]byte) model.Job {
+	t.Helper()
 	ctx := context.Background()
-	template := model.Template{ID: "org-archive-v1", Version: 1, Kind: model.IOSArchive, Owners: []string{"example-org"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/ExampleToolchain.app/Contents/Developer", MemoryLimitMiB: 512}
+	template := model.Template{ID: "org-archive-v1", Version: 1, Kind: kind, Owners: []string{"example-org"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/ExampleToolchain.app/Contents/Developer", MemoryLimitMiB: 512}
 	registry, err := profiles.New(nil, []model.Template{template})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sha := strings.Repeat("a", 40)
-	admission, err := registry.Resolve(model.Request{Repo: "example-org/example-app", SHA: sha, Kind: model.IOSArchive, Profile: template.ID, Xcode: template.Xcode, Release: &model.ReleaseRequest{BuildName: "1.0", BuildNumber: "1"}})
+	admission, err := registry.Resolve(model.Request{Repo: "example-org/example-app", SHA: sha, Kind: kind, Shard: shard, Profile: template.ID, Xcode: template.Xcode, Release: &model.ReleaseRequest{BuildName: "1.0", BuildNumber: "1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +122,7 @@ func signableJob(t *testing.T, f *runtimeFixture, client *fakeSignClient) model.
 		t.Fatal(err)
 	}
 	var artifacts []evidence.Artifact
-	for name, data := range map[string][]byte{profiles.ArchiveArtifact: client.archive, profiles.SigningManifestArtifact: client.manifest} {
+	for name, data := range files {
 		id := hexSum(data)
 		if err := os.WriteFile(filepath.Join(dir, id), data, 0o600); err != nil {
 			t.Fatal(err)
@@ -261,6 +268,10 @@ type errorSignClient struct{ err error }
 
 func (e errorSignClient) Sign(context.Context, signer.Request, io.Writer) (signer.Result, error) {
 	return signer.Result{}, e.err
+}
+
+func (e errorSignClient) SignMacApp(context.Context, signer.Request, io.Writer, io.Writer) (signer.MacResult, error) {
+	return signer.MacResult{}, e.err
 }
 
 // A signer error longer than the store's reason bound (and not valid

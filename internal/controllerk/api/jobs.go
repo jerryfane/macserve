@@ -343,7 +343,7 @@ func (h *handler) renderJob(w http.ResponseWriter, r *http.Request, status int, 
 		h.queueWait(r.Context()).render(view, job)
 	}
 	// A signing sub-status beside, never instead of, the job state.
-	if job.Request.Kind == model.IOSArchive {
+	if job.Request.Kind.Releases() {
 		record, err := h.Store.GetSigning(r.Context(), job.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			writeError(w, err)
