@@ -109,7 +109,7 @@ enrolled jobs into private-API work.
 Every job a repository's pull mode admits counts against one principal, `github:<repository id>`, so the
 controller's limit of 30 unfinished (queued or running) jobs per principal, 100 in total, bounds a repository's
 jobs across all of its heads and runs (six heads of a five-run matrix such as herdrup's). A run admitted while the
-queue is at a limit is recorded waiting: no job, and a `queued` check titled "Waiting for queue space", which is not
+queue is at a limit is recorded waiting: no job, and a `queued` check titled "Waiting to start", which is not
 evidence. Each later poll retries it, open pull requests in least-recently-updated order, so a slot freed by an
 ended job goes to the first waiting run in that order, and its check becomes that job's. If the head is superseded, or
 its pull request closes or is no longer eligible first, the check is completed as `action_required` (one attempt). A
@@ -332,8 +332,10 @@ the draft too and is there when the pull request becomes ready. If the draft's b
 longer skipped, its check turns `action_required` until the entry runs. A draft into a base that is not allowed gets no
 rejection check for a held-back entry either. A failed comparison changes none of a
 draft's checks and is asked again on the next poll, and a draft never changes a run it shares with a pull request that is not held back. Marking it ready for
-review admits the matrix for the current head on the next poll. Converting it back to a draft cancels nothing:
-matrix runs the head already has stay current and finish, and no new matrix attempt starts while it is a draft,
+review admits the matrix for the current head on the next poll. Converting it back to a draft withdraws, on the next
+poll, the head's matrix jobs that are still queued: each is cancelled (`github`), its check stays `queued` as "Waiting to
+start", and it starts afresh once the pull request is ready. A matrix job that has started finishes,
+and no new matrix attempt starts while it is a draft,
 including through the owner rerun API (409 `not_eligible` for a matrix run of a draft; builds are not gated).
 
 `matrix_skip_paths` (requires a matrix) skips the matrix for a change that only touches files the owner judged
@@ -417,8 +419,8 @@ entry; a GitHub label name of at most 50 characters) is a second trigger: a draf
 case-insensitively) admits the full entries on the next poll. The full tier is admitted when the head is eligible
 and the pull request is ready for review or carries the label. The label only adds work: publication, receipts
 and the keyholder never read it, and a check's conclusion still comes only from a verified signed receipt.
-Removing the label, or converting the pull request back to a draft, cancels nothing: full runs the head already
-has stay current and finish, and no new full attempt starts (the owner rerun API answers 409 `not_eligible`)
+Removing the label, or converting the pull request back to a draft, withdraws full jobs that are still queued: full
+jobs that have started finish, and no new full attempt starts (the owner rerun API answers 409 `not_eligible`)
 until a trigger holds again. Anyone who can label the pull request (triage access or higher, or an Actions token
 or App with issue or pull request write access) can start the full tier; the cost stays bounded by the per-principal
 limit on unfinished jobs.

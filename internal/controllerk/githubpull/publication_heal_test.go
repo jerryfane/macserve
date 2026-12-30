@@ -121,7 +121,7 @@ func TestWaitingRunPublishesThroughRerunUnderRepairVolume(t *testing.T) {
 	waiting, checks := f.runsByCheck(t, sha), f.checksOf(sha)
 	for _, name := range matrixChecks {
 		run, check := waiting[name], checks[name]
-		if run.JobID != "" || run.CheckID == 0 || check.ID != run.CheckID || check.Output.Title != "Waiting for queue space" {
+		if run.JobID != "" || run.CheckID == 0 || check.ID != run.CheckID || check.Output.Title != "Waiting to start" {
 			t.Fatalf("%s: waiting run has no waiting check: run %+v check %+v", name, run, check)
 		}
 	}

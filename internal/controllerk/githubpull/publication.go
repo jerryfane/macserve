@@ -122,11 +122,12 @@ func (p *Poller) checkInput(ctx context.Context, run store.GitHubRun) (githubapi
 				input.Output.Title = "Waiting for build " + producer.JobID
 			}
 		} else if run.Skipped == "" && run.Blocked == "" {
-			// Waiting (store.AdmitGitHub): admitted when the queue has space,
-			// by a later poll in the pull request list's order.
+			// Waiting: admitted by a later poll, when the queue has space
+			// (store.AdmitGitHub) or the pull request is no longer held back
+			// as a draft (store.WithdrawGitHub).
 			input.ExternalID = "waiting:" + run.Key
-			input.Output.Title = "Waiting for queue space"
-			input.Output.Summary = "The controller's queue is at its limit of unfinished jobs (per repository or in total); a later poll starts this run when a job ends. No job has run, so this check is not evidence."
+			input.Output.Title = "Waiting to start"
+			input.Output.Summary = "Either the controller's queue is at its limit of unfinished jobs, or the pull request went back to draft before this run started. A later poll starts it when a job ends or the pull request is ready. No job has run, so this check is not evidence."
 		}
 	}
 	var job model.Job

@@ -1306,6 +1306,11 @@ func (p *Poller) holdBack(ctx context.Context, policy githubwire.Policy, held []
 			continue
 		}
 		currentKeys[key] = true
+		if existing.JobID != "" {
+			if err = p.options.Store.WithdrawGitHub(ctx, key, "The pull request is a draft, so this check does not start", now); err != nil {
+				failures = append(failures, atHead(h.pull, h.entry, err))
+			}
+		}
 	}
 	return failures, nil
 }
