@@ -493,8 +493,11 @@ type FlutterConfig struct {
 
 // TestShards maps each shard name to its -only-testing selectors,
 // Target/Class or Target/Class/method. Build derivation ignores them.
+// WarmUp maps a unit_test shard to one Target/Class/method that runs in a
+// test process of its own before the shard.
 type TestShards struct {
 	Shards map[string][]string `json:"shards"`
+	WarmUp map[string]string   `json:"warm_up,omitempty"`
 }
 
 // ScriptShards maps each shard name of a script template to the script it
