@@ -768,6 +768,21 @@ func TestRebindReleaseAppLateFailures(t *testing.T) {
 	if r, err := w.rebind(); err != nil || r.Result != "already-bound" {
 		t.Fatalf("%+v %v", r, err)
 	}
+	// An old record that cannot be read refuses before the anchor changes.
+	broken := newAppWorld(t)
+	broken.addApp()
+	if err := os.MkdirAll(broken.path(releaseAppDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken.path(releaseAppDir+"/old.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broken.rebind(); err == nil || !strings.Contains(err.Error(), "nothing changed: release app record old.json") {
+		t.Fatalf("got %v", err)
+	}
+	if !bytes.Equal(broken.read(anchorPath), broken.anchor) {
+		t.Fatal("the refusal changed the anchor")
+	}
 	// The same record does not vouch for another app or other old files.
 	o := w.options()
 	o.BundleID = oldBundle

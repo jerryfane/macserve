@@ -201,12 +201,13 @@ func (h releaseAppHost) rebind(o ReleaseAppOptions, ledger ReleaseAppLedger) (Re
 		}
 	}
 	anchorSHA := digest(anchorRaw)
+	// Read before the anchor changes: a re-run needs every old record.
+	records, err := h.records(a)
+	if err != nil {
+		return refuse(err)
+	}
 	changed := bindingChanges(a.Bindings, live)
 	if len(changed) == 0 {
-		records, err := h.records(a)
-		if err != nil {
-			return refuse(err)
-		}
 		for name, r := range records {
 			if !r.committed(a, o, before) {
 				continue
@@ -315,7 +316,7 @@ func (h releaseAppHost) finish(result ReleaseAppResult, controllerRelease string
 		return ReleaseAppResult{}, fmt.Errorf("the anchor binds the release app, but recording it failed; re-run the rebind: %w", err)
 	}
 	if err := activationCheck(h.read, h.bindings, h.health); err != nil {
-		return ReleaseAppResult{}, fmt.Errorf("the anchor binds the release app, but the activation check failed; correct it and re-run the rebind: %w", err)
+		return ReleaseAppResult{}, fmt.Errorf("the anchor binds the release app, but the activation check failed; undo any later configuration change or restore the service's health, then re-run the rebind: %w", err)
 	}
 	return result, nil
 }

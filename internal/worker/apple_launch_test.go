@@ -471,6 +471,15 @@ func TestRelaunchUnverifiedKeepsBothLists(t *testing.T) {
 	if limit := len(errRelaunchUnverified.Error()) + relaunchDetailBytes + 64; len(text) > limit {
 		t.Errorf("%d bytes, want at most %d", len(text), limit)
 	}
+	// A list over its half stays whole while the other leaves it the room.
+	for i := range c.gone {
+		c.gone[i].Service = LaunchdService{Label: "com.apple.agent", Executable: "/" + strings.Repeat("e", 100)}
+	}
+	if whole := goneList(c.gone); len(whole) <= relaunchDetailBytes/2 {
+		t.Fatalf("the exited list has only %d bytes", len(whole))
+	} else if text := (*processScope)(nil).relaunchUnverified(c).Error(); !strings.Contains(text, whole+"; unattributed: pid=400 uid=") || strings.Contains(text, "…") {
+		t.Errorf("%q cut a list that fits", text)
+	}
 }
 
 // An unverified relaunch names the audited process that exited (PID, start,
