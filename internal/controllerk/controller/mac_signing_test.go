@@ -48,8 +48,8 @@ func (f *fakeSignClient) SignMacApp(_ context.Context, req signer.Request, zip, 
 		SignedAt: time.Unix(1, 0).UTC(), Signer: signer.SignerReference{KeyID: "signer-1"},
 	}
 	result := signer.MacResult{Zip: payload.Zip, Image: payload.Image}
-	if f.tamper {
-		payload.App.SHA256 = strings.Repeat("0", 64)
+	if f.alterMac != nil {
+		f.alterMac(&payload)
 	}
 	raw, _ := json.Marshal(payload)
 	canonical, err := receipt.Canonical(raw)
@@ -100,17 +100,29 @@ func TestControllerSignsMacApp(t *testing.T) {
 }
 
 func TestControllerRejectsMismatchedMacReceipt(t *testing.T) {
-	f, client, _ := signingFixture(t)
-	client.tamper = true
-	job := signableMacApp(t, f, client)
-	if _, err := f.controller.Sign(context.Background(), job.ID); err != nil {
-		t.Fatal(err)
+	other := strings.Repeat("0", 64)
+	for name, alter := range map[string]func(*signer.MacReceiptPayload){
+		"job":         func(p *signer.MacReceiptPayload) { p.JobID = "job-other" },
+		"job receipt": func(p *signer.MacReceiptPayload) { p.JobReceiptSHA256 = other },
+		"app digest":  func(p *signer.MacReceiptPayload) { p.App.SHA256 = other },
+		"app size":    func(p *signer.MacReceiptPayload) { p.App.SizeBytes++ },
+		"zip":         func(p *signer.MacReceiptPayload) { p.Zip.SHA256 = other },
+		"image":       func(p *signer.MacReceiptPayload) { p.Image.SHA256 = other },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, client, _ := signingFixture(t)
+			client.alterMac = alter
+			job := signableMacApp(t, f, client)
+			if _, err := f.controller.Sign(context.Background(), job.ID); err != nil {
+				t.Fatal(err)
+			}
+			record := waitSigning(t, f, job.ID)
+			if record.Status != store.SignFailed || !strings.Contains(record.Reason, "does not match the job") {
+				t.Fatalf("record %+v", record)
+			}
+			requireOnlyArtifacts(t, f, job.ID, 1)
+		})
 	}
-	record := waitSigning(t, f, job.ID)
-	if record.Status != store.SignFailed || !strings.Contains(record.Reason, "does not match the job") {
-		t.Fatalf("record %+v", record)
-	}
-	requireOnlyArtifacts(t, f, job.ID, 1)
 }
 
 // requireOnlyArtifacts requires count files in the job's artifact directory:

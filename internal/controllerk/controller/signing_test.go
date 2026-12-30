@@ -38,6 +38,7 @@ type fakeSignClient struct {
 	key      ed25519.PrivateKey
 	ipa      []byte
 	tamper   bool
+	alterMac func(*signer.MacReceiptPayload) // edits a macOS app's receipt before it is signed
 	archive  []byte
 	manifest []byte
 	got      signer.Request

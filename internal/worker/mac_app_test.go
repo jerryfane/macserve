@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -42,6 +43,30 @@ func runMacAppJob(t *testing.T, runner *fakeRunner) (*Engine, model.Job, Result,
 	job := macAppJob(t)
 	result, err := engine.Execute(context.Background(), job, source, bytes.NewReader(data), nil, nil)
 	return engine, job, result, err
+}
+
+// A sealed file that was not written completely is removed and never
+// becomes the job's artifact.
+func TestSealEvidenceRemovesAPartialFile(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	x := &execution{evidenceRoot: root}
+	broken := errors.New("write failed")
+	err = x.sealEvidence(profiles.MacAppArtifact, func(out io.Writer) error {
+		if _, err := out.Write([]byte("PK part")); err != nil {
+			t.Fatal(err)
+		}
+		return broken
+	})
+	if !errors.Is(err, broken) || x.sealed != "" {
+		t.Fatalf("partial file: %v, sealed %q", err, x.sealed)
+	}
+	if _, err := root.Lstat(profiles.MacAppArtifact); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial file kept: %v", err)
+	}
 }
 
 // A mac_app job runs only its script, without a simulator and with the
