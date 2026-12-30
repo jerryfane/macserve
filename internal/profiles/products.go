@@ -2,6 +2,7 @@ package profiles
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -82,6 +83,26 @@ func testWithoutBuildingRun(only []string) []string {
 // WarmUpBundle is the result bundle of a shard's warm-up. The worker reads it
 // to see that the test ran; it is no evidence and is not exported.
 const WarmUpBundle = "${WORKSPACE}/warm-up.xcresult"
+
+// warmUpArgs are the arguments that make a test-without-building command the
+// warm-up selector. WarmUpSelector reads them back.
+func warmUpArgs(selector string) []string {
+	return []string{"-resultBundlePath", WarmUpBundle, "-only-testing:" + selector}
+}
+
+// WarmUpSelector returns the test of a derived warm-up command, and whether
+// command is one.
+func WarmUpSelector(command model.Command) (string, bool) {
+	if !slices.Contains(command.Args, WarmUpBundle) {
+		return "", false
+	}
+	for _, arg := range command.Args {
+		if selector, ok := strings.CutPrefix(arg, "-only-testing:"); ok {
+			return selector, true
+		}
+	}
+	return "", true
+}
 
 // testWithoutBuilding is testWithoutBuildingRun without its result bundle,
 // followed by args.
