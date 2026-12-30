@@ -334,7 +334,8 @@ rejection check for a held-back entry either. A failed comparison changes none o
 draft's checks and is asked again on the next poll, and a draft never changes a run it shares with a pull request that is not held back. Marking it ready for
 review admits the matrix for the current head on the next poll. Converting it back to a draft withdraws, on the next
 poll, the head's matrix jobs that are still queued: each is cancelled (`github`), its check stays `queued` as "Waiting to
-start", and it starts afresh once the pull request is ready. A matrix job that has started finishes,
+start", and it starts afresh once the pull request is ready. The skip rules apply to a withdrawn entry again: if
+they skip it, its check turns `neutral`, and an owner rerun of it must be requested again. A matrix job that has started finishes,
 and no new matrix attempt starts while it is a draft,
 including through the owner rerun API (409 `not_eligible` for a matrix run of a draft; builds are not gated).
 

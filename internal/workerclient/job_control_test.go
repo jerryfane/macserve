@@ -49,7 +49,9 @@ type handlerTransport struct {
 func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
 	t.handler.ServeHTTP(rec, r)
-	return rec.Result(), nil
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
 }
 
 func testClientWithHandler(t *testing.T, handler http.Handler, exec Executor) *Client {
