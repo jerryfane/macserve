@@ -483,7 +483,7 @@ A `unit_test` shard that buys through a StoreKit configuration (`SKTestSession`)
                "warm_up": {"store": "ShopTests/StoreTests/loadsProducts()"}}}
 ```
 
-The worker runs that one `Target/Class/method` with `test-without-building` as the last prepare step, in a test process of its own on the job's simulator, and then the shard as usual. Choose a test that opens the session and only loads products: one that buys or restores hangs in the warm-up instead. The warm-up must pass, or the job fails before the shard runs. It is not a required test and has no result bundle; its output is in the job log. Its target must be one a shard of the section uses. `ui_test` has no `warm_up`. A macserve release without this setting refuses the whole file, so add it only once the installed release has it.
+The worker runs that one `Target/Class/method` with `test-without-building` as the last prepare step, in a test process of its own on the job's simulator, and then the shard as usual. Choose a test that opens the session and only loads products: one that buys or restores hangs in the warm-up instead. The warm-up must run and pass, or the job fails before the shard runs; a name that matches no test fails it too. Write a Swift Testing function with its `()`. The warm-up is not a required test and its result bundle is not exported; its output is in the job log. Its target must be one a shard of the section uses. `ui_test` has no `warm_up`. A macserve release without this setting refuses the whole file, so add it only once the installed release has it.
 
 For script templates (`simulator_script`) the file names the script each job may run, in an optional `script` section of named shards:
 

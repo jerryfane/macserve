@@ -16,7 +16,7 @@ const warmUpConfig = `{"version":1,"work_dir":".","project":"A.xcodeproj","schem
 	`"warm_up":{"store":"AppTests/StoreTests/loadsPlans()"}}}`
 
 // A warm-up is the last prepare command: one test in a process of its own,
-// without the job's result bundle. The run and the required tests stay those
+// with a result bundle of its own. The run and the required tests stay those
 // of a shard without one.
 func TestDeriveWarmUp(t *testing.T) {
 	r := templatesFile(t, unitTemplate)
@@ -33,9 +33,10 @@ func TestDeriveWarmUp(t *testing.T) {
 		warmUp  []string
 	}{
 		"built": {built, []string{"xcodebuild", "-project", "A.xcodeproj", "-scheme", "A", "-configuration", "Debug", "-sdk", "iphonesimulator",
-			"-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "CODE_SIGNING_ALLOWED=NO", "test-without-building", selector}},
+			"-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "CODE_SIGNING_ALLOWED=NO", "test-without-building",
+			"-resultBundlePath", "${WORKSPACE}/warm-up.xcresult", selector}},
 		"consumer": {consumer, []string{"xcodebuild", "test-without-building", "-xctestrun", "${PRODUCTS}/macserve.xctestrun",
-			"-destination", "id=${SIMULATOR_ID}", selector}},
+			"-destination", "id=${SIMULATOR_ID}", "-resultBundlePath", "${WORKSPACE}/warm-up.xcresult", selector}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, err := r.Resolve(tc.request)

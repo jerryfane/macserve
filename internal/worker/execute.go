@@ -801,6 +801,9 @@ func (x *execution) prepare(ctx context.Context) error {
 		if _, err := x.recipe(ctx, command, 0, x.stdout, x.stderr); err != nil {
 			return err
 		}
+		if err := x.checkWarmUp(ctx, command); err != nil {
+			return err
+		}
 		if err := x.budget(x.engine.options.MaxWorkspaceBytes); err != nil {
 			return err
 		}
@@ -1268,12 +1271,27 @@ const (
 	testEvidenceNoResultBundle
 )
 
-func (x *execution) testEvidence(ctx context.Context) (testEvidenceStatus, error) {
+// resultTool is the job's xcresulttool, on the Mac only if no job could have
+// replaced it.
+func (x *execution) resultTool() (string, error) {
 	tool := filepath.Join(x.job.Profile.DeveloperDir, "usr/bin/xcresulttool")
 	if _, native := x.engine.options.Runner.(*nativeRunner); native {
 		if err := hostguard.ToolchainExecutable(tool, toolchainPolicyUID(x.engine.options.JobUID)); err != nil {
-			return testEvidenceInvalid, err
+			return "", err
 		}
+	}
+	return tool, nil
+}
+
+// extractTests has tool print the test tree of the workspace's result bundle.
+func (x *execution) extractTests(ctx context.Context, tool, bundle string) ([]byte, error) {
+	return x.capture(ctx, tool, "get", "test-results", "tests", "--schema-version", "0.4.0", "--path", filepath.Join(x.workspace, bundle), "--compact")
+}
+
+func (x *execution) testEvidence(ctx context.Context) (testEvidenceStatus, error) {
+	tool, err := x.resultTool()
+	if err != nil {
+		return testEvidenceInvalid, err
 	}
 	// Decide proven bundle absence before invoking the extractor, so an
 	// extractor failure is never excused as a missing result bundle (#240).
@@ -1283,7 +1301,7 @@ func (x *execution) testEvidence(ctx context.Context) (testEvidenceStatus, error
 		}
 		return testEvidenceInvalid, statErr
 	}
-	raw, commandErr := x.capture(ctx, tool, "get", "test-results", "tests", "--schema-version", "0.4.0", "--path", filepath.Join(x.workspace, "results.xcresult"), "--compact")
+	raw, commandErr := x.extractTests(ctx, tool, "results.xcresult")
 	// Extraction can load hostile bundle contents; its descendants are subject
 	// to the same barrier before parsing or sealing anything.
 	if err := x.engine.stopWriters(ctx, &x.manifest, x.job.ID); err != nil {
@@ -1299,7 +1317,7 @@ func (x *execution) testEvidence(ctx context.Context) (testEvidenceStatus, error
 	if summary.Failed > 0 {
 		failed = errors.New("test evidence contains failed tests")
 	}
-	err := errors.Join(writeErr, parseErr, failed)
+	err = errors.Join(writeErr, parseErr, failed)
 	if writeErr != nil || (summary.ParseStatus != "parsed" && summary.ParseStatus != "incomplete") {
 		return testEvidenceInvalid, err
 	}
