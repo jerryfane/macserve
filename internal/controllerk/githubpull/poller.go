@@ -1711,6 +1711,8 @@ func (p *Poller) BeforeDispatch(ctx context.Context, job model.Job) error {
 		delay := p.options.PollInterval
 		var remote *githubapi.Error
 		if errors.As(err, &remote) {
+			// A 403 is retried too, although a refused permission outlasts the
+			// wait: any other answer here rejects the queued head for good.
 			if remote.Status < 500 && remote.Status != 403 && remote.Status != 429 && remote.RetryAfter <= 0 {
 				return err
 			}

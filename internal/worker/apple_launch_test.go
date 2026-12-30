@@ -453,6 +453,26 @@ func TestAgentPlistProgramAndArguments(t *testing.T) {
 	}
 }
 
+// Neither list of an unverified relaunch can use up the other's share of the
+// detail: eight exited agents with long names once hid every candidate.
+func TestRelaunchUnverifiedKeepsBothLists(t *testing.T) {
+	var c processCensus
+	for i := range contaminationEntries {
+		c.gone = append(c.gone, ProcessIdentity{PID: 99 + i, Start: "9:0", Service: LaunchdService{
+			Label: strings.Repeat("l", contaminationPathBytes), Executable: "/" + strings.Repeat("e", contaminationPathBytes-1)}})
+	}
+	c.residual = []processSample{{pid: 400, uid: testJobUID, parent: 1, start: "10:0"}}
+	text := (*processScope)(nil).relaunchUnverified(c).Error()
+	for _, want := range []string{"exited audited: pid=99 start=9:0", "; unattributed: pid=400 uid="} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%q does not name %q", text, want)
+		}
+	}
+	if limit := len(errRelaunchUnverified.Error()) + relaunchDetailBytes + 64; len(text) > limit {
+		t.Errorf("%d bytes, want at most %d", len(text), limit)
+	}
+}
+
 // An unverified relaunch names the audited process that exited (PID, start,
 // launchd label, executable) and each unattributed process beside it (PID,
 // UID, parent, start, executable, command name), never an argument, and the

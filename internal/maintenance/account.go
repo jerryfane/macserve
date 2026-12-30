@@ -26,11 +26,11 @@ import (
 // Every other node is charged max(logical, allocated) bytes.
 // Hardlinks and nested roots are counted once. This is an approximate live budget
 // census, not a snapshot: concurrent changes can be missed or observed at different
-// times. Mount crossings, special nodes (except local sockets), and traversal
+// times. Mount crossings, special nodes (except local sockets and named pipes), and traversal
 // limits invalidate the census, with the exceptions acceptedMount names: the
 // CoreDevice devicefs that Xcode/CoreDeviceService mounts for the job user
 // inside the job home and Xcode's read-only Metal toolchain image in a job
-// workspace are not descended. Local sockets have metadata but no file payload.
+// workspace are not descended. Sockets and pipes have metadata but no file payload.
 // Errors name the census root and the quoted root-relative path that failed, so
 // a TCC denial (EPERM without Full Disk Access) or a refusal is diagnosable.
 // products is the part of total charged beneath the controller's products

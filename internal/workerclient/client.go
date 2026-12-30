@@ -898,12 +898,13 @@ func (c *Client) execute(parent context.Context, lease protocol.Lease) (keepEpoc
 	if !result.CleanupOK {
 		log.Printf("worker job %s cleanup unverified; retrying recovery after poll", lease.Job.ID)
 	}
-	// The controller retired this epoch for a drain refusal it requeued
-	// (#214): like an unverified cleanup, a new epoch registers only after
+	// The controller retired this epoch for a drain refusal (#214), whose job
+	// it requeued, or interrupted when its source could not be removed: like
+	// an unverified cleanup, a new epoch registers only after
 	// Recover. A refusal it judged otherwise (a cancel recorded first, or a
 	// job already running) leaves the epoch valid.
 	if reply.EpochRetired {
-		log.Printf("worker job %s returned to the queue; the controller retired this epoch until recovery", lease.Job.ID)
+		log.Printf("worker job %s refused while draining; the controller retired this epoch until recovery", lease.Job.ID)
 	}
 	return result.CleanupOK && !reply.EpochRetired, nil
 }

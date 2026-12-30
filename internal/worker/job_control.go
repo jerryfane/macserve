@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"log"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -20,7 +21,7 @@ type jobControlRunner interface {
 // context.Context directly (without embedding a cancelCtx) so child contexts
 // observe its dynamic Deadline() and exact Err() (DeadlineExceeded vs Canceled).
 type movableDeadline struct {
-	mu         syncMutex
+	mu         sync.Mutex
 	parent     context.Context
 	stopParent func() bool
 	done       chan struct{}
@@ -30,14 +31,6 @@ type movableDeadline struct {
 	stopped    bool
 	timer      *time.Timer
 }
-
-type syncMutex struct {
-	ch chan struct{}
-}
-
-func newSyncMutex() syncMutex { return syncMutex{ch: make(chan struct{}, 1)} }
-func (m *syncMutex) Lock()    { m.ch <- struct{}{} }
-func (m *syncMutex) Unlock()  { <-m.ch }
 
 func (m *movableDeadline) Deadline() (time.Time, bool) {
 	m.mu.Lock()
@@ -78,7 +71,6 @@ func (m *movableDeadline) finishLocked(err error) {
 
 func newMovableDeadline(parent context.Context, deadline time.Time) (context.Context, *movableDeadline) {
 	md := &movableDeadline{
-		mu:       newSyncMutex(),
 		parent:   parent,
 		done:     make(chan struct{}),
 		deadline: deadline,

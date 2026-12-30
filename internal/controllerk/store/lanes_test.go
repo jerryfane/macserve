@@ -289,7 +289,7 @@ func TestBuildPassesHeldHeadOnlyWhenTheHeadStillFits(t *testing.T) {
 	starting, held, build := job("starting", true, 32<<10), job("held", true, 32<<10), job("build", false, 32<<10)
 	archive := job("archive", false, 32<<10)
 	archive.Request.Kind, archive.Profile.Kind = model.IOSArchive, model.IOSArchive
-	need := DiskReserve(starting) + DiskReserve(held) + DiskReserve(build)
+	need := diskReserve(starting) + diskReserve(held) + diskReserve(build)
 	tight := testGate
 	tight.FreeBytes = health.AdmissionFloorBytes + need
 	full := tight
@@ -460,8 +460,8 @@ func TestDiskReserveByKind(t *testing.T) {
 		{"unknown fails closed", model.Request{Kind: model.Kind("unknown")}, health.JobReservationBytes},
 	}
 	for _, tc := range cases {
-		if got := DiskReserve(model.Job{Request: tc.req}); got != tc.want {
-			t.Errorf("%s: DiskReserve = %d, want %d", tc.name, got, tc.want)
+		if got := diskReserve(model.Job{Request: tc.req}); got != tc.want {
+			t.Errorf("%s: diskReserve = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }
