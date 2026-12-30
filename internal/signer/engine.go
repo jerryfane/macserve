@@ -118,6 +118,11 @@ func (e *Engine) Ready(ctx context.Context) error {
 			return fmt.Errorf("signer keychain has no valid code-signing identity %s for team %s", identity, team)
 		}
 	}
+	for team, sha := range e.options.Policy.DeveloperID {
+		if identity := strings.ToUpper(sha); !slices.Contains(identities, identity) {
+			return fmt.Errorf("signer keychain has no valid Developer ID identity %s for team %s", identity, team)
+		}
+	}
 	return nil
 }
 

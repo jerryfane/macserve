@@ -762,6 +762,10 @@ the admin policy and the controller section are root-owned `0644` files with unk
 | `apps.<bundle_id>.profile_path` | absolute path of the App Store provisioning profile, kept in `/Library/macserve/signer-profiles/` |
 | `apps.<bundle_id>.team_id` | the 10-character Apple team ID the profile must match; it must be a key of `identities`, whose identity signs the archive, and every bundle of one archive must name the same team |
 | `apps.<bundle_id>.required_entitlements` | entitlement keys the profile must grant, for example `aps-environment` |
+| `developer_id_identities` | optional; object mapping an Apple team ID to the SHA-1 of that team's Developer ID Application identity, used only for `mac_apps`. An identity may not also be listed in `identities`, and the signer starts only if it is in its keychain |
+| `mac_apps` | optional; object keyed by the bundle ID of a macOS app distributed outside the App Store. A bundle ID may not also be in `apps` |
+| `mac_apps.<bundle_id>.repository` | the only repository, as lowercase `owner/name`, whose builds may carry this bundle ID |
+| `mac_apps.<bundle_id>.team_id` | the 10-character Apple team ID; it must be a key of `developer_id_identities` |
 
 Controller `signer` section (printed by `deploy-install` from `signer-init`'s `{"key_id","public_key"}` line):
 `{"signer":{"socket":"/Library/macserve/var/signer-run/signer.sock","uid":<signer UID>,"rpc_gid":<_macserve_signrpc GID>,"inbox":"/Library/macserve/var/signer-inbox","key_id":"<signer key_id>","public_key":"<base64>"}}`.

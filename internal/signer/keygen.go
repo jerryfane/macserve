@@ -260,8 +260,8 @@ func wipeAndRemove(path string) error {
 // public key's fingerprint records the pending key for ImportCertificate.
 //
 // GenerateKey refuses when the team already has a marker or a valid
-// identity of the same kind; the other kind's are ignored. A marker or
-// identity in the keychain. With opts.Replace it makes a new key and marker
+// identity of the same kind in the keychain; the other kind's are ignored.
+// With opts.Replace it makes a new key and marker
 // instead: the old marker is dropped, so only the new key's certificate
 // can be imported, while an old identity stays in the keychain and keeps
 // signing until the policy names the new one (delete it by hand with
