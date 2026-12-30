@@ -81,15 +81,13 @@ func LaneAccountedBytes(h Health) int64 {
 var capacityBlockers = map[string]bool{"disk_emergency": true, "service_disk_budget_exceeded": true}
 
 // AdmitsAnother reports whether the disk facts of a ready gate leave room
-// for one more job beside active running ones under a lanes budget: the
-// free-space floor and the service budget each keep one JobReservationBytes
-// for every active job and the new one. A ready gate already reserved one,
-// so with no active job this is the gate itself.
-func AdmitsAnother(g GateState, active, lanes int) bool {
+// for one more job beside running ones under a lanes budget: the free-space
+// floor and the service budget each keep need, the summed reserves of the
+// running jobs and the new one.
+func AdmitsAnother(g GateState, need int64, lanes int) bool {
 	if !g.Ready || g.CancelActive {
 		return false
 	}
-	need := int64(active+1) * JobReservationBytes
 	return g.FreeBytes >= AdmissionFloorBytes+need && g.UsedBytes >= 0 && g.UsedBytes <= ServiceBudget(lanes)-need
 }
 

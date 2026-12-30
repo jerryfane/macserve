@@ -155,14 +155,14 @@ func TestDiskBudgetAtFourAndSixLanes(t *testing.T) {
 		if state := check(tc.free, tc.budget+1); !state.CancelActive {
 			t.Fatalf("%d lanes: over budget did not cancel: %+v", tc.lanes, state)
 		}
-		last := tc.lanes - 1
-		if state := check(tc.free, 50<<30); !AdmitsAnother(state, last, tc.lanes) {
+		need := int64(tc.lanes) * JobReservationBytes
+		if state := check(tc.free, 50<<30); !AdmitsAnother(state, need, tc.lanes) {
 			t.Fatalf("%d lanes: last lane refused at %d GiB free, 50 GiB accounted", tc.lanes, tc.free>>30)
 		}
-		if state := check(tc.free-1, 50<<30); AdmitsAnother(state, last, tc.lanes) {
+		if state := check(tc.free-1, 50<<30); AdmitsAnother(state, need, tc.lanes) {
 			t.Fatalf("%d lanes: last lane admitted below %d GiB free", tc.lanes, tc.free>>30)
 		}
-		if state := check(tc.free, 50<<30+1); AdmitsAnother(state, last, tc.lanes) {
+		if state := check(tc.free, 50<<30+1); AdmitsAnother(state, need, tc.lanes) {
 			t.Fatalf("%d lanes: last lane admitted above 50 GiB accounted", tc.lanes)
 		}
 	}
@@ -206,7 +206,7 @@ func TestFullProductsPoolLeavesTheLastLaneClaimable(t *testing.T) {
 	g, set := threeLaneGuard(t)
 	set(340<<30, 56<<30, 16<<30) // 40 GiB accounted beside a full pinned pool
 	state, err := g.Check(context.Background())
-	if err != nil || !state.Ready || !AdmitsAnother(state, 2, 3) {
+	if err != nil || !state.Ready || !AdmitsAnother(state, 3*JobReservationBytes, 3) {
 		t.Fatalf("third lane refused with the products pool full and 40 GiB else accounted: %+v %v", state, err)
 	}
 }
@@ -238,7 +238,7 @@ func TestProductsPoolExclusionFailsClosed(t *testing.T) {
 		{"pool above the total", 340 << 30, 56 << 30, 57 << 30, false},
 		{"free space below the reservation", 210<<30 - 1, 56 << 30, 16 << 30, false},
 	} {
-		if state := check(tc.free, tc.accounted, tc.products); AdmitsAnother(state, 2, 3) != tc.admitted {
+		if state := check(tc.free, tc.accounted, tc.products); AdmitsAnother(state, 3*JobReservationBytes, 3) != tc.admitted {
 			t.Fatalf("%s: %+v, want admitted %t", tc.name, state, tc.admitted)
 		}
 	}

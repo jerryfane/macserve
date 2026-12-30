@@ -728,12 +728,12 @@ const (
 	consumerDiskReserveBytes int64 = 10 << 30
 )
 
-// DiskReserve returns the disk bytes reserved for job when admitting another
+// diskReserve returns the disk bytes reserved for job when admitting another
 // lane beside active work: build (including build-for-testing producers) and
 // ios_archive reserve 30 GiB, simulator_script 20 GiB, unit_test and
 // simulator_ui_test 15 GiB, and test-kind consumers (Request.Products != nil)
 // 10 GiB. Unknown kinds fail closed at health.JobReservationBytes.
-func DiskReserve(job model.Job) int64 {
+func diskReserve(job model.Job) int64 {
 	if job.Request.Kind.Tests() && job.Request.Products != nil {
 		return consumerDiskReserveBytes
 	}
@@ -752,21 +752,17 @@ func DiskReserve(job model.Job) int64 {
 }
 
 // diskAdmits reports whether gate's disk facts leave room for next beside
-// running jobs under a lanes budget: free space must cover
-// health.AdmissionFloorBytes plus the summed per-kind reserves, and accounted
-// usage must stay within health.ServiceBudget(lanes) minus that same sum.
+// running jobs under a lanes budget, by health.AdmitsAnother with the summed
+// per-kind reserves.
 // When nothing is running it returns true so the readiness gate's own
 // single-job check governs the first lane.
 func diskAdmits(running []model.Job, next model.Job, gate health.GateState, lanes int) bool {
 	if len(running) == 0 {
 		return true
 	}
-	if !gate.Ready || gate.CancelActive {
-		return false
-	}
-	need := DiskReserve(next)
+	need := diskReserve(next)
 	for _, job := range running {
-		need += DiskReserve(job)
+		need += diskReserve(job)
 	}
-	return gate.FreeBytes >= health.AdmissionFloorBytes+need && gate.UsedBytes >= 0 && gate.UsedBytes <= health.ServiceBudget(lanes)-need
+	return health.AdmitsAnother(gate, need, lanes)
 }

@@ -15,7 +15,7 @@ import (
 // GitHubRun is the durable logical requirement. Attempts and request mappings
 // remain immutable when the current attempt changes. Shard is a policy matrix
 // entry's shard, part of the run's check name; empty for every other run.
-// Skipped is why a jobless matrix run was not run (SkipGitHub), published as
+// Skipped is why a jobless run was not run (SkipGitHub), published as
 // a neutral check; Blocked, a refusal published as action_required. Awaits
 // is the run key of the build-for-testing producer run a jobless matrix run
 // waits for (AwaitGitHub), "" otherwise.

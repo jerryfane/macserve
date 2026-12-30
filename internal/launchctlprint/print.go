@@ -301,7 +301,8 @@ func walk(text string, root func(key, value string, arrow bool) (string, error),
 	depth := 1
 	section := ""
 	for text != "" {
-		line, rest, complete := strings.Cut(text, "\n")
+		unread := text
+		line, rest, complete := strings.Cut(unread, "\n")
 		if !complete {
 			return "", errInvalid
 		}
@@ -349,7 +350,8 @@ func walk(text string, root func(key, value string, arrow bool) (string, error),
 			if depth == 2 && section != "" {
 				return "", errInvalid
 			}
-			text = value + "\n" + text
+			// value is the end of line, so the rest is still in unread.
+			text = unread[len(line)-len(value):]
 			value = ""
 		}
 		if depth == 2 && section != "" {
