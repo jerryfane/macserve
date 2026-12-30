@@ -1,6 +1,8 @@
 package signer
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -55,8 +57,31 @@ func TestReadyRequiresDeveloperIDIdentity(t *testing.T) {
 	if err := w.engine.Ready(t.Context()); err == nil || !strings.Contains(err.Error(), "no valid Developer ID identity") {
 		t.Fatalf("ready without the identity: %v", err)
 	}
+}
+
+// The signer does not start unless the notary key is a file only it can read.
+func TestReadyRequiresPrivateNotaryKey(t *testing.T) {
+	w := newWorld(t)
+	w.policy = macPolicy(w)
+	path := filepath.Join(w.dir, "notary.p8")
+	key := w.policy.NotaryKeys[fixtureTeam]
+	key.Path = path
+	w.policy.NotaryKeys[fixtureTeam] = key
 	w.tools.identities = append(w.tools.identities, strings.Repeat("D", 40))
+	w.newEngine()
+	if err := w.engine.Ready(t.Context()); err == nil || !strings.Contains(err.Error(), "notary key of team") {
+		t.Fatalf("ready without the key file: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.engine.Ready(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.engine.Ready(t.Context()); err == nil || !strings.Contains(err.Error(), "mode 0600") {
+		t.Fatalf("ready with a readable key: %v", err)
 	}
 }

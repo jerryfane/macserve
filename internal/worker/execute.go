@@ -49,13 +49,10 @@ type execution struct {
 	// archiveSealed records that archiveEvidence wrote an ios_archive job's
 	// sealed archive and signing manifest into the protected evidence root.
 	archiveSealed bool
-	// productsSealed records that exportTestProducts wrote a
-	// build-for-testing job's test-products.tar into the protected evidence
-	// root.
-	productsSealed bool
-	// appSealed records that exportMacApp wrote a mac_app job's app ZIP into
-	// the protected evidence root.
-	appSealed          bool
+	// sealed names the artifact sealEvidence wrote into the protected
+	// evidence root: a mac_app job's app ZIP or a build-for-testing job's
+	// test products.
+	sealed             string
 	stdout, stderr     *logWriter
 	cancel             context.CancelFunc
 	logs               *logState
@@ -1382,19 +1379,12 @@ func (x *execution) collect(ctx, archiveCtx context.Context) (time.Duration, err
 			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.ArchiveArtifact, Required: true}, {Path: profiles.SigningManifestArtifact, Required: true}})
 			spent = time.Since(start)
 		}
-	case x.job.Request.Kind == model.MacApp:
-		// As for an archive: only the sealed app ZIP is ever exported.
-		if x.appSealed {
+	case x.job.Request.Kind == model.MacApp || x.job.Request.BuildForTesting:
+		// As for an archive: only the sealed app ZIP or test products are
+		// ever exported.
+		if x.sealed != "" {
 			start := time.Now()
-			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.MacAppArtifact, Required: true}})
-			spent = time.Since(start)
-		}
-	case x.job.Request.BuildForTesting:
-		// Without sealed test products the job has already failed; nothing
-		// the job left in its workspace is exported in their place.
-		if x.productsSealed {
-			start := time.Now()
-			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.TestProductsArtifact, Required: true}})
+			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: x.sealed, Required: true}})
 			spent = time.Since(start)
 		}
 	case x.jobOwned && len(x.job.Profile.Artifacts) > 0:

@@ -39,26 +39,34 @@ func (x *execution) exportMacApp(ctx context.Context) (returned error) {
 		return err
 	}
 	defer tree.root.Close()
-	file, err := x.evidenceRoot.OpenFile(profiles.MacAppArtifact, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	return x.sealEvidence(profiles.MacAppArtifact, func(out io.Writer) error {
+		if err := copyNode(ctx, tree, app, out); err != nil {
+			return err
+		}
+		return recheckDirs(ctx, tree.root, tree.device, tree.dirs)
+	})
+}
+
+// sealEvidence writes the new protected evidence file name with write and
+// records it as the job's sealed artifact. A file that was not written
+// completely is removed.
+func (x *execution) sealEvidence(name string, write func(io.Writer) error) (returned error) {
+	file, err := x.evidenceRoot.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if returned != nil {
-			returned = errors.Join(returned, x.evidenceRoot.Remove(profiles.MacAppArtifact))
+			returned = errors.Join(returned, x.evidenceRoot.Remove(name))
 		}
 	}()
-	err = copyNode(ctx, tree, app, file)
-	if err == nil {
-		err = recheckDirs(ctx, tree.root, tree.device, tree.dirs)
-	}
-	if err == nil {
+	if err = write(file); err == nil {
 		err = file.Sync()
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	x.appSealed = true
+	x.sealed = name
 	return nil
 }
 

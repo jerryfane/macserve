@@ -198,11 +198,13 @@ type ProductsRef struct {
 }
 
 // ReleaseRequest is a release job's release: the marketing version
-// (CFBundleShortVersionString) and build number (CFBundleVersion) the app
-// is built at and its receipt binds, and, for a Flutter template only, the
+// (CFBundleShortVersionString) and build number (CFBundleVersion) requested
+// for the app and bound by its receipt, and, for a Flutter template only, the
 // --dart-define values the release is compiled with. Dart defines are
 // non-secret app configuration by contract: they are stored in the job
-// record and the signed receipt.
+// record and the signed receipt. The worker checks an ios_archive against the
+// version before sealing it; a mac_app ZIP is not opened there, so its
+// receipt says only what was requested and the code signer checks the app.
 type ReleaseRequest struct {
 	BuildName   string            `json:"build_name"`
 	BuildNumber string            `json:"build_number"`

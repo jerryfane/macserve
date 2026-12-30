@@ -67,6 +67,12 @@ func TestMacAppReceiptBindsTheZip(t *testing.T) {
 		if err := ValidateRelease(payload); err == nil {
 			t.Fatalf("%s: accepted as an iOS release", form)
 		}
+		if form == "full" {
+			payload.AppSHA256 = strings.Repeat("a", 64)
+			if err := ValidateSuccess(payload, expected); err == nil || !strings.Contains(err.Error(), "app artifact") {
+				t.Fatalf("app digest of another file: %v", err)
+			}
+		}
 		payload.AppSHA256 = ""
 		if err := ValidateSuccess(payload, expected); err == nil {
 			t.Fatalf("%s: accepted without an app digest", form)

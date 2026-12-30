@@ -36,6 +36,7 @@ const (
 	archiveID  = "org-archive-v1"
 	flutterID  = "org-flutter-v1"
 	buildID    = "org-build-v1"
+	macID      = "org-mac-v1"
 	deployFile = configDir + "/deploy.env"
 )
 
@@ -45,6 +46,7 @@ var (
 		{ID: archiveID, Version: 1, Kind: model.IOSArchive, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer"},
 		{ID: flutterID, Version: 2, Kind: model.IOSArchive, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer", Flutter: &appPin},
 		{ID: buildID, Version: 1, Kind: model.Build, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer"},
+		{ID: macID, Version: 1, Kind: model.MacApp, Owners: []string{"acme"}, Xcode: model.Xcode{Version: "27.0", Build: "27A100"}, DeveloperDir: "/Applications/Xcode.app/Contents/Developer"},
 	}
 )
 
@@ -563,7 +565,11 @@ func TestRebindReleaseAppRefusesInvalidAppOrApproval(t *testing.T) {
 		"build template": {func(w *appWorld) {
 			w.addApp()
 			w.scope(func(m map[string]keyholder.ReleaseEntry) { m[newRepo] = w.entry(20, buildID) })
-		}, "does not build releases"},
+		}, "does not build iOS archives"},
+		"Mac app template": {func(w *appWorld) {
+			w.addApp()
+			w.scope(func(m map[string]keyholder.ReleaseEntry) { m[newRepo] = w.entry(20, macID) })
+		}, "does not build iOS archives"},
 		"unknown template":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileID = "other" }), "not the approved one"},
 		"template version":        {entry(func(e *keyholder.ReleaseEntry) { e.ProfileVersion = 9 }), "differs from the approved template"},
 		"Xcode":                   {entry(func(e *keyholder.ReleaseEntry) { e.Xcode.Build = "27A999" }), "differs from the approved template"},

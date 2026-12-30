@@ -342,20 +342,6 @@ and an idempotent replay returns the admitted job without a
 new lookup. Pull-mode GitHub policies cannot select `ios_archive` templates, `macserve build` never chooses one
 and `macserve wait` refuses the kind.
 
-A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
-Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
-`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
-
-```json
-{"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}
-```
-
-The shard must set `"prebuild": false`: nothing is built before the script. The script gets `MACSERVE_OUTPUT` and
-`MACSERVE_JOB_ID` as above plus `MACSERVE_BUILD_NAME` and `MACSERVE_BUILD_NUMBER`, the version the app must carry. It
-leaves exactly one non-empty `.zip` anywhere below `MACSERVE_OUTPUT`. Once every job process has stopped, the worker
-(as root) copies that file as the job's only build artifact `App.zip`; no ZIP or a second one, a symlink or a hard
-link fails the job. Nothing in this kind signs, and the code signer refuses it.
-
 The native run is `xcrun xcodebuild (-project P | -workspace W) -scheme S -configuration Release -sdk iphoneos
 -destination generic/platform=iOS -archivePath ${WORKSPACE}/App.xcarchive -derivedDataPath ${DERIVED_DATA}
 CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=<build_name> CURRENT_PROJECT_VERSION=<build_number> archive` (with the
@@ -397,6 +383,25 @@ a deterministic tar (sorted entries, owner 0, mtime 0, directories 0755, files 0
 written to the protected evidence directory and exported from there, never from the job-writable workspace.
 Sealing and export have their own 15-minute bound, and the controller's finalizing window grows by it for this
 kind; the request's `timeout_seconds` must still leave room for them. Signing and upload are not part of this kind.
+
+A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
+Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
+`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
+
+```json
+{"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}
+```
+
+The shard must set `"prebuild": false`: nothing is built before the script. The script gets `MACSERVE_OUTPUT` and
+`MACSERVE_JOB_ID` as above plus `MACSERVE_BUILD_NAME` and `MACSERVE_BUILD_NUMBER`, the version the app must carry. It
+leaves exactly one non-empty `.zip` anywhere below `MACSERVE_OUTPUT`. Once every job process has stopped, the worker
+(as root) copies that file as the job's only build artifact `App.zip`; no ZIP or a second one, a symlink or a hard
+link fails the job. The output directory may hold at
+most 999 other files and directories, and no two names that differ only in case.
+
+The worker does not open the ZIP, so the job's receipt records the requested version, not the app's. Nothing in this
+kind signs. The code signer signs a succeeded job on request (`POST /v1/jobs/{id}/sign`) and refuses an app whose
+version is not the requested one.
 
 **Build-for-testing producers.** A `build` request of a build template without a Flutter pin may set `"build_for_testing": true` (any other recipe,
 an explicit profile or a Flutter template refuses it; the field is omitted when false, so other requests keep

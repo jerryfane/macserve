@@ -452,6 +452,7 @@ func TestDiskReserveByKind(t *testing.T) {
 		{"build", model.Request{Kind: model.Build}, 30 << 30},
 		{"producer", model.Request{Kind: model.Build, BuildForTesting: true}, 30 << 30},
 		{"ios_archive", model.Request{Kind: model.IOSArchive}, 30 << 30},
+		{"mac_app", model.Request{Kind: model.MacApp}, 30 << 30},
 		{"simulator_script", model.Request{Kind: model.SimulatorScript}, 20 << 30},
 		{"unit_test", model.Request{Kind: model.UnitTest}, 15 << 30},
 		{"simulator_ui_test", model.Request{Kind: model.SimulatorUITest}, 15 << 30},

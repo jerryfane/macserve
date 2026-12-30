@@ -2,8 +2,8 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -66,24 +66,13 @@ func (x *execution) exportTestProducts(ctx context.Context) (returned error) {
 		return err
 	}
 	defer tree.root.Close()
-	file, err := x.evidenceRoot.OpenFile(profiles.TestProductsArtifact, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	if err := x.sealEvidence(profiles.TestProductsArtifact, func(out io.Writer) error {
+		_, err := sealTree(ctx, tree, out, maxBytes, testProductsTarName)
 		return err
-	}
-	defer func() {
-		if returned != nil {
-			returned = errors.Join(returned, x.evidenceRoot.Remove(profiles.TestProductsArtifact))
-		}
-	}()
-	_, err = sealTree(ctx, tree, file, maxBytes, testProductsTarName)
-	if err == nil {
-		err = file.Sync()
-	}
-	if err = errors.Join(err, file.Close()); err != nil {
+	}); err != nil {
 		return err
 	}
 	x.result.Observation.Xctestrun = xctestrun
-	x.productsSealed = true
 	return nil
 }
 

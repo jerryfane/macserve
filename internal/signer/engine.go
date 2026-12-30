@@ -125,6 +125,11 @@ func (e *Engine) Ready(ctx context.Context) error {
 			return fmt.Errorf("signer keychain has no valid Developer ID identity %s for team %s", identity, team)
 		}
 	}
+	for team, key := range e.options.Policy.NotaryKeys {
+		if err := privateFile(key.Path); err != nil {
+			return fmt.Errorf("notary key of team %s: %w", team, err)
+		}
+	}
 	return nil
 }
 

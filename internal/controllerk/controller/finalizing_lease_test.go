@@ -47,12 +47,12 @@ func TestFinalizingLeaseSurvivesLongFinalizationThenUpload(t *testing.T) {
 // unconfirmed cleanup.
 func TestControllerFinalizingLeaseCoversFinalizationAndDelivery(t *testing.T) {
 	requests := []model.Request{{Kind: model.Build, BuildForTesting: true}}
-	for _, kind := range []model.Kind{model.Build, model.UnitTest, model.SimulatorUITest, model.SimulatorScript, model.IOSArchive} {
+	for _, kind := range []model.Kind{model.Build, model.UnitTest, model.SimulatorUITest, model.SimulatorScript, model.IOSArchive, model.MacApp} {
 		requests = append(requests, model.Request{Kind: kind})
 	}
 	for _, request := range requests {
 		worst := worker.FinalizationTimeout + protocol.DeliveryTimeout
-		if request.Kind == model.IOSArchive || request.BuildForTesting {
+		if request.Kind.Releases() || request.BuildForTesting {
 			worst += worker.ArchiveEvidenceTimeout
 		}
 		if lease := FinalizingWindow(Options{}, request); lease <= worst {
