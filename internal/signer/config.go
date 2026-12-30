@@ -55,6 +55,21 @@ type Policy struct {
 	// Apple Distribution identity in the signer keychain.
 	Identities map[string]string    `json:"identities"`
 	Apps       map[string]AppPolicy `json:"apps"`
+	// DeveloperID maps an Apple team ID to the SHA-1 of that team's
+	// Developer ID Application identity, used only for MacApps.
+	DeveloperID map[string]string `json:"developer_id_identities,omitempty"`
+	// MacApps are the macOS apps, by bundle identifier, that may be signed
+	// for distribution outside the App Store.
+	MacApps map[string]MacAppPolicy `json:"mac_apps,omitempty"`
+	// NotaryKeys maps a MacApps team to its notarization key.
+	NotaryKeys map[string]NotaryKey `json:"notary_keys,omitempty"`
+}
+
+// MacAppPolicy is one allowed macOS app: the only repository whose builds
+// may carry its bundle identifier, and its team.
+type MacAppPolicy struct {
+	Repository string `json:"repository"`
+	TeamID     string `json:"team_id"`
 }
 
 // AppPolicy is one allowed bundle's profile, team and required entitlement
@@ -70,6 +85,8 @@ var (
 	teamPattern     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
 	keyIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
+	// repositoryPattern is the canonical lowercase name job receipts carry.
+	repositoryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
 )
 
 func decodeStrict(raw []byte, target any) error {
@@ -185,25 +202,41 @@ func LoadPolicy(path string) (Policy, error) {
 }
 
 // Validate checks the team identities, profile paths, team identifiers and
-// required entitlement keys. Every app's team must have an identity, and
-// no two teams may share one.
+// required entitlement keys. Every app's team must have an identity of the
+// app's kind, and no identity may stand for two teams or two kinds.
 func (p Policy) Validate() error {
 	if len(p.Identities) == 0 {
 		return errors.New("signer policy: no identities")
 	}
 	seen := map[string]string{}
-	for team, sha := range p.Identities {
-		if !teamPattern.MatchString(team) {
-			return fmt.Errorf("signer policy: identities team %q must be a 10-character team ID", team)
+	for _, identities := range []map[string]string{p.Identities, p.DeveloperID} {
+		for team, sha := range identities {
+			if !teamPattern.MatchString(team) {
+				return fmt.Errorf("signer policy: identities team %q must be a 10-character team ID", team)
+			}
+			if !sha1Pattern.MatchString(sha) {
+				return fmt.Errorf("signer policy: identity of team %s must be 40 hex digits", team)
+			}
+			upper := strings.ToUpper(sha)
+			if other, dup := seen[upper]; dup {
+				return fmt.Errorf("signer policy: identity %s is listed twice (teams %s and %s)", upper, min(team, other), max(team, other))
+			}
+			seen[upper] = team
 		}
-		if !sha1Pattern.MatchString(sha) {
-			return fmt.Errorf("signer policy: identity of team %s must be 40 hex digits", team)
+	}
+	for id, app := range p.MacApps {
+		if !bundleIDPattern.MatchString(id) || !repositoryPattern.MatchString(app.Repository) || !teamPattern.MatchString(app.TeamID) {
+			return fmt.Errorf("signer policy: mac app %q", id)
 		}
-		upper := strings.ToUpper(sha)
-		if other, dup := seen[upper]; dup {
-			return fmt.Errorf("signer policy: teams %s and %s share identity %s", min(team, other), max(team, other), upper)
+		if _, ok := p.DeveloperID[app.TeamID]; !ok {
+			return fmt.Errorf("signer policy: mac app %q is of team %s, which has no Developer ID identity", id, app.TeamID)
 		}
-		seen[upper] = team
+		if key, ok := p.NotaryKeys[app.TeamID]; !ok || !cleanAbsolute(key.Path) || !notaryKeyIDPattern.MatchString(key.KeyID) || !notaryIDPattern.MatchString(key.Issuer) {
+			return fmt.Errorf("signer policy: mac app %q is of team %s, which has no valid notary key", id, app.TeamID)
+		}
+		if _, ok := p.Apps[id]; ok {
+			return fmt.Errorf("signer policy: %q is listed as an iOS and a macOS app", id)
+		}
 	}
 	if len(p.Apps) == 0 {
 		return errors.New("signer policy: no apps")

@@ -29,7 +29,7 @@ The TLS 1.3 listener requires a literal assigned tailnet address and port. Allow
 `100.64.0.0/10` and `fd7a:115c:a1e0::/48`; configuration can narrow these ranges, not enable LAN/public,
 wildcard or loopback listeners. Client authorization is independent of network membership.
 Each principal has `id`, `token_sha256`, `repositories`, `scopes`, and optional `revoked`. Scopes are
-`jobs:submit`, `jobs:read`, `jobs:cancel`, `release:archive`, `release:sign`, `service:admin`. Only SHA-256 digests are persisted; plaintext
+`jobs:submit`, `jobs:read`, `jobs:cancel`, `release:archive`, `release:sign`, `release:sign-mac`, `service:admin`. Only SHA-256 digests are persisted; plaintext
 high-entropy bearer credentials belong in the caller's private credential storage.
 `keyholder` connects the controller to the [keyholder](#keyholder); the controller refuses to start without it.
 Optional `signer` connects the controller to the [code signer](#code-signer).
@@ -171,7 +171,11 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
 - `POST /v1/jobs/{id}/sign` (scope `release:sign`; the job's own principal or `service:admin`) signs a succeeded
   `ios_archive` job through the code signer: `202` while signing, `200` once signed, a failed signing is retried.
   `GET /v1/jobs/{id}/signing` reports the signing sub-status. The agent then uploads the signed `App.ipa` with
-  `macserve testflight-upload` ([TestFlight](testflight.md)); macserve never contacts App Store Connect.
+  `macserve testflight-upload` ([TestFlight](testflight.md)); macserve never uploads an app to App Store Connect.
+  A succeeded `mac_app` job is signed the same way with scope `release:sign-mac` instead, which `release:sign` does not
+  include: the signer signs the app with the team's Developer ID identity, has Apple notarize it and returns
+  `App-signed.zip`, `App.dmg` and `signer-receipt.json`. It refuses an app whose bundle ID and repository are not in
+  `mac_apps` of `signer-policy.json` or whose version is not the release's.
 
 ### Example: submit a job with curl
 
@@ -338,20 +342,6 @@ and an idempotent replay returns the admitted job without a
 new lookup. Pull-mode GitHub policies cannot select `ios_archive` templates, `macserve build` never chooses one
 and `macserve wait` refuses the kind.
 
-A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
-Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
-`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
-
-```json
-{"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}
-```
-
-The shard must set `"prebuild": false`: nothing is built before the script. The script gets `MACSERVE_OUTPUT` and
-`MACSERVE_JOB_ID` as above plus `MACSERVE_BUILD_NAME` and `MACSERVE_BUILD_NUMBER`, the version the app must carry. It
-leaves exactly one non-empty `.zip` anywhere below `MACSERVE_OUTPUT`. Once every job process has stopped, the worker
-(as root) copies that file as the job's only build artifact `App.zip`; no ZIP or a second one, a symlink or a hard
-link fails the job. Nothing in this kind signs, and the code signer refuses it.
-
 The native run is `xcrun xcodebuild (-project P | -workspace W) -scheme S -configuration Release -sdk iphoneos
 -destination generic/platform=iOS -archivePath ${WORKSPACE}/App.xcarchive -derivedDataPath ${DERIVED_DATA}
 CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=<build_name> CURRENT_PROJECT_VERSION=<build_number> archive` (with the
@@ -393,6 +383,32 @@ a deterministic tar (sorted entries, owner 0, mtime 0, directories 0755, files 0
 written to the protected evidence directory and exported from there, never from the job-writable workspace.
 Sealing and export have their own 15-minute bound, and the controller's finalizing window grows by it for this
 kind; the request's `timeout_seconds` must still leave room for them. Signing and upload are not part of this kind.
+
+A `mac_app` template builds an unsigned macOS app with one script of the repository. It pins no simulator and no
+Flutter; its timeout defaults to 3600 seconds (maximum 5400). The request names a `shard` and a `release` without
+`dart_defines`, needs the same two scopes and is bound to the default branch in the same way as an `ios_archive` job:
+
+```json
+{"kind": "mac_app", "shard": "mac-build", "release": {"build_name": "0.4.0", "build_number": "7"}}
+```
+
+The shard must set `"prebuild": false`: nothing is built before the script. The script gets `MACSERVE_OUTPUT` and
+`MACSERVE_JOB_ID` as above plus `MACSERVE_BUILD_NAME` and `MACSERVE_BUILD_NUMBER`, the version the app must carry. It
+leaves exactly one non-empty `.zip` anywhere below `MACSERVE_OUTPUT`. Once every job process has stopped, the worker
+(as root) copies that file as the job's only build artifact `App.zip`; no ZIP or a second one, a symlink or a hard
+link fails the job. The output directory may hold at
+most 999 other files and directories, and no two names that differ only in case.
+
+The worker does not open the ZIP, so the job's receipt records the requested version, not the app's. Nothing in this
+kind signs. The code signer signs a succeeded job on request (`POST /v1/jobs/{id}/sign`) and refuses an app whose
+version is not the requested one.
+
+The signer also refuses an app that does not have this form, although the build itself succeeds:
+
+- One `.app` in the ZIP, everything in it below `Contents`, no links.
+- Every program holds exactly arm64 and x86_64. Dynamic libraries are refused.
+- No nested bundles: a directory with an extension is refused, except `.lproj`, `.nib` and `.storyboardc`.
+- `Info.plist` is XML.
 
 **Build-for-testing producers.** A `build` request of a build template without a Flutter pin may set `"build_for_testing": true` (any other recipe,
 an explicit profile or a Flutter template refuses it; the field is omitted when false, so other requests keep
@@ -762,6 +778,11 @@ the admin policy and the controller section are root-owned `0644` files with unk
 | `apps.<bundle_id>.profile_path` | absolute path of the App Store provisioning profile, kept in `/Library/macserve/signer-profiles/` |
 | `apps.<bundle_id>.team_id` | the 10-character Apple team ID the profile must match; it must be a key of `identities`, whose identity signs the archive, and every bundle of one archive must name the same team |
 | `apps.<bundle_id>.required_entitlements` | entitlement keys the profile must grant, for example `aps-environment` |
+| `developer_id_identities` | optional; object mapping an Apple team ID to the SHA-1 of that team's Developer ID Application identity, used only for `mac_apps`. An identity may not also be listed in `identities`, and the signer starts only if it is in its keychain |
+| `mac_apps` | optional; object keyed by the bundle ID of a macOS app distributed outside the App Store. A bundle ID may not also be in `apps` |
+| `mac_apps.<bundle_id>.repository` | the only repository, as lowercase `owner/name`, whose builds may carry this bundle ID |
+| `mac_apps.<bundle_id>.team_id` | the 10-character Apple team ID; it must be a key of `developer_id_identities` and `notary_keys` |
+| `notary_keys` | optional; object keyed by team ID: `key_path` (absolute path of an App Store Connect API private key only the signer account can read), `key_id` and `issuer_id`, used only by `notarytool` |
 
 Controller `signer` section (printed by `deploy-install` from `signer-init`'s `{"key_id","public_key"}` line):
 `{"signer":{"socket":"/Library/macserve/var/signer-run/signer.sock","uid":<signer UID>,"rpc_gid":<_macserve_signrpc GID>,"inbox":"/Library/macserve/var/signer-inbox","key_id":"<signer key_id>","public_key":"<base64>"}}`.

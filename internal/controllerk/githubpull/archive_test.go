@@ -15,11 +15,19 @@ func archiveTemplateFor(owners ...string) model.Template {
 	return t
 }
 
-// A pull request policy can never select an ios_archive template, even one
-// whose owners include the repository owner: a release archive is admitted
-// only at the default-branch head through the private API.
+// A pull request policy can never select a release template, even one whose
+// owners include the repository owner: a release is admitted only at the
+// default-branch head through the private API.
 func TestPolicyCannotSelectArchiveTemplate(t *testing.T) {
-	registry := registryOf(t, nil, templateFor("example-org"), archiveTemplateFor("example-org"))
+	for _, kind := range []model.Kind{model.IOSArchive, model.MacApp} {
+		t.Run(string(kind), func(t *testing.T) { policyRefusesRelease(t, kind) })
+	}
+}
+
+func policyRefusesRelease(t *testing.T, kind model.Kind) {
+	release := archiveTemplateFor("example-org")
+	release.Kind = kind
+	registry := registryOf(t, nil, templateFor("example-org"), release)
 	for name, ids := range map[string][]string{
 		"archive only":       {archiveTemplate},
 		"archive with build": {testTemplate, archiveTemplate},
@@ -27,6 +35,16 @@ func TestPolicyCannotSelectArchiveTemplate(t *testing.T) {
 		if _, err := newFixtureWith(t, registry, ids); err == nil || err.Error() != "invalid GitHub profile policy" {
 			t.Errorf("%s: policy accepted or wrong error: %v", name, err)
 		}
+	}
+	// The same for an owner-form policy.
+	release.Owners = []string{"jerryfane"}
+	policyOf := ownerPolicy("jerryfane", 900)
+	if _, err := newOrgFixture(t, append(orgTemplates(), release), policyOf); err != nil {
+		t.Fatalf("owner policy refused beside a release template: %v", err)
+	}
+	policyOf.Profiles = append(policyOf.Profiles, release.ID)
+	if _, err := newOrgFixture(t, append(orgTemplates(), release), policyOf); err == nil || err.Error() != "invalid GitHub profile policy" {
+		t.Errorf("owner policy accepted or wrong error: %v", err)
 	}
 	f, err := newFixtureWith(t, registry, []string{testTemplate})
 	if err != nil {

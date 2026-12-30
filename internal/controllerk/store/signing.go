@@ -11,7 +11,7 @@ import (
 	"github.com/jerryfane/macserve/internal/model"
 )
 
-// A succeeded ios_archive job's signing sub-status. It never changes the
+// A succeeded release job's signing sub-status. It never changes the
 // job's own state; a row is deleted with its job.
 const signingSchema = `
 CREATE TABLE signings (
@@ -72,7 +72,7 @@ func scanSigning(row scanner) (SigningRecord, error) {
 	return r, nil
 }
 
-// BeginSigning starts signing a succeeded ios_archive job unless a signing
+// BeginSigning starts signing a succeeded release job unless a signing
 // is in progress or done: it returns the existing record and false then. A
 // job without a record, or whose last signing failed, moves to signing and
 // BeginSigning returns true; the caller must finish it.
@@ -89,7 +89,7 @@ func (s *Store) BeginSigning(ctx context.Context, id string, now time.Time) (Sig
 	if err != nil {
 		return SigningRecord{}, false, err
 	}
-	if job.Request.Kind != model.IOSArchive || job.State != model.Succeeded || len(job.Result) == 0 {
+	if !job.Request.Kind.Releases() || job.State != model.Succeeded || len(job.Result) == 0 {
 		return SigningRecord{}, false, ErrTransition
 	}
 	existing, err := scanSigning(tx.QueryRowContext(ctx, "SELECT job_id,status,reason,started_at,updated_at,artifacts FROM signings WHERE job_id=?", id))

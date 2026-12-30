@@ -50,8 +50,8 @@ type ExecTools struct {
 	// Timeout bounds one invocation; zero means 10 minutes (codesign
 	// --timestamp contacts Apple's timestamp service).
 	Timeout time.Duration
-	// security overrides securityPath in tests.
-	security string
+	// security and xcrun override securityPath and xcrunPath in tests.
+	security, xcrun string
 }
 
 const (

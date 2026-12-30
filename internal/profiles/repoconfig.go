@@ -508,34 +508,33 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		test := []string{"-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}"}
 		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), only...)...))
 		p.Run = xcodebuild(append(append(slices.Clone(test), "-resultBundlePath", "${RESULT_BUNDLE}", "CODE_SIGNING_ALLOWED=NO", "test-without-building"), only...)...)
-	case model.SimulatorScript, model.MacApp:
-		macApp := snapshot.Kind == model.MacApp
-		if !shardPattern.MatchString(snapshot.Shard) || macApp != (snapshot.Simulator == nil) {
-			return model.Profile{}, fmt.Errorf("%w: script template snapshot lacks its shard or simulator", ErrInvalid)
+	case model.SimulatorScript:
+		if snapshot.Simulator == nil {
+			return model.Profile{}, fmt.Errorf("%w: script template snapshot lacks its simulator", ErrInvalid)
 		}
-		if macApp && (snapshot.Release == nil || ValidateRelease(*snapshot.Release, false) != nil) {
-			return model.Profile{}, fmt.Errorf("%w: mac_app template snapshot lacks a valid release", ErrInvalid)
-		}
-		var shards map[string]model.ScriptShard
-		if c.Script != nil {
-			shards = c.Script.Shards
-		}
-		script := shards[snapshot.Shard]
-		if script.Run == "" {
-			return model.Profile{}, noShard("script", snapshot.Shard, slices.Sorted(maps.Keys(shards)))
+		script, run, err := scriptShard(c, snapshot.Shard)
+		if err != nil {
+			return model.Profile{}, err
 		}
 		if prebuilds(script) {
 			p.Prepare = append(p.Prepare, xcodebuild("-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}", "build"))
 		}
-		p.Run = model.Command{Executable: "/bin/bash", Args: []string{ScriptCheckoutPrefix + path.Join(c.WorkDir, script.Run)}}
+		p.Run = run
 		p.Artifacts = []model.ArtifactRule{{Path: ScriptOutputDir, Required: true}}
-		if macApp {
-			// The simulator build a prebuild makes is no part of a macOS app.
-			if prebuilds(script) {
-				return model.Profile{}, fmt.Errorf("%w: a mac_app template serves only a script shard with prebuild false", ErrUnsupported)
-			}
-			p.Artifacts = []model.ArtifactRule{{Path: MacAppArtifact, Required: true}}
+	case model.MacApp:
+		if snapshot.Simulator != nil || snapshot.Release == nil || ValidateRelease(*snapshot.Release, false) != nil {
+			return model.Profile{}, fmt.Errorf("%w: mac_app template snapshot pins a simulator or lacks a valid release", ErrInvalid)
 		}
+		script, run, err := scriptShard(c, snapshot.Shard)
+		if err != nil {
+			return model.Profile{}, err
+		}
+		// The simulator build a prebuild makes is no part of a macOS app.
+		if prebuilds(script) {
+			return model.Profile{}, fmt.Errorf("%w: a mac_app template serves only a script shard with prebuild false", ErrUnsupported)
+		}
+		p.Run = run
+		p.Artifacts = []model.ArtifactRule{{Path: MacAppArtifact, Required: true}}
 	default:
 		return model.Profile{}, fmt.Errorf("%w: template job kind", ErrUnsupported)
 	}
@@ -545,6 +544,23 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 		}
 	}
 	return p, nil
+}
+
+// scriptShard returns the named script shard of c and the command that runs
+// its script.
+func scriptShard(c model.RepoConfig, name string) (model.ScriptShard, model.Command, error) {
+	if !shardPattern.MatchString(name) {
+		return model.ScriptShard{}, model.Command{}, fmt.Errorf("%w: script template snapshot lacks its shard", ErrInvalid)
+	}
+	var shards map[string]model.ScriptShard
+	if c.Script != nil {
+		shards = c.Script.Shards
+	}
+	script := shards[name]
+	if script.Run == "" {
+		return script, model.Command{}, noShard("script", name, slices.Sorted(maps.Keys(shards)))
+	}
+	return script, model.Command{Executable: "/bin/bash", Args: []string{ScriptCheckoutPrefix + path.Join(c.WorkDir, script.Run)}}, nil
 }
 
 // Effective returns the recipe a job ran: the snapshot itself for a profile

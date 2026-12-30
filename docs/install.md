@@ -887,6 +887,17 @@ sudo -u _macserve_sign /Library/macserve/bin/macserve signer-import-cert --confi
 
 `--cert` takes a DER or PEM file, or `-` for standard input (the redirect is read by your shell, so the file need not be readable by `_macserve_sign`). `signer-import-cert` refuses unless the certificate's public key is the pending key of that team, its subject OU is the team ID, its common name starts `Apple Distribution:` or `iPhone Distribution:`, it was issued by Apple and it is currently valid. It then imports the certificate into the keychain, checks `security find-identity -v -p codesigning` lists the identity, and prints one JSON line `{"team_id":"RKVP5CD83D","identity_sha1":"<40 hex>"}`; put that pair in `identities` of `signer-policy.json`. If the keychain does not list the identity, the Apple WWDR intermediate certificate is missing from the Mac's trust.
 
+**Developer ID.** A macOS app distributed outside the App Store needs the team's Developer ID Application identity instead. Pass `--developer-id` to both commands, choose the certificate type Developer ID Application in the portal (only the Account Holder can create it), and put the printed pair in `developer_id_identities`. The key, its marker (`<team>.developer_id.json`) and its certificate are separate from the Apple Distribution ones: neither blocks the other, and each certificate is refused for the other kind's key.
+
+Apple also has to notarize the app. Create an App Store Connect API key for the team, note its key ID and issuer ID, and place the downloaded `.p8` file where only the signer account can read it:
+
+```sh
+sudo install -d -o _macserve_sign -g _macserve_sign -m 0700 /Library/macserve/var/signer/notary
+sudo install -o _macserve_sign -g _macserve_sign -m 0600 AuthKey_ABCDE12345.p8 /Library/macserve/var/signer/notary/RKVP5CD83D.p8
+```
+
+Then delete the downloaded copy and name the file in `notary_keys` of `signer-policy.json`. The signer does not start if a listed key file is missing, belongs to another account or is readable by one.
+
 What stays where. The private key is generated inside the `signer-keygen` process and written once to a `0600` file in a fresh `0700` directory under `/Library/macserve/var/signer` so that `security import` can read it; it is overwritten and removed before the command returns, on every error path too, and a directory a killed run left behind is removed by the next run. It is never in argv (the keychain secret for `set-key-partition-list` goes to `security -i` on stdin), never printed, and after the import cannot be exported from the keychain. Only the CSR leaves the Mac. A marker `/Library/macserve/var/signer/pending-keys/<team>.json` (team, public key SHA-256, creation time, later the identity SHA-1) holds no secret and lets `signer-import-cert` match the certificate to the key.
 
 Both commands are safe to repeat. `signer-import-cert` on an identity already in the keychain imports nothing and prints the same JSON. `signer-keygen` refuses when the team already has a pending key marker or a valid identity in the keychain (including one imported from a `.p12`). `--replace` is the explicit override: it makes a new key and a new marker, so only the new key's certificate can then be imported, but it deletes nothing. A previous identity stays in the keychain and keeps signing until `signer-policy.json` names the new one; remove it by hand (`security delete-identity -Z <sha1> <keychain>`) once unused. A previous key whose certificate was never imported stays in the keychain, non-extractable and unused.
@@ -920,9 +931,22 @@ sudo -u _macserve_sign /usr/bin/security find-identity -v -p codesigning /Librar
 
 `identities` maps each Apple team ID to the SHA-1 of that team's identity; every `apps.*.team_id` must have an entry, and no two teams may share a certificate. The signer signs an archive with the identity of its apps' team. Place each App Store provisioning profile under `/Library/macserve/signer-profiles/` as a root `0644` file. The profile must be DER-encoded; the signer refuses a BER-encoded one (some older profiles) and says so: generate it again in the Apple developer portal. An archive whose bundle ID is not in `apps`, whose bundles (app and extensions) span more than one team, whose profile does not include its team's certificate, or whose profile lacks a required entitlement is refused. The signer receipt records the `identity_sha1` and `team_id` actually used.
 
+A policy that also signs a macOS app adds these three objects beside `identities` and `apps`:
+
+```json
+{"developer_id_identities": {"RKVP5CD83D": "<40 hex>"},
+ "mac_apps": {"com.example.desk": {"repository": "example-org/desk", "team_id": "RKVP5CD83D"}},
+ "notary_keys": {"RKVP5CD83D": {"key_path": "/Library/macserve/var/signer/notary/RKVP5CD83D.p8",
+                                "key_id": "ABCDE12345", "issuer_id": "<issuer UUID>"}}}
+```
+
+`macserve qualify rebind-release-app` adds iOS apps only; adding a macOS app needs a fresh qualification.
+
 ### Requesting a signature
 
 Grant `release:sign` to the principal (in `principals[].scopes` of `controller.json`). For a succeeded `ios_archive` job, a caller holding `release:sign` that is the job's own principal or also holds `service:admin` calls `POST /v1/jobs/<id>/sign` (no body): `202` while signing (also when signing was already started), `200` once signed; a failed signing is retried by calling it again. Without `release:sign` the call is `403`; a job that has not finished is `409 result_not_ready`; a job whose archive or signing manifest has expired or been evicted from the artifact pool is `410 expired` (rerun the archive job; a signing in progress keeps its inputs from eviction); a controller without a `signer` section answers `422`. The job's `state` never changes; the job view and `GET /v1/jobs/<id>/signing` carry `signing: {status: signing|signed|sign_failed, reason?, started_at, updated_at, artifacts?}`, where a signed job's `App.ipa` and `signer-receipt.json` are listed with their `/v1/jobs/<id>/artifacts/<sha256>` download links. `GET /v1/capabilities` publishes the signer receipt key as `signer: {key_id, public_key}`.
+
+A succeeded `mac_app` job is signed by the same call with `release:sign-mac` instead; neither scope includes the other. Its signed artifacts are `App-signed.zip`, `App.dmg` and `signer-receipt.json`, both files signed with the Developer ID identity and notarized by Apple. macserve does not publish them.
 
 The agent uploads the signed `App.ipa` to App Store Connect itself with `macserve testflight-upload`, verifying the signer receipt against that key first; see [TestFlight](testflight.md).
 

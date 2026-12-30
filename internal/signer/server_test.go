@@ -23,6 +23,11 @@ func (r *recordingEngine) Sign(ctx context.Context, req Request) (*Signed, error
 	return r.inner.Sign(ctx, req)
 }
 
+func (r *recordingEngine) SignMacApp(ctx context.Context, req Request) (*SignedMacApp, error) {
+	r.calls.Add(1)
+	return r.inner.SignMacApp(ctx, req)
+}
+
 func serve(t *testing.T, controllerUID uint32, engine signingEngine) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "sg")
@@ -72,6 +77,40 @@ func TestSocketServesControllerPeer(t *testing.T) {
 	var refused *RefusalError
 	if !errors.As(err, &refused) || refused.Reason == "" {
 		t.Fatalf("refusal = %v", err)
+	}
+}
+
+// Both files of a macOS signing arrive verified, and the two request kinds
+// do not reach each other's signing.
+func TestSocketServesMacApp(t *testing.T) {
+	w := newMacWorld(t, macAppEntries())
+	engine := &recordingEngine{inner: w.engineWithMac()}
+	socket := serve(t, uint32(os.Getuid()), engine)
+	client := &Client{Socket: socket, SignerUID: uint32(os.Getuid()), Timeout: time.Minute}
+	var zip, image bytes.Buffer
+	result, err := client.SignMacApp(t.Context(), w.request(), &zip, &image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if engine.calls.Load() != 1 || digestHex(zip.Bytes()) != result.Zip.SHA256 || digestHex(image.Bytes()) != result.Image.SHA256 || len(result.Receipt) == 0 {
+		t.Fatalf("result %+v, %d and %d bytes", result, zip.Len(), image.Len())
+	}
+	var refused *RefusalError
+	if _, err := client.Sign(t.Context(), w.request(), &zip); !errors.As(err, &refused) {
+		t.Fatalf("mac_app job signed as an ipa: %v", err)
+	}
+	if _, err := client.SignMacApp(t.Context(), w.world.request(), &zip, &image); !errors.As(err, &refused) {
+		t.Fatalf("ios_archive job signed as a macOS app: %v", err)
+	}
+}
+
+// A received file must have exactly the announced size and SHA-256.
+func TestReceiveFileOfMacApp(t *testing.T) {
+	want := DigestRef{Name: MacZipArtifact, SHA256: digestHex([]byte("signed")), SizeBytes: 6}
+	for body, ok := range map[string]bool{"signed": true, "signed and the next file": true, "forged": false, "sign": false} {
+		if err := receiveFile(bytes.NewBufferString(body), &bytes.Buffer{}, want); (err == nil) != ok {
+			t.Errorf("%q: %v", body, err)
+		}
 	}
 }
 

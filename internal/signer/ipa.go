@@ -151,16 +151,16 @@ func extractIPA(ctx context.Context, ipa *os.File, size int64, dest *os.Root) (s
 func extractZipFile(f *zip.File, dest *os.Root, name string, mode fs.FileMode, buffer []byte) error {
 	in, err := f.Open()
 	if err != nil {
-		return refusal("signed ipa entry %s: %v", strconv.Quote(name), err)
+		return refusal("zip entry %s: %v", strconv.Quote(name), err)
 	}
 	defer in.Close()
 	out, err := dest.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollow, 0o600)
 	if err != nil {
-		return refusal("signed ipa entry %s: %v", strconv.Quote(name), err)
+		return refusal("zip entry %s: %v", strconv.Quote(name), err)
 	}
 	written, copyErr := io.CopyBuffer(out, io.LimitReader(in, int64(f.UncompressedSize64)+1), buffer)
 	if copyErr == nil && uint64(written) != f.UncompressedSize64 {
-		copyErr = refusal("signed ipa entry %s size", strconv.Quote(name))
+		copyErr = refusal("zip entry %s size", strconv.Quote(name))
 	}
 	if copyErr == nil {
 		copyErr = out.Chmod(mode)

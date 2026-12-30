@@ -40,7 +40,7 @@ func (s *Store) ReplacePrincipals(ctx context.Context, principals []controllerco
 		p.Scopes = append([]string{}, p.Scopes...)
 		for _, scope := range p.Scopes {
 			switch scope {
-			case "jobs:submit", "jobs:read", "jobs:cancel", "service:admin", "release:archive", "release:sign":
+			case "jobs:submit", "jobs:read", "jobs:cancel", "service:admin", "release:archive", "release:sign", "release:sign-mac":
 			default:
 				return ErrInvalid
 			}

@@ -58,6 +58,16 @@ func ValidateRelease(p Payload) error {
 	return ValidateSuccess(p, expectedFor(p))
 }
 
+// ValidateMacRelease is ValidateRelease for a succeeded mac_app job, whose
+// receipt names the SHA-256 of the unsigned app ZIP instead of a signing
+// manifest.
+func ValidateMacRelease(p Payload) error {
+	if p.Request.Kind != model.MacApp || p.Release == nil || p.ReleaseProvenance == nil {
+		return fmt.Errorf("%w: not a mac_app release receipt", ErrInvalid)
+	}
+	return ValidateSuccess(p, expectedFor(p))
+}
+
 // validSupersession checks a provenance whose commit was replaced as the
 // default-branch head before sealing: it names another commit as the new
 // head and a time within model.ReleaseHeadGrace before the check. A commit

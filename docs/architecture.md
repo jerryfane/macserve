@@ -421,6 +421,13 @@ the identity, the socket or the inbox. The signer verifies the controller's job 
 applies only the root-owned admin policy (`signer-policy.json`: identity per team, allowed bundle IDs, team, profiles and
 required entitlements; an archive spanning teams is refused) and signs its result with its own receipt key, which the controller pins.
 
+For a macOS app outside the App Store the signer also holds one Developer ID Application identity per team and an App
+Store Connect key for notarization, both readable only by its account. The policy's `mac_apps` ties each bundle ID to
+one repository and team. The signer unpacks the job's `App.zip` under strict rules, runs only its own fixed steps and
+never a script of the repository, and refuses an app of another version than the release or with any entitlement. This
+is the only signer step that needs the internet: Apple's timestamp and notary services. The job receipt proves that the
+app was built from the default branch; it does not prove that the change was reviewed.
+
 **New qualification category `signer_denial`.** When the deployment has a signer (`SIGNER_*` in `deploy.env`,
 an installed `config/signer.json`, or a controller `signer` section) the challenge sets `signer`, and the job probe
 (`_qualify-job-probe`, run as the job account by the root launcher) adds `signer_denial` rows proving the job

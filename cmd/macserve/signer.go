@@ -55,7 +55,7 @@ func runSigner(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	engine, err := signer.NewEngine(signer.Options{
-		Config: config, Policy: policy, Tools: signer.ExecTools{Home: config.StateDir},
+		Config: config, Policy: policy, Tools: signer.ExecTools{Home: config.StateDir}, Mac: signer.ExecTools{Home: config.StateDir},
 		PrivateKey: key, ReceiptKeys: receiptKeys, KeychainSecret: secret,
 		CheckProfileFile: hostguard.RootConfig,
 	})
@@ -155,8 +155,10 @@ func signerKeyCommand(name, usage string, args []string, stdout, stderr io.Write
 // and prints its PEM certificate request on standard output.
 func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
 	var opts signer.KeygenOptions
-	config, done, status := signerKeyCommand("signer-keygen", "--team TEAMID [--replace] [--common-name NAME] [--email ADDRESS] [--organization NAME]", args, stdout, stderr, func(flags *flag.FlagSet) {
+	var developerID bool
+	config, done, status := signerKeyCommand("signer-keygen", "--team TEAMID [--developer-id] [--replace] [--common-name NAME] [--email ADDRESS] [--organization NAME]", args, stdout, stderr, func(flags *flag.FlagSet) {
 		flags.StringVar(&opts.Team, "team", "", "10-character Apple team ID")
+		flags.BoolVar(&developerID, "developer-id", false, "make a Developer ID Application key for macOS apps instead of an Apple Distribution key")
 		flags.BoolVar(&opts.Replace, "replace", false, "make a new key although the team has a pending key or identity")
 		flags.StringVar(&opts.CommonName, "common-name", "", "CSR common name (default \"macserve signer <team>\")")
 		flags.StringVar(&opts.Email, "email", "", "CSR email address")
@@ -167,6 +169,7 @@ func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	opts.Kind = certificateKind(developerID)
 	csr, err := signer.GenerateKey(ctx, config, signer.ExecTools{Home: config.StateDir}, opts, time.Now())
 	if err != nil {
 		fmt.Fprintf(stderr, "macserve signer-keygen: %v\n", err)
@@ -183,8 +186,10 @@ func runSignerKeygen(args []string, stdout, stderr io.Writer) int {
 // the team's pending key and prints the identity for signer-policy.json.
 func runSignerImportCert(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var team, certPath string
-	config, done, status := signerKeyCommand("signer-import-cert", "--team TEAMID --cert FILE|-", args, stdout, stderr, func(flags *flag.FlagSet) {
+	var developerID bool
+	config, done, status := signerKeyCommand("signer-import-cert", "--team TEAMID [--developer-id] --cert FILE|-", args, stdout, stderr, func(flags *flag.FlagSet) {
 		flags.StringVar(&team, "team", "", "10-character Apple team ID")
+		flags.BoolVar(&developerID, "developer-id", false, "import the certificate for the team's Developer ID Application key")
 		flags.StringVar(&certPath, "cert", "", "Apple .cer file, DER or PEM; - reads standard input")
 	})
 	if done {
@@ -213,7 +218,7 @@ func runSignerImportCert(args []string, stdin io.Reader, stdout, stderr io.Write
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	result, err := signer.ImportCertificate(ctx, config, signer.ExecTools{Home: config.StateDir}, team, raw, time.Now())
+	result, err := signer.ImportCertificate(ctx, config, signer.ExecTools{Home: config.StateDir}, team, certificateKind(developerID), raw, time.Now())
 	if err != nil {
 		return fail(err)
 	}
@@ -223,6 +228,13 @@ func runSignerImportCert(args []string, stdin io.Reader, stdout, stderr io.Write
 	}
 	fmt.Fprintln(stdout, string(line))
 	return 0
+}
+
+func certificateKind(developerID bool) signer.CertificateKind {
+	if developerID {
+		return signer.DeveloperID
+	}
+	return signer.Distribution
 }
 
 func signerIdentity(c signer.Config) hostguard.SignerIdentity {

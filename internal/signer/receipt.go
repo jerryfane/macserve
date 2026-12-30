@@ -69,8 +69,11 @@ type SignerReference struct {
 	KeyID string `json:"key_id"`
 }
 
-// sealReceipt signs payload into a canonical receipt.Envelope.
-func sealReceipt(payload ReceiptPayload, key ed25519.PrivateKey) ([]byte, error) {
+var errInvalidReceipt = errors.New("invalid signer receipt")
+
+// sealReceipt signs payload with the key named keyID into a canonical
+// receipt.Envelope.
+func sealReceipt(payload any, keyID string, key ed25519.PrivateKey) ([]byte, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -79,7 +82,7 @@ func sealReceipt(payload ReceiptPayload, key ed25519.PrivateKey) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	envelope := receipt.Envelope{Payload: canonical, Signature: receipt.Signature{Algorithm: "Ed25519", KeyID: payload.Signer.KeyID, Encoding: "base64", Value: base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical))}}
+	envelope := receipt.Envelope{Payload: canonical, Signature: receipt.Signature{Algorithm: "Ed25519", KeyID: keyID, Encoding: "base64", Value: base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical))}}
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
 		return nil, err
@@ -94,46 +97,55 @@ func sealReceipt(payload ReceiptPayload, key ed25519.PrivateKey) ([]byte, error)
 	return out, nil
 }
 
+// openReceipt authenticates a canonical signer receipt with the pinned
+// signer keys, decodes its payload strictly and returns the key's ID.
+func openReceipt(raw []byte, keys map[string]ed25519.PublicKey, payload any) (string, error) {
+	if len(raw) == 0 || len(raw) > MaxReceiptBytes {
+		return "", errInvalidReceipt
+	}
+	canonical, err := receipt.Canonical(raw)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return "", errInvalidReceipt
+	}
+	var envelope receipt.Envelope
+	if err := decodeStrict(raw, &envelope); err != nil {
+		return "", errInvalidReceipt
+	}
+	sig := envelope.Signature
+	key, ok := keys[sig.KeyID]
+	if !ok || len(key) != ed25519.PublicKeySize || sig.Algorithm != "Ed25519" || sig.Encoding != "base64" {
+		return "", errInvalidReceipt
+	}
+	signature, err := base64.StdEncoding.Strict().DecodeString(sig.Value)
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		return "", errInvalidReceipt
+	}
+	signed, err := receipt.Canonical(envelope.Payload)
+	if err != nil || !ed25519.Verify(key, signed, signature) {
+		return "", errInvalidReceipt
+	}
+	if err := decodeStrict(signed, payload); err != nil {
+		return "", errInvalidReceipt
+	}
+	return sig.KeyID, nil
+}
+
 // VerifyReceipt authenticates a canonical signer receipt with the pinned
 // signer keys and returns its payload. It does not check the payload
 // against any job; callers compare the fields they rely on.
 func VerifyReceipt(raw []byte, keys map[string]ed25519.PublicKey) (ReceiptPayload, error) {
 	var p ReceiptPayload
-	invalid := errors.New("invalid signer receipt")
-	if len(raw) == 0 || len(raw) > MaxReceiptBytes {
-		return p, invalid
+	keyID, err := openReceipt(raw, keys, &p)
+	if err != nil {
+		return ReceiptPayload{}, err
 	}
-	canonical, err := receipt.Canonical(raw)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return p, invalid
-	}
-	var envelope receipt.Envelope
-	if err := decodeStrict(raw, &envelope); err != nil {
-		return p, invalid
-	}
-	sig := envelope.Signature
-	key, ok := keys[sig.KeyID]
-	if !ok || len(key) != ed25519.PublicKeySize || sig.Algorithm != "Ed25519" || sig.Encoding != "base64" {
-		return p, invalid
-	}
-	signature, err := base64.StdEncoding.Strict().DecodeString(sig.Value)
-	if err != nil || len(signature) != ed25519.SignatureSize {
-		return p, invalid
-	}
-	payload, err := receipt.Canonical(envelope.Payload)
-	if err != nil || !ed25519.Verify(key, payload, signature) {
-		return p, invalid
-	}
-	if err := decodeStrict(payload, &p); err != nil {
-		return ReceiptPayload{}, invalid
-	}
-	if p.Schema != ReceiptSchema || p.Signer.KeyID != sig.KeyID || !sha64(p.IPA.SHA256) || p.IPA.SizeBytes <= 0 || p.IPA.Name != IPAArtifact || !sha64(p.Archive.SHA256) || !sha64(p.SigningManifestSHA256) || !sha64(p.JobReceiptSHA256) || len(p.Bundles) == 0 || !slices.IsSortedFunc(p.Bundles, func(a, b SignedBundle) int {
+	if p.Schema != ReceiptSchema || p.Signer.KeyID != keyID || !sha64(p.IPA.SHA256) || p.IPA.SizeBytes <= 0 || p.IPA.Name != IPAArtifact || !sha64(p.Archive.SHA256) || !sha64(p.SigningManifestSHA256) || !sha64(p.JobReceiptSHA256) || len(p.Bundles) == 0 || !slices.IsSortedFunc(p.Bundles, func(a, b SignedBundle) int {
 		if a.Path < b.Path {
 			return -1
 		}
 		return 1
 	}) {
-		return ReceiptPayload{}, invalid
+		return ReceiptPayload{}, errInvalidReceipt
 	}
 	return p, nil
 }

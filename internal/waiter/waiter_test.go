@@ -500,8 +500,14 @@ func TestWaiterRejectsInvalidMachineIdentityBeforeAPIMutation(t *testing.T) {
 // A pull request never runs an ios_archive job, so the waiter refuses one
 // before posting anything.
 func TestWaiterRefusesArchiveKindBeforeAPIMutation(t *testing.T) {
+	for _, kind := range []model.Kind{model.IOSArchive, model.MacApp} {
+		t.Run(string(kind), func(t *testing.T) { waiterRefusesRelease(t, kind) })
+	}
+}
+
+func waiterRefusesRelease(t *testing.T, kind model.Kind) {
 	f := newWire(t)
-	f.options.Expected.Kind = model.IOSArchive
+	f.options.Expected.Kind = kind
 	f.options.Expected.Simulator = nil
 	if _, err := waiter.Run(context.Background(), f.options); err == nil || !strings.Contains(err.Error(), "private API") {
 		t.Fatalf("archive waiter = %v", err)

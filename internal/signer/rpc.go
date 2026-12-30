@@ -41,16 +41,21 @@ type Request struct {
 	Receipt      []byte `json:"receipt"`
 	ArchivePath  string `json:"archive_path"`
 	ManifestPath string `json:"manifest_path"`
+	// MacApp asks for a Developer ID signing: ArchivePath is a mac_app job's
+	// App.zip and ManifestPath is empty.
+	MacApp bool `json:"mac_app,omitempty"`
 }
 
-// response is the signer's JSON header line. On success IPASize bytes of the
-// signed ipa follow the line on the same connection.
+// response is the signer's JSON header line. On success the signed ipa's
+// IPASize bytes, or those of a macOS app's Files in order, follow the line
+// on the same connection.
 type response struct {
-	OK        bool   `json:"ok"`
-	Error     string `json:"error,omitempty"`
-	Receipt   []byte `json:"receipt,omitempty"`
-	IPASHA256 string `json:"ipa_sha256,omitempty"`
-	IPASize   int64  `json:"ipa_size,omitempty"`
+	OK        bool        `json:"ok"`
+	Error     string      `json:"error,omitempty"`
+	Receipt   []byte      `json:"receipt,omitempty"`
+	IPASHA256 string      `json:"ipa_sha256,omitempty"`
+	IPASize   int64       `json:"ipa_size,omitempty"`
+	Files     []DigestRef `json:"files,omitempty"`
 }
 
 // Result is a successful signing: the signer receipt envelope bytes and the
@@ -80,6 +85,71 @@ type Client struct {
 // Sign sends req and streams the signed ipa to ipa, verifying its size and
 // SHA-256 against the signer's header before returning.
 func (c *Client) Sign(ctx context.Context, req Request, ipa io.Writer) (Result, error) {
+	var result Result
+	err := c.call(ctx, req, func(resp response, body io.Reader) error {
+		if resp.IPASize <= 0 || resp.IPASize > MaxIPABytes || !sha64(resp.IPASHA256) {
+			return errors.New("signer response lacks an ipa identity")
+		}
+		result = Result{Receipt: resp.Receipt, IPASHA256: resp.IPASHA256, IPASize: resp.IPASize}
+		return receiveFile(body, ipa, DigestRef{Name: IPAArtifact, SHA256: resp.IPASHA256, SizeBytes: resp.IPASize})
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+// MacResult is a successful macOS signing: the signer receipt envelope bytes
+// and the identity of the two files streamed to the caller's writers.
+type MacResult struct {
+	Receipt    []byte
+	Zip, Image DigestRef
+}
+
+// SignMacApp sends req as a Developer ID signing and streams the signed ZIP
+// and disk image, verifying both like Sign.
+func (c *Client) SignMacApp(ctx context.Context, req Request, zip, image io.Writer) (MacResult, error) {
+	req.MacApp = true
+	var result MacResult
+	err := c.call(ctx, req, func(resp response, body io.Reader) error {
+		if len(resp.Files) != 2 || resp.Files[0].Name != MacZipArtifact || resp.Files[1].Name != MacImageArtifact {
+			return errors.New("signer response lacks the signed zip and disk image")
+		}
+		result = MacResult{Receipt: resp.Receipt, Zip: resp.Files[0], Image: resp.Files[1]}
+		for i, out := range []io.Writer{zip, image} {
+			file := resp.Files[i]
+			if file.SizeBytes <= 0 || file.SizeBytes > MaxIPABytes || !sha64(file.SHA256) {
+				return fmt.Errorf("signer response: identity of %s", file.Name)
+			}
+			if err := receiveFile(body, out, file); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return MacResult{}, err
+	}
+	return result, nil
+}
+
+// receiveFile copies the next file of a response to out and requires its
+// announced size and SHA-256.
+func receiveFile(body io.Reader, out io.Writer, want DigestRef) error {
+	hash := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(body, want.SizeBytes))
+	if err != nil {
+		return err
+	}
+	if copied != want.SizeBytes || hex.EncodeToString(hash.Sum(nil)) != want.SHA256 {
+		return fmt.Errorf("signed %s does not match the signer's size and digest", want.Name)
+	}
+	return nil
+}
+
+// call sends req and hands a successful response, with the bytes after its
+// header, to receive.
+func (c *Client) call(ctx context.Context, req Request, receive func(response, io.Reader) error) error {
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
@@ -89,58 +159,50 @@ func (c *Client) Sign(ctx context.Context, req Request, ipa io.Writer) (Result, 
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", c.Socket)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stop()
 	uid, err := peercred.UID(conn)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	if uid != c.SignerUID {
-		return Result{}, fmt.Errorf("signer socket peer UID %d is not the signer", uid)
+		return fmt.Errorf("signer socket peer UID %d is not the signer", uid)
 	}
 	line, err := json.Marshal(req)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	if len(line) >= maxRequestBytes {
-		return Result{}, errors.New("signing request too large")
+		return errors.New("signing request too large")
 	}
 	if _, err := conn.Write(append(line, '\n')); err != nil {
-		return Result{}, err
+		return err
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
 	header, err := readLine(reader, maxResponseBytes)
 	if err != nil {
 		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
+			return ctx.Err()
 		}
-		return Result{}, fmt.Errorf("signer response: %w", err)
+		return fmt.Errorf("signer response: %w", err)
 	}
 	var resp response
 	if err := strictJSON(header, &resp); err != nil {
-		return Result{}, fmt.Errorf("signer response: %w", err)
+		return fmt.Errorf("signer response: %w", err)
 	}
 	if !resp.OK {
 		if resp.Error == "" {
 			resp.Error = "unspecified"
 		}
-		return Result{}, &RefusalError{Reason: resp.Error}
+		return &RefusalError{Reason: resp.Error}
 	}
-	if len(resp.Receipt) == 0 || resp.IPASize <= 0 || resp.IPASize > MaxIPABytes || !sha64(resp.IPASHA256) {
-		return Result{}, errors.New("signer response lacks a receipt or ipa identity")
+	if len(resp.Receipt) == 0 {
+		return errors.New("signer response lacks a receipt")
 	}
-	hash := sha256.New()
-	copied, err := io.Copy(io.MultiWriter(ipa, hash), io.LimitReader(reader, resp.IPASize))
-	if err != nil {
-		return Result{}, err
-	}
-	if copied != resp.IPASize || hex.EncodeToString(hash.Sum(nil)) != resp.IPASHA256 {
-		return Result{}, errors.New("signed ipa does not match the signer's size and digest")
-	}
-	return Result{Receipt: resp.Receipt, IPASHA256: resp.IPASHA256, IPASize: resp.IPASize}, nil
+	return receive(resp, reader)
 }
 
 // readLine reads one newline-terminated line of at most max bytes.

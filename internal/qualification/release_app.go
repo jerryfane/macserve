@@ -18,6 +18,7 @@ import (
 	"github.com/jerryfane/macserve/internal/deploy"
 	"github.com/jerryfane/macserve/internal/keyholder"
 	"github.com/jerryfane/macserve/internal/maintenance"
+	"github.com/jerryfane/macserve/internal/model"
 	"github.com/jerryfane/macserve/internal/profiles"
 	"github.com/jerryfane/macserve/internal/signer"
 )
@@ -494,8 +495,8 @@ func approvedTemplate(entry keyholder.ReleaseEntry, repository, owner string, re
 			continue
 		}
 		switch {
-		case !t.Kind.Releases():
-			return fmt.Errorf("release-scope.json: %s does not build releases", entry.ProfileID)
+		case t.Kind != model.IOSArchive:
+			return fmt.Errorf("release-scope.json: %s does not build iOS archives", entry.ProfileID)
 		case entry.ProfileVersion != t.Version || entry.Xcode != t.Xcode || (entry.Flutter == nil) != (t.Flutter == nil) || t.Flutter != nil && *entry.Flutter != *t.Flutter:
 			return fmt.Errorf("release-scope.json: the version or toolchain of %s differs from the approved template", repository)
 		case !slices.Contains(t.Owners, owner):

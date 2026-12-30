@@ -39,14 +39,33 @@ const (
 	MaxCertificateLen = 1 << 20
 )
 
-var oidEmailAddress = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 1}
+var (
+	oidEmailAddress = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 1}
+	// oidDeveloperID marks a Developer ID Application leaf certificate.
+	oidDeveloperID = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 1, 13}
+)
+
+// CertificateKind is what a team's key signs. A team may have one key of
+// each kind, with separate markers and identities.
+type CertificateKind string
+
+const (
+	// Distribution is the Apple Distribution identity for App Store ipas.
+	Distribution CertificateKind = ""
+	// DeveloperID is the Developer ID Application identity for macOS apps
+	// distributed outside the App Store.
+	DeveloperID CertificateKind = "developer_id"
+
+	developerIDPrefix = "Developer ID Application:"
+)
 
 // PendingKey is the marker, kept in the signer state directory, of the key
 // signer-keygen made for a team. It holds no secret: the fingerprint of the
 // public key lets signer-import-cert accept only the certificate Apple
 // issued for that key.
 type PendingKey struct {
-	TeamID string `json:"team_id"`
+	TeamID string          `json:"team_id"`
+	Kind   CertificateKind `json:"kind,omitempty"`
 	// PublicKeySHA256 is the hex SHA-256 of the key's PKIX public key DER.
 	PublicKeySHA256 string    `json:"public_key_sha256"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -60,6 +79,7 @@ type PendingKey struct {
 type KeygenOptions struct {
 	// Team is the 10-character Apple team ID the key is for.
 	Team string
+	Kind CertificateKind
 	// CommonName defaults to "macserve signer <Team>".
 	CommonName   string
 	Email        string
@@ -100,8 +120,12 @@ func publicKeyFingerprint(public crypto.PublicKey) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func pendingPath(c Config, team string) string {
-	return filepath.Join(c.StateDir, pendingDirName, team+".json")
+func pendingPath(c Config, team string, kind CertificateKind) string {
+	name := team
+	if kind != Distribution {
+		name += "." + string(kind)
+	}
+	return filepath.Join(c.StateDir, pendingDirName, name+".json")
 }
 
 // preparePending creates the marker directory if absent, requires it to be
@@ -154,9 +178,9 @@ func lockFile(path, held string) (*os.File, error) {
 	return lock, nil
 }
 
-// readPending returns the team's marker, or nil when there is none.
-func readPending(c Config, team string) (*PendingKey, error) {
-	path := pendingPath(c, team)
+// readPending returns the team's marker of kind, or nil when there is none.
+func readPending(c Config, team string, kind CertificateKind) (*PendingKey, error) {
+	path := pendingPath(c, team, kind)
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -171,8 +195,8 @@ func readPending(c Config, team string) (*PendingKey, error) {
 	if err := decodeStrict(raw, &marker); err != nil {
 		return nil, fmt.Errorf("pending key marker %s: %w", path, err)
 	}
-	if marker.TeamID != team {
-		return nil, fmt.Errorf("pending key marker %s is for team %s", path, marker.TeamID)
+	if marker.TeamID != team || marker.Kind != kind {
+		return nil, fmt.Errorf("pending key marker %s is for team %s, kind %q", path, marker.TeamID, marker.Kind)
 	}
 	return &marker, nil
 }
@@ -183,7 +207,7 @@ func writePending(c Config, marker PendingKey) error {
 	if err != nil {
 		return err
 	}
-	path := pendingPath(c, marker.TeamID)
+	path := pendingPath(c, marker.TeamID, marker.Kind)
 	temp := path + ".tmp"
 	if err := os.Remove(temp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -236,7 +260,8 @@ func wipeAndRemove(path string) error {
 // public key's fingerprint records the pending key for ImportCertificate.
 //
 // GenerateKey refuses when the team already has a marker or a valid
-// identity in the keychain. With opts.Replace it makes a new key and marker
+// identity of the same kind in the keychain; the other kind's are ignored.
+// With opts.Replace it makes a new key and marker
 // instead: the old marker is dropped, so only the new key's certificate
 // can be imported, while an old identity stays in the keychain and keeps
 // signing until the policy names the new one (delete it by hand with
@@ -266,7 +291,7 @@ func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptio
 		return nil, fmt.Errorf("unlock signer keychain: %w", err)
 	}
 	if !opts.Replace {
-		marker, err := readPending(c, opts.Team)
+		marker, err := readPending(c, opts.Team, opts.Kind)
 		if err != nil {
 			return nil, err
 		}
@@ -278,7 +303,7 @@ func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptio
 			return nil, fmt.Errorf("list signer identities: %w", err)
 		}
 		for _, identity := range identities {
-			if strings.Contains(identity.Name, "("+opts.Team+")") {
+			if strings.Contains(identity.Name, "("+opts.Team+")") && strings.HasPrefix(identity.Name, developerIDPrefix) == (opts.Kind == DeveloperID) {
 				return nil, fmt.Errorf("the signer keychain already has identity %s for team %s; use --replace to make a new key", identity.SHA1, opts.Team)
 			}
 		}
@@ -315,7 +340,7 @@ func GenerateKey(ctx context.Context, c Config, tools KeyTools, opts KeygenOptio
 	if err := tools.AllowCodesign(ctx, c.Keychain, secret); err != nil {
 		return nil, fmt.Errorf("allow codesign to use the signer keychain keys: %w", err)
 	}
-	if err := writePending(c, PendingKey{TeamID: opts.Team, PublicKeySHA256: fingerprint, CreatedAt: now.UTC().Truncate(time.Second)}); err != nil {
+	if err := writePending(c, PendingKey{TeamID: opts.Team, Kind: opts.Kind, PublicKeySHA256: fingerprint, CreatedAt: now.UTC().Truncate(time.Second)}); err != nil {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: request}), nil
@@ -366,7 +391,11 @@ func CheckCertificate(cert *x509.Certificate, marker PendingKey, team string, no
 		return fmt.Errorf("certificate team (subject OU) %q is not %s", cert.Subject.OrganizationalUnit, team)
 	}
 	cn := cert.Subject.CommonName
-	if !strings.HasPrefix(cn, "Apple Distribution:") && !strings.HasPrefix(cn, "iPhone Distribution:") {
+	if marker.Kind == DeveloperID {
+		if !strings.HasPrefix(cn, developerIDPrefix) || !slices.ContainsFunc(cert.Extensions, func(e pkix.Extension) bool { return e.Id.Equal(oidDeveloperID) }) {
+			return fmt.Errorf("certificate %q is not a Developer ID Application certificate", cn)
+		}
+	} else if !strings.HasPrefix(cn, "Apple Distribution:") && !strings.HasPrefix(cn, "iPhone Distribution:") {
 		return fmt.Errorf("certificate %q is not an Apple Distribution certificate", cn)
 	}
 	if !slices.Contains(cert.Issuer.Organization, "Apple Inc.") {
@@ -382,7 +411,7 @@ func CheckCertificate(cert *x509.Certificate, marker PendingKey, team string, no
 // signer keychain, after CheckCertificate against the team's pending key,
 // and returns the identity SHA-1 for signer-policy.json. It is safe to
 // repeat: an identity already in the keychain is not imported again.
-func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team string, raw []byte, now time.Time) (result ImportResult, err error) {
+func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team string, kind CertificateKind, raw []byte, now time.Time) (result ImportResult, err error) {
 	if !teamPattern.MatchString(team) {
 		return result, errors.New("team must be a 10-character Apple team ID")
 	}
@@ -395,7 +424,7 @@ func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team strin
 		return result, err
 	}
 	defer release()
-	marker, err := readPending(c, team)
+	marker, err := readPending(c, team, kind)
 	if err != nil {
 		return result, err
 	}
@@ -445,7 +474,11 @@ func ImportCertificate(ctx context.Context, c Config, tools KeyTools, team strin
 			return result, err
 		}
 		if !found {
-			return result, errors.Join(fmt.Errorf("the signer keychain does not list identity %s after the import: the certificate is not valid for code signing there (missing Apple WWDR intermediate certificate, or not issued for the pending key)", identity), importErr)
+			intermediate := "Apple WWDR"
+			if kind == DeveloperID {
+				intermediate = "Developer ID Certification Authority"
+			}
+			return result, errors.Join(fmt.Errorf("the signer keychain does not list identity %s after the import: the certificate is not valid for code signing there (missing %s intermediate certificate, or not issued for the pending key)", identity, intermediate), importErr)
 		}
 	}
 	imported := now.UTC().Truncate(time.Second)

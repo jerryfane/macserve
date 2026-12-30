@@ -169,7 +169,7 @@ func TestGenerateKeyKeepsKeyInKeychainOnly(t *testing.T) {
 		t.Fatal("the keychain did not get the CSR's key")
 	}
 	requireNoKeyResidue(t, c, tools)
-	marker, err := readPending(c, secondTeam)
+	marker, err := readPending(c, secondTeam, Distribution)
 	if err != nil || marker == nil {
 		t.Fatalf("marker %v %v", marker, err)
 	}
@@ -177,7 +177,7 @@ func TestGenerateKeyKeepsKeyInKeychainOnly(t *testing.T) {
 	if marker.PublicKeySHA256 != fingerprint || !marker.CreatedAt.Equal(now) || marker.IdentitySHA1 != "" {
 		t.Fatalf("marker %+v", marker)
 	}
-	info, err := os.Stat(pendingPath(c, secondTeam))
+	info, err := os.Stat(pendingPath(c, secondTeam, Distribution))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("marker mode %v %v", info, err)
 	}
@@ -217,7 +217,7 @@ func TestGenerateKeyRefusesExistingUnlessReplaced(t *testing.T) {
 	if string(first) == string(second) {
 		t.Fatal("replace reused the key")
 	}
-	marker, _ := readPending(c, secondTeam)
+	marker, _ := readPending(c, secondTeam, Distribution)
 	fingerprint, _ := publicKeyFingerprint(parseCSR(t, second).PublicKey)
 	if marker.PublicKeySHA256 != fingerprint {
 		t.Fatal("marker still names the replaced key")
@@ -254,7 +254,7 @@ func TestGenerateKeyFailureLeavesNothing(t *testing.T) {
 				t.Fatalf("out %q err %v", out, err)
 			}
 			requireNoKeyResidue(t, c, tools)
-			if marker, _ := readPending(c, secondTeam); marker != nil {
+			if marker, _ := readPending(c, secondTeam, Distribution); marker != nil {
 				t.Fatal("marker written for a failed key")
 			}
 			// The team can still make a key afterwards without --replace.
@@ -396,21 +396,21 @@ func TestImportCertificateRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c, tools, public := pendingWorld(t)
-			_, err := ImportCertificate(t.Context(), c, tools, tc.team, tc.build(public), fixtureNow)
+			_, err := ImportCertificate(t.Context(), c, tools, tc.team, Distribution, tc.build(public), fixtureNow)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %v; want %q", err, tc.want)
 			}
 			if tools.imports != 0 || len(tools.identities) != 0 {
 				t.Fatal("a refused certificate reached the keychain")
 			}
-			if marker, _ := readPending(c, secondTeam); marker == nil || marker.IdentitySHA1 != "" {
+			if marker, _ := readPending(c, secondTeam, Distribution); marker == nil || marker.IdentitySHA1 != "" {
 				t.Fatalf("marker changed: %+v", marker)
 			}
 		})
 	}
 	for name, raw := range map[string][]byte{"garbage": []byte("not a certificate"), "empty": nil} {
 		c, tools, _ := pendingWorld(t)
-		if _, err := ImportCertificate(t.Context(), c, tools, secondTeam, raw, fixtureNow); err == nil {
+		if _, err := ImportCertificate(t.Context(), c, tools, secondTeam, Distribution, raw, fixtureNow); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
 	}
@@ -423,7 +423,7 @@ func TestImportCertificateImportsAndIsRepeatable(t *testing.T) {
 			c, tools, public := pendingWorld(t)
 			der := apple.issue(t, certSpec{public: public, team: secondTeam})
 			want := certIdentity(der)
-			result, err := ImportCertificate(t.Context(), c, tools, secondTeam, encode(der), fixtureNow)
+			result, err := ImportCertificate(t.Context(), c, tools, secondTeam, Distribution, encode(der), fixtureNow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -434,12 +434,12 @@ func TestImportCertificateImportsAndIsRepeatable(t *testing.T) {
 				t.Fatalf("keychain identities %v", tools.identities)
 			}
 			requireNoKeyResidue(t, c, tools)
-			marker, _ := readPending(c, secondTeam)
+			marker, _ := readPending(c, secondTeam, Distribution)
 			if marker.IdentitySHA1 != want || marker.ImportedAt == nil {
 				t.Fatalf("marker %+v", marker)
 			}
 			// A repeat prints the same identity and imports nothing.
-			again, err := ImportCertificate(t.Context(), c, tools, secondTeam, encode(der), fixtureNow)
+			again, err := ImportCertificate(t.Context(), c, tools, secondTeam, Distribution, encode(der), fixtureNow)
 			if err != nil || again != result || tools.imports != 1 {
 				t.Fatalf("repeat %+v %v after %d imports", again, err, tools.imports)
 			}
@@ -456,10 +456,10 @@ func TestImportCertificateNeedsListedIdentity(t *testing.T) {
 	c, tools, public := pendingWorld(t)
 	tools.ignoreCert = true
 	der := apple.issue(t, certSpec{public: public, team: secondTeam})
-	if _, err := ImportCertificate(t.Context(), c, tools, secondTeam, der, fixtureNow); err == nil || !strings.Contains(err.Error(), "does not list identity") {
+	if _, err := ImportCertificate(t.Context(), c, tools, secondTeam, Distribution, der, fixtureNow); err == nil || !strings.Contains(err.Error(), "does not list identity") {
 		t.Fatalf("unlisted identity: %v", err)
 	}
-	if marker, _ := readPending(c, secondTeam); marker.IdentitySHA1 != "" {
+	if marker, _ := readPending(c, secondTeam, Distribution); marker.IdentitySHA1 != "" {
 		t.Fatal("marker records an identity the keychain does not list")
 	}
 	// A repeat after the keychain now lists it succeeds even if security
@@ -467,7 +467,7 @@ func TestImportCertificateNeedsListedIdentity(t *testing.T) {
 	tools.ignoreCert = false
 	tools.certImportErr = errors.New("already exists in the keychain")
 	tools.identities = []IdentityInfo{{SHA1: certIdentity(der), Name: "Apple Distribution: NOTED FZC (" + secondTeam + ")"}}
-	result, err := ImportCertificate(t.Context(), c, tools, secondTeam, der, fixtureNow)
+	result, err := ImportCertificate(t.Context(), c, tools, secondTeam, Distribution, der, fixtureNow)
 	if err != nil || result.IdentitySHA1 != certIdentity(der) {
 		t.Fatalf("repeat %+v %v", result, err)
 	}
