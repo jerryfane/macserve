@@ -451,7 +451,7 @@ func (s *Store) AdmitGitHub(ctx context.Context, input GitHubAdmission, now time
 	// independent controller handles. A crashed publisher's reservation expires.
 	if create || r.Blocked != "" || r.Skipped != "" {
 		var publishing bool
-		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", r.Key, now.UnixNano()).Scan(&publishing); err != nil {
+		if publishing, err = publishingTx(ctx, tx, r.Key, now); err != nil {
 			return GitHubRun{}, err
 		}
 		if publishing && kind == attemptAutomatic {
@@ -613,7 +613,7 @@ func (s *Store) AwaitGitHub(ctx context.Context, r GitHubRun, awaits string, pul
 			// Keep the check's update ordered after a live publication,
 			// as BlockGitHub and SkipGitHub do.
 			var publishing bool
-			if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", r.Key, now.UnixNano()).Scan(&publishing); err != nil {
+			if publishing, err = publishingTx(ctx, tx, r.Key, now); err != nil {
 				return err
 			}
 			if publishing {
@@ -786,6 +786,15 @@ func (s *Store) GitHubRequests(ctx context.Context, runKey, jobID string) ([]Git
 	return requests, rows.Err()
 }
 
+// publishingTx reports whether a publisher holds run key's outbox entry now. A
+// change to the run then waits, so its check's update stays ordered after the
+// live publication.
+func publishingTx(ctx context.Context, tx *sql.Tx, key string, now time.Time) (bool, error) {
+	var publishing bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", key, now.UnixNano()).Scan(&publishing)
+	return publishing, err
+}
+
 // WithdrawGitHub cancels the current job of run key if it is still queued and
 // leaves the run without a job, so its check waits and the next ensure
 // admission starts a first attempt. A job that left the queue is untouched.
@@ -809,9 +818,8 @@ func (s *Store) WithdrawGitHub(ctx context.Context, key, reason string, now time
 	if err != nil {
 		return err
 	}
-	// Keep the check's update ordered after a live publication, as BlockGitHub does.
-	var publishing bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", key, now.UnixNano()).Scan(&publishing); err != nil {
+	publishing, err := publishingTx(ctx, tx, key, now)
+	if err != nil {
 		return err
 	}
 	if publishing {
@@ -826,11 +834,7 @@ func (s *Store) WithdrawGitHub(ctx context.Context, key, reason string, now time
 	if err = githubDirty(ctx, tx, key); err != nil {
 		return err
 	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	s.published(job)
-	return nil
+	return tx.Commit()
 }
 
 // BlockGitHub records a non-success requirement without ever admitting code.
@@ -845,8 +849,8 @@ func (s *Store) BlockGitHub(ctx context.Context, r GitHubRun, reason string, now
 		return err
 	}
 	defer tx.Rollback()
-	var publishing bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", r.Key, now.UnixNano()).Scan(&publishing); err != nil {
+	publishing, err := publishingTx(ctx, tx, r.Key, now)
+	if err != nil {
 		return err
 	}
 	if publishing {
@@ -899,8 +903,8 @@ func (s *Store) SkipGitHub(ctx context.Context, r GitHubRun, pull int, summary s
 		return err
 	}
 	defer tx.Rollback()
-	var publishing bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_outbox WHERE run_key=? AND lease_until>?)", r.Key, now.UnixNano()).Scan(&publishing); err != nil {
+	publishing, err := publishingTx(ctx, tx, r.Key, now)
+	if err != nil {
 		return err
 	}
 	if publishing {

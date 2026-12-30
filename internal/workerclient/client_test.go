@@ -355,30 +355,18 @@ func TestArtifactReadErrorIsFinal(t *testing.T) {
 	}
 }
 
-type roundTrip func(*http.Request) (*http.Response, error)
-
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 // A reply the controller sent keeps its meaning when the file failed too: 410
 // says that the lease is gone, and the completion is then acknowledged.
 func TestControllerReplyOutranksArtifactReadError(t *testing.T) {
-	cfg, _ := unixController(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	client, err := NewWithChecks(cfg, &fakeExecutor{}, testChecks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	client.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+	client := testClientWithHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.ReadAll(r.Body); !errors.Is(err, syscall.EIO) {
 			t.Errorf("body read = %v, want the disk error", err)
 		}
-		return &http.Response{StatusCode: http.StatusGone, Body: http.NoBody, Request: r}, nil
-	})}
+		w.WriteHeader(http.StatusGone)
+	}), &fakeExecutor{})
 	saved := pending{Lease: protocol.Lease{Job: model.Job{ID: "j_gone"}, Token: "lease"}, Epoch: "epoch"}
 	artifact := evidence.Artifact{ID: strings.Repeat("a", 64), SizeBytes: 10}
-	err = client.upload(context.Background(), saved, artifact, failingFile{&os.PathError{Op: "read", Path: "artifact", Err: syscall.EIO}})
+	err := client.upload(context.Background(), saved, artifact, failingFile{&os.PathError{Op: "read", Path: "artifact", Err: syscall.EIO}})
 	var status *HTTPError
 	if !errors.As(err, &status) || status.Status != http.StatusGone {
 		t.Fatalf("err=%v, want the 410 answer", err)
