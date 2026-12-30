@@ -46,7 +46,7 @@ var (
 	// testSectionKeys, scriptSectionKeys and flutterSectionKeys are the exact
 	// object keys strictJSON admits per depth of a section (nil admits any
 	// key, such as a shard name).
-	testSectionKeys    = [][]string{{"shards"}}
+	testSectionKeys    = [][]string{{"shards", "warm_up"}}
 	scriptSectionKeys  = [][]string{{"shards"}, nil, {"run", "prebuild"}}
 	flutterSectionKeys = [][]string{{"app_dir", "prepare_ruby"}}
 )
@@ -216,6 +216,9 @@ func ValidateRepoConfig(c model.RepoConfig) error {
 	if err := validateShards("unit_test", c.UnitTest); err != nil {
 		return err
 	}
+	if err := validateWarmUp(c); err != nil {
+		return err
+	}
 	if err := validateScripts(c.Script); err != nil {
 		return err
 	}
@@ -306,6 +309,31 @@ func validateShards(key string, s *model.TestShards) error {
 	return nil
 }
 
+// validateWarmUp checks the warm_up entries, which only unit_test may have:
+// each names a shard of the section and one Target/Class/method whose target
+// a shard of the section uses.
+func validateWarmUp(c model.RepoConfig) error {
+	if c.UITest != nil && c.UITest.WarmUp != nil {
+		return repoConfigError("ui_test has no warm_up")
+	}
+	if c.UnitTest == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.UnitTest.WarmUp)) {
+		selector := c.UnitTest.WarmUp[name]
+		if _, ok := c.UnitTest.Shards[name]; !ok {
+			return repoConfigError("unit_test.warm_up names no shard %q", name)
+		}
+		if !selectorPattern.MatchString(selector) || strings.Count(selector, "/") != 2 {
+			return repoConfigError("unit_test.warm_up of shard %q must be one Target/Class/method", name)
+		}
+		if err := checkOnlyTargets("unit_test", c.UnitTest, []string{selector}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ValidateSelectors checks one list of test selectors, a shard's or a
 // request's Only: 1 to 32 selectors matching selectorPattern, none repeated,
 // also as method and method(), nor a "/"-prefix of another.
@@ -363,9 +391,15 @@ func checkOnlyTargets(key string, section *model.TestShards, only []string) erro
 // selectors, or to the snapshot's Only in their place, which become the job's
 // required tests.
 // A consumer snapshot (one with Products, never a Flutter template's) has
-// no prepare at all: its run is test-without-building of the imported
+// no prepare but a warm-up: its run is test-without-building of the imported
 // products' ${PRODUCTS}/macserve.xctestrun on the job's simulator with the
 // same selectors (see testWithoutBuildingRun).
+//
+// A unit_test shard with a warm_up test ends its prepare with that one test,
+// in a test process of its own on the job's simulator. The first process that
+// opens an SKTestSession on a fresh simulator is sent to the App Store
+// Sandbox and its purchases hang; later ones use the StoreKit configuration.
+// The warm-up must pass, and is no required test.
 //
 // A script template builds the scheme for the job's own simulator in prepare,
 // unless the snapshot's shard sets prebuild to false, and runs that shard's
@@ -496,17 +530,27 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 			only[i] = "-only-testing:" + selector
 		}
 		p.RequiredTests = slices.Clone(selectors)
+		var warmUp []string
+		if selector := section.WarmUp[snapshot.Shard]; selector != "" {
+			warmUp = []string{"-only-testing:" + selector}
+		}
 		if snapshot.Products != nil {
 			// A consumer runs the producer's sealed products, which the
 			// worker imported and verified as ${PRODUCTS}: it builds
 			// nothing, so it has no prepare (no xcodegen or package
 			// resolution either).
 			p.Prepare = nil
+			if warmUp != nil {
+				p.Prepare = []model.Command{{Executable: "/usr/bin/xcrun", Args: testWithoutBuilding(warmUp)}}
+			}
 			p.Run = model.Command{Executable: "/usr/bin/xcrun", Args: testWithoutBuildingRun(only)}
 			break
 		}
 		test := []string{"-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}"}
-		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), only...)...))
+		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), slices.Concat(only, warmUp)...)...))
+		if warmUp != nil {
+			p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "test-without-building"), warmUp...)...))
+		}
 		p.Run = xcodebuild(append(append(slices.Clone(test), "-resultBundlePath", "${RESULT_BUNDLE}", "CODE_SIGNING_ALLOWED=NO", "test-without-building"), only...)...)
 	case model.SimulatorScript:
 		if snapshot.Simulator == nil {

@@ -76,5 +76,11 @@ func buildForTestingRun(scheme string) []string {
 // to the shard's selectors. It names no project, workspace or scheme, which
 // xcodebuild refuses beside -xctestrun.
 func testWithoutBuildingRun(only []string) []string {
-	return append([]string{"xcodebuild", "test-without-building", "-xctestrun", "${PRODUCTS}/" + ConsumerXctestrun, "-destination", "id=${SIMULATOR_ID}", "-resultBundlePath", "${RESULT_BUNDLE}"}, only...)
+	return testWithoutBuilding(append([]string{"-resultBundlePath", "${RESULT_BUNDLE}"}, only...))
+}
+
+// testWithoutBuilding is testWithoutBuildingRun without its result bundle,
+// followed by args. A warm-up runs it, whose result is no evidence.
+func testWithoutBuilding(args []string) []string {
+	return append([]string{"xcodebuild", "test-without-building", "-xctestrun", "${PRODUCTS}/" + ConsumerXctestrun, "-destination", "id=${SIMULATOR_ID}"}, args...)
 }
