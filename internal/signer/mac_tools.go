@@ -1,7 +1,6 @@
 package signer
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -140,7 +139,7 @@ func (t ExecTools) Notarize(ctx context.Context, path string, key NotaryKey) (st
 	t.Timeout = notaryWait + time.Minute
 	// notarytool takes one whole number with one unit, not Go's "10m0s".
 	wait := fmt.Sprintf("%ds", int(notaryWait.Seconds()))
-	out, err := t.run(ctx, nil, cmp.Or(t.xcrun, xcrunPath), "notarytool", "submit", path, "--key", key.Path, "--key-id", key.KeyID, "--issuer", key.Issuer, "--wait", "--timeout", wait, "--output-format", "plist")
+	out, err := t.run(ctx, nil, t.xcrunBinary(), "notarytool", "submit", path, "--key", key.Path, "--key-id", key.KeyID, "--issuer", key.Issuer, "--wait", "--timeout", wait, "--output-format", "plist")
 	if err != nil {
 		return "", err
 	}
@@ -168,11 +167,18 @@ func notaryVerdict(out []byte) (string, error) {
 
 func (t ExecTools) Staple(ctx context.Context, path string) error {
 	for _, step := range []string{"staple", "validate"} {
-		if _, err := t.run(ctx, nil, xcrunPath, "stapler", step, path); err != nil {
+		if _, err := t.run(ctx, nil, t.xcrunBinary(), "stapler", step, path); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (t ExecTools) xcrunBinary() string {
+	if t.xcrun != "" {
+		return t.xcrun
+	}
+	return xcrunPath
 }
 
 func (t ExecTools) Assess(ctx context.Context, path string, diskImage bool) error {

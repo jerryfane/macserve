@@ -4,11 +4,11 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
-	"regexp"
 	"slices"
 
 	"github.com/jerryfane/macserve/internal/githubapi"
 	"github.com/jerryfane/macserve/internal/githubwire"
+	"github.com/jerryfane/macserve/internal/model"
 )
 
 // ReceiptConfig pins receipt repository identity. Repositories maps exact
@@ -53,8 +53,6 @@ func (g *GitHubConfig) OwnerIDs() map[string]int64 {
 	return ids
 }
 
-var repositoryName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
-
 func (c *Config) validateIntegrations() error {
 	r := c.Receipt
 	if r.KeyID == "" || r.ServiceID == "" || r.HostID == "" || !cleanAbsolute(r.PrivateKeyFile) || len(r.Repositories) == 0 && len(r.Owners) == 0 {
@@ -62,7 +60,7 @@ func (c *Config) validateIntegrations() error {
 	}
 	ids := make(map[int64]bool, len(r.Repositories))
 	for name, id := range r.Repositories {
-		if !repositoryName.MatchString(name) || id <= 0 || id > 9007199254740991 || ids[id] {
+		if !model.CanonicalRepository(name) || id <= 0 || id > 9007199254740991 || ids[id] {
 			return errors.New("receipt repositories require unique numeric IDs and canonical lowercase names")
 		}
 		ids[id] = true

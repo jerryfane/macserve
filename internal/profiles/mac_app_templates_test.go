@@ -57,6 +57,7 @@ func TestMacAppRequestRefusals(t *testing.T) {
 	for name, members := range map[string]string{
 		"no release":   macAppShard,
 		"no shard":     macAppRelease,
+		"build zero":   macAppShard + `,"release":{"build_name":"1.0.0","build_number":"0"}`,
 		"dart defines": macAppShard + `,"release":{"build_name":"0.4.0","build_number":"7","dart_defines":{"A":"b"}}`,
 		"simulator":    macAppShard + macAppRelease + `,"simulator":{"runtime":"com.apple.CoreSimulator.SimRuntime.iOS-27-0","runtime_build":"24A434","device_type":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"}`,
 	} {
