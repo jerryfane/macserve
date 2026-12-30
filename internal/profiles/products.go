@@ -79,8 +79,12 @@ func testWithoutBuildingRun(only []string) []string {
 	return testWithoutBuilding(append([]string{"-resultBundlePath", "${RESULT_BUNDLE}"}, only...))
 }
 
+// WarmUpBundle is the result bundle of a shard's warm-up. The worker reads it
+// to see that the test ran; it is no evidence and is not exported.
+const WarmUpBundle = "${WORKSPACE}/warm-up.xcresult"
+
 // testWithoutBuilding is testWithoutBuildingRun without its result bundle,
-// followed by args. A warm-up runs it, whose result is no evidence.
+// followed by args.
 func testWithoutBuilding(args []string) []string {
 	return append([]string{"xcodebuild", "test-without-building", "-xctestrun", "${PRODUCTS}/" + ConsumerXctestrun, "-destination", "id=${SIMULATOR_ID}"}, args...)
 }

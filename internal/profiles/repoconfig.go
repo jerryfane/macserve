@@ -530,15 +530,18 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 			only[i] = "-only-testing:" + selector
 		}
 		p.RequiredTests = slices.Clone(selectors)
+		// The worker takes the selector from the warm-up's last argument.
 		var warmUp []string
+		built := only
 		if selector := section.WarmUp[snapshot.Shard]; selector != "" {
-			warmUp = []string{"-only-testing:" + selector}
+			warmUp = []string{"-resultBundlePath", WarmUpBundle, "-only-testing:" + selector}
+			built = append(slices.Clone(only), "-only-testing:"+selector)
 		}
 		if snapshot.Products != nil {
 			// A consumer runs the producer's sealed products, which the
 			// worker imported and verified as ${PRODUCTS}: it builds
-			// nothing, so it has no prepare (no xcodegen or package
-			// resolution either).
+			// nothing, so it has no prepare but the shard's warm-up (no
+			// xcodegen or package resolution either).
 			p.Prepare = nil
 			if warmUp != nil {
 				p.Prepare = []model.Command{{Executable: "/usr/bin/xcrun", Args: testWithoutBuilding(warmUp)}}
@@ -547,7 +550,7 @@ func Derive(snapshot model.Profile, c model.RepoConfig) (model.Profile, error) {
 			break
 		}
 		test := []string{"-scheme", c.Scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=${SIMULATOR_ID}", "-derivedDataPath", "${DERIVED_DATA}"}
-		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), slices.Concat(only, warmUp)...)...))
+		p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "build-for-testing"), built...)...))
 		if warmUp != nil {
 			p.Prepare = append(p.Prepare, xcodebuild(append(append(slices.Clone(test), "CODE_SIGNING_ALLOWED=NO", "test-without-building"), warmUp...)...))
 		}

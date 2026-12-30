@@ -457,7 +457,8 @@ recipe refuses it, as does `build_for_testing`; it is omitted when absent). Admi
 build-for-testing job of the same repository and commit whose `test-products.tar` is D with `.xctestrun` N, and
 the products pool to still hold D; otherwise the request is refused with `409 products_unavailable` (unknown,
 unfinished or evicted) or as invalid (another commit, digest or name). The derived recipe has **no prepare** (no
-XcodeGen, package resolution or build); its run is `xcrun xcodebuild test-without-building -xctestrun
+XcodeGen, package resolution or build) except the shard's `warm_up` test, if it names one
+([install.md](install.md)); its run is `xcrun xcodebuild test-without-building -xctestrun
 ${PRODUCTS}/macserve.xctestrun -destination id=${SIMULATOR_ID} -resultBundlePath ${RESULT_BUNDLE}
 -only-testing:…` with the shard's selectors as required tests. Before the source is extracted or any job command
 runs, the worker (as root) downloads `GET /v1/jobs/{job}/products`, hashes the stream into a root-owned staging
