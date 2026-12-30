@@ -225,7 +225,7 @@ type capabilities struct {
 }
 
 // choose picks the profile or template for r from the capabilities. An
-// ios_archive template is never chosen: its jobs need a release, which a
+// release template is never chosen: its jobs need a release, which a
 // build request does not carry.
 func choose(c capabilities, r BuildRequest) (capability, error) {
 	owner, _, _ := strings.Cut(r.Repo, "/")
@@ -236,7 +236,7 @@ func choose(c capabilities, r BuildRequest) (capability, error) {
 		}
 	}
 	for _, t := range c.Templates {
-		if t.Kind == model.IOSArchive {
+		if t.Kind.Releases() {
 			continue
 		}
 		for _, o := range t.Owners {

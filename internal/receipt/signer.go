@@ -214,12 +214,14 @@ func (s *Signer) Seal(ctx context.Context, job model.Job, result worker.Result) 
 	p.RequestDigest = job.RequestDigest
 	p.Products = products
 	p.PausedIntervals = job.PausedIntervals
-	if job.Request.Kind == model.IOSArchive {
+	if job.Request.Kind.Releases() {
 		p.Release, p.ReleaseProvenance = job.Request.Release, job.ReleaseProvenance
 		for _, a := range result.Artifacts {
-			if a.Name == profiles.SigningManifestArtifact {
+			switch {
+			case job.Request.Kind == model.IOSArchive && a.Name == profiles.SigningManifestArtifact:
 				p.SigningManifestSHA256 = a.SHA256
-				break
+			case job.Request.Kind == model.MacApp && a.Name == profiles.MacAppArtifact:
+				p.AppSHA256 = a.SHA256
 			}
 		}
 	}

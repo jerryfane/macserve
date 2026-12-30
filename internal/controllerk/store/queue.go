@@ -83,14 +83,10 @@ func profileBytes(admission model.Admission) ([]byte, error) {
 		if (t.Flutter == nil) != (request.Flutter == nil) || t.Flutter != nil && request.Flutter.Version != t.Flutter.Version {
 			return nil, ErrInvalid
 		}
-		if !t.Kind.UsesSimulator() {
-			if profile.Simulator != nil || profile.Shard != "" {
-				return nil, ErrInvalid
-			}
-		} else if profile.Simulator == nil || !slices.Contains(t.Simulators, *profile.Simulator) || profile.Shard == "" {
+		if t.Kind.TakesShard() != (profile.Shard != "") || t.Kind.UsesSimulator() != (profile.Simulator != nil) || profile.Simulator != nil && !slices.Contains(t.Simulators, *profile.Simulator) {
 			return nil, ErrInvalid
 		}
-	} else if !validOpaque(profile.Run.Executable, 4096) || profile.Shard != "" || request.Shard != "" || request.Flutter != nil || profile.Kind == model.SimulatorScript || profile.Kind == model.IOSArchive {
+	} else if !validOpaque(profile.Run.Executable, 4096) || profile.Shard != "" || request.Shard != "" || request.Flutter != nil || profile.Kind.RunsScript() || profile.Kind.Releases() {
 		return nil, ErrInvalid
 	}
 	if (request.Simulator == nil) != (profile.Simulator == nil) || request.Simulator != nil && *request.Simulator != *profile.Simulator {
@@ -730,7 +726,7 @@ const (
 
 // diskReserve returns the disk bytes reserved for job when admitting another
 // lane beside active work: build (including build-for-testing producers) and
-// ios_archive reserve 30 GiB, simulator_script 20 GiB, unit_test and
+// ios_archive and mac_app reserve 30 GiB, simulator_script 20 GiB, unit_test and
 // simulator_ui_test 15 GiB, and test-kind consumers (Request.Products != nil)
 // 10 GiB. Unknown kinds fail closed at health.JobReservationBytes.
 func diskReserve(job model.Job) int64 {
@@ -740,7 +736,7 @@ func diskReserve(job model.Job) int64 {
 	switch job.Request.Kind {
 	case model.Build:
 		return buildDiskReserveBytes
-	case model.IOSArchive:
+	case model.IOSArchive, model.MacApp:
 		return archiveDiskReserveBytes
 	case model.SimulatorScript:
 		return scriptDiskReserveBytes

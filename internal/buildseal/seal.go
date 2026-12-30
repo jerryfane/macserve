@@ -76,6 +76,7 @@ type Seal struct {
 	ArtifactsDigest        string        `json:"artifacts_digest"`
 	ArchiveSHA256          string        `json:"archive_sha256,omitempty"`
 	SigningManifestSHA256  string        `json:"signing_manifest_sha256,omitempty"`
+	AppSHA256              string        `json:"app_sha256,omitempty"`
 	ProductsSHA256         string        `json:"products_sha256,omitempty"`
 	Xctestrun              string        `json:"xctestrun,omitempty"`
 	ImportedProductsSHA256 string        `json:"imported_products_sha256,omitempty"`
@@ -134,6 +135,8 @@ func New(job model.Job, resolution *Resolution, sourceTree string, result worker
 			s.ArchiveSHA256 = a.SHA256
 		case a.Name == profiles.SigningManifestArtifact:
 			s.SigningManifestSHA256 = a.SHA256
+		case a.Name == profiles.MacAppArtifact && job.Request.Kind == model.MacApp:
+			s.AppSHA256 = a.SHA256
 		case a.Name == profiles.TestProductsArtifact && job.Request.BuildForTesting:
 			s.ProductsSHA256 = a.SHA256
 		}

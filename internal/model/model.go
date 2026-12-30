@@ -25,11 +25,33 @@ const (
 	// artifacts; signing and upload are not part of the job. It has no
 	// simulator and no test evidence.
 	IOSArchive Kind = "ios_archive"
+	// MacApp runs one repository script that builds a macOS app at the
+	// request's release version, without a simulator. A trusted worker step
+	// seals the one app ZIP the script leaves; signing and notarization are
+	// not part of the job. It has no test evidence.
+	MacApp Kind = "mac_app"
 )
 
-// Known reports whether k is one of the five job kinds.
+// Known reports whether k is one of the six job kinds.
 func (k Kind) Known() bool {
-	return k == Build || k == IOSArchive || k.UsesSimulator()
+	return k == Build || k.Releases() || k.UsesSimulator()
+}
+
+// Releases reports whether jobs of kind k build a release: they carry a
+// release version and are admitted only at the default-branch head.
+func (k Kind) Releases() bool {
+	return k == IOSArchive || k == MacApp
+}
+
+// RunsScript reports whether jobs of kind k run a script of the repository.
+func (k Kind) RunsScript() bool {
+	return k == SimulatorScript || k == MacApp
+}
+
+// TakesShard reports whether a request of kind k names a shard of the
+// repository's .macserve.json.
+func (k Kind) TakesShard() bool {
+	return k.Tests() || k.RunsScript()
 }
 
 // Tests reports whether jobs of kind k run xcodebuild tests: they carry
@@ -45,12 +67,12 @@ func (k Kind) UsesSimulator() bool {
 
 // Exclusive reports whether a job of kind k runs only while no other job
 // is active, and keeps every other job from starting while it runs: a
-// simulator_script job runs arbitrary repository shell in the shared job
-// account, and an ios_archive job's evidence requires the job account
+// simulator_script or mac_app job runs arbitrary repository shell in the
+// shared job account, and a release job's evidence requires the job account
 // stopped. A simulator_script job whose template opts in
 // (Template.Concurrent) is not exclusive; Job.Exclusive decides for a job.
 func (k Kind) Exclusive() bool {
-	return k == SimulatorScript || k == IOSArchive
+	return k.RunsScript() || k.Releases()
 }
 
 // MaxConcurrentJobs bounds the max_concurrent_jobs setting of the worker
@@ -66,7 +88,7 @@ func (k Kind) MaxTimeoutSeconds() int {
 	switch k {
 	case SimulatorScript, SimulatorUITest:
 		return 7200
-	case IOSArchive:
+	case IOSArchive, MacApp:
 		return 5400
 	}
 	return 3600
@@ -141,8 +163,8 @@ type Request struct {
 	// Flutter names a Flutter template job's Flutter version: it must equal
 	// the template's pin exactly and is refused for any other recipe.
 	Flutter *FlutterRequest `json:"flutter,omitempty"`
-	// Release is an ios_archive job's version and Dart defines; it is
-	// required for that kind and refused for every other.
+	// Release is a release job's version and Dart defines; it is required
+	// for the release kinds and refused for every other.
 	Release *ReleaseRequest `json:"release,omitempty"`
 	// BuildForTesting makes a build template job a build-for-testing
 	// producer: it builds the scheme's tests for arm64 simulators, and a
@@ -175,9 +197,9 @@ type ProductsRef struct {
 	Xctestrun     string `json:"xctestrun"`
 }
 
-// ReleaseRequest is an ios_archive job's release: the marketing version
-// (CFBundleShortVersionString) and build number (CFBundleVersion) the archive
-// is built at and its manifest binds, and, for a Flutter template only, the
+// ReleaseRequest is a release job's release: the marketing version
+// (CFBundleShortVersionString) and build number (CFBundleVersion) the app
+// is built at and its receipt binds, and, for a Flutter template only, the
 // --dart-define values the release is compiled with. Dart defines are
 // non-secret app configuration by contract: they are stored in the job
 // record and the signed receipt.
@@ -187,8 +209,8 @@ type ReleaseRequest struct {
 	DartDefines map[string]string `json:"dart_defines,omitempty"`
 }
 
-// ReleaseProvenance is the server-derived default-branch binding of an
-// ios_archive job: the numeric repository ID, its default branch and that
+// ReleaseProvenance is the server-derived default-branch binding of a
+// release job: the numeric repository ID, its default branch and that
 // branch's head, which the job's commit equals, resolved at admission
 // through the controller's GitHub App (Source ProvenanceGitHubApp). A
 // qualification tool run records its pinned source instead (Source
@@ -279,9 +301,8 @@ type Profile struct {
 	// Shard is the admitted request's shard on a test or script template job
 	// snapshot; configured profiles never carry it.
 	Shard string `json:"shard,omitempty"`
-	// Release is the admitted request's release on an ios_archive template
-	// job snapshot, from which its recipe derives; configured profiles never
-	// carry it.
+	// Release is the admitted request's release on a release template job
+	// snapshot; configured profiles never carry it.
 	Release *ReleaseRequest `json:"release,omitempty"`
 	// BuildForTesting is the admitted request's BuildForTesting on a build
 	// template job snapshot, from which its build-for-testing recipe
@@ -354,7 +375,7 @@ func (p Profile) StallTimeout() time.Duration {
 // listed GitHub account may use it by declaring its Xcode project or workspace
 // and scheme, and for a test or script template its shards, in .macserve.json;
 // the command line is fixed in code. A test or script template pins one to
-// four simulators; a build or ios_archive template pins none. A template with
+// four simulators; a build or release template pins none. A template with
 // a Flutter pin serves only repositories with a flutter section, and only
 // those.
 type Template struct {
@@ -519,7 +540,7 @@ type Admission struct {
 	Profile       Profile `json:"profile"`
 	ProfileDigest string  `json:"profile_digest"`
 	// ReleaseProvenance is set by the admitting controller, never by a
-	// client, for an ios_archive job only.
+	// client, for a release job only.
 	ReleaseProvenance *ReleaseProvenance `json:"release_provenance,omitempty"`
 }
 
@@ -545,7 +566,7 @@ type Job struct {
 	// Lane is the 1-based concurrency lane the controller assigned when it
 	// claimed the job; 0 for a job never claimed, or claimed before lanes.
 	Lane int `json:"lane,omitempty"`
-	// ReleaseProvenance is an ios_archive job's admission-time
+	// ReleaseProvenance is a release job's admission-time
 	// default-branch binding; other jobs have none.
 	ReleaseProvenance *ReleaseProvenance `json:"release_provenance,omitempty"`
 	// CancelReason is why cancellation was first requested, recorded with

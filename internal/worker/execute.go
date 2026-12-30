@@ -52,7 +52,10 @@ type execution struct {
 	// productsSealed records that exportTestProducts wrote a
 	// build-for-testing job's test-products.tar into the protected evidence
 	// root.
-	productsSealed     bool
+	productsSealed bool
+	// appSealed records that exportMacApp wrote a mac_app job's app ZIP into
+	// the protected evidence root.
+	appSealed          bool
 	stdout, stderr     *logWriter
 	cancel             context.CancelFunc
 	logs               *logState
@@ -373,7 +376,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 					testErr = nil
 				}
 			}
-			if x.ranRecipe && (job.Request.Kind == model.IOSArchive || job.Request.BuildForTesting) && returned == nil && runErr == nil {
+			if x.ranRecipe && (job.Request.Kind.Releases() || job.Request.BuildForTesting) && returned == nil && runErr == nil {
 				var archiveCancel context.CancelFunc
 				archiveCtx, archiveCancel = context.WithTimeout(context.Background(), ArchiveEvidenceTimeout)
 				defer archiveCancel()
@@ -382,9 +385,12 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 					if job.Request.BuildForTesting {
 						return x.exportTestProducts(archiveCtx)
 					}
+					if job.Request.Kind == model.MacApp {
+						return x.exportMacApp(archiveCtx)
+					}
 					return x.archiveEvidence(archiveCtx, archiveSettings)
 				})
-				cut("archive evidence or test products", archiveErr)
+				cut("archive evidence, app or test products", archiveErr)
 				returned = errors.Join(returned, archiveErr)
 				uncharge(time.Since(start))
 			}
@@ -526,7 +532,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		return result, err
 	}
 	dirs := []string{"checkout", jobHomeDir, "tmp", "caches", "derived-data"}
-	if job.Request.Kind == model.SimulatorScript {
+	if job.Request.Kind.RunsScript() {
 		// Created before prepare's workspace pass makes it job-owned.
 		dirs = append(dirs, profiles.ScriptOutputDir)
 	}
@@ -647,7 +653,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		}
 	}
 	x.ranRecipe = true
-	if job.Request.Kind == model.SimulatorScript {
+	if job.Request.Kind.RunsScript() {
 		if err := x.checkScript(); err != nil {
 			return result, err
 		}
@@ -689,7 +695,7 @@ func (e *Engine) Execute(parent context.Context, job model.Job, source Source, a
 		runStdout = x.runnerLaunch.wrap(runStdout)
 		runStderr = x.runnerLaunch.wrap(runStderr)
 	}
-	if job.Request.Kind == model.SimulatorScript {
+	if job.Request.Kind.RunsScript() {
 		x.scriptErrors = &scriptErrors{}
 		runStdout, runStderr = x.scriptErrors.wrap(runStdout), x.scriptErrors.wrap(runStderr)
 	}
@@ -720,18 +726,25 @@ func (x *execution) checkScript() error {
 }
 
 // runEnvironment is what a script job's run command adds to environment: the
-// products directory of its prepare build, its booted simulator, the output
-// directory it exports and the job ID. Other kinds add nothing.
+// products directory of its prepare build and its booted simulator (a mac_app
+// job has neither and gets its release version instead), the output directory
+// it exports and the job ID. Other kinds add nothing.
 func (x *execution) runEnvironment() []string {
-	if x.job.Request.Kind != model.SimulatorScript {
-		return nil
-	}
-	return []string{
-		"MACSERVE_APP_DIR=" + filepath.Join(x.workspace, "derived-data", "Build", "Products", "Debug-iphonesimulator"),
-		"MACSERVE_SIMULATOR_ID=" + x.manifest.DeviceUDID,
+	output := []string{
 		"MACSERVE_OUTPUT=" + filepath.Join(x.workspace, profiles.ScriptOutputDir),
 		"MACSERVE_JOB_ID=" + x.job.ID,
 	}
+	switch x.job.Request.Kind {
+	case model.SimulatorScript:
+		return append([]string{
+			"MACSERVE_APP_DIR=" + filepath.Join(x.workspace, "derived-data", "Build", "Products", "Debug-iphonesimulator"),
+			"MACSERVE_SIMULATOR_ID=" + x.manifest.DeviceUDID,
+		}, output...)
+	case model.MacApp:
+		release := x.job.Profile.Release
+		return append(output, "MACSERVE_BUILD_NAME="+release.BuildName, "MACSERVE_BUILD_NUMBER="+release.BuildNumber)
+	}
+	return nil
 }
 
 // prepareBudget bounds source extraction, the simulator and every prepare
@@ -1367,6 +1380,13 @@ func (x *execution) collect(ctx, archiveCtx context.Context) (time.Duration, err
 		if x.archiveSealed {
 			start := time.Now()
 			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.ArchiveArtifact, Required: true}, {Path: profiles.SigningManifestArtifact, Required: true}})
+			spent = time.Since(start)
+		}
+	case x.job.Request.Kind == model.MacApp:
+		// As for an archive: only the sealed app ZIP is ever exported.
+		if x.appSealed {
+			start := time.Now()
+			collect(archiveCtx, protectedEvidence, []model.ArtifactRule{{Path: profiles.MacAppArtifact, Required: true}})
 			spent = time.Since(start)
 		}
 	case x.job.Request.BuildForTesting:

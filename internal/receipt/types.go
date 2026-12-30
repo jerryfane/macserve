@@ -61,7 +61,7 @@ type Expected struct {
 	Xcode                             model.Xcode
 	Simulator                         *model.Simulator
 	RequiredTests                     []string
-	// Release is an ios_archive job's admitted release; nil for other kinds.
+	// Release is a release job's admitted release; nil for other kinds.
 	Release *model.ReleaseRequest
 	// BuildForTesting is the admitted request's build-for-testing flag.
 	BuildForTesting bool
@@ -239,13 +239,16 @@ type Payload struct {
 	Repository  Repository      `json:"repository"`
 	Approval    Approval        `json:"approval"`
 	Request     model.Request   `json:"request"`
-	// Release, ReleaseProvenance and SigningManifestSHA256 are an ios_archive
-	// job's admitted release, its admission-time default-branch binding, and
-	// the SHA-256 of its signing-manifest.json artifact; other receipts omit
-	// all three.
+	// Release and ReleaseProvenance are a release job's admitted release and
+	// its default-branch binding. SigningManifestSHA256 is the SHA-256 of an
+	// ios_archive job's signing-manifest.json artifact. Other receipts omit
+	// them.
 	Release               *model.ReleaseRequest    `json:"release,omitzero"`
 	ReleaseProvenance     *model.ReleaseProvenance `json:"release_provenance,omitzero"`
 	SigningManifestSHA256 string                   `json:"signing_manifest_sha256,omitzero"`
+	// AppSHA256 is the SHA-256 of a mac_app job's App.zip artifact; other
+	// receipts omit it.
+	AppSHA256 string `json:"app_sha256,omitzero"`
 	// Products is a consumer job's producer binding (see Products); other
 	// receipts omit it.
 	Products        *Products             `json:"products,omitzero"`
