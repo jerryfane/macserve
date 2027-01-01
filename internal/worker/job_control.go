@@ -307,9 +307,10 @@ func (r *nativeRunner) SetJobPaused(ctx context.Context, jobID string, paused bo
 // never lifts a process that chose background itself: the kernel keeps its own
 // setting apart.
 //
-// Each heartbeat makes one pass over the processes not yet set. The job is back
-// to normal only after a pass that found none: a process forked before its
-// parent was restored shows up in the next pass.
+// Each heartbeat makes one pass over the processes not yet set. The return to
+// normal ends with the first pass that sees no new process: one forked before
+// its parent was restored shows up in the next pass. A build that keeps
+// starting processes can keep the passes going until it ends.
 func (r *nativeRunner) ApplyJobQoS(ctx context.Context, jobID string, mode string) error {
 	if jobID == "" || r.qosProcess == nil {
 		return nil

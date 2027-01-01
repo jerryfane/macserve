@@ -156,10 +156,10 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   running (delivered) job's labelled process set, including simulator descendants that left the process group.
   `background` is re-applied on each worker heartbeat (5 s) so newly spawned simulator processes are demoted too,
   and auto-reverts to `normal` 30 minutes after the last `background` request. `normal` stops re-applying and
-  clears that setting on the job's processes, one pass per heartbeat until a pass finds none left. The job command
-  tree's `taskpolicy -c utility` clamp stays, and so does a background setting that a process chose itself. Allowed
-  for any job kind; does not extend deadlines. Every request is
-  audit-logged with caller provenance.
+  clears that setting on the job's processes, one pass per heartbeat until a pass sees no new process; on a build
+  that keeps starting processes that can be the end of the job. The job command tree's `taskpolicy -c utility` clamp
+  stays, and so does a background setting that a process chose itself. Allowed for any job kind; does not extend
+  deadlines. Every request is audit-logged with caller provenance.
 - Per-job admin pause/resume (v0.1.87, feature `admin_job_pause`): `POST /v1/admin/jobs/{id}/pause` and
   `POST /v1/admin/jobs/{id}/resume` (scope `service:admin`, empty body or `{}`) pause and resume a running plain
   `build` job (`kind == "build"`, `build_for_testing == false`) with at least 10 minutes of deadline remaining.
