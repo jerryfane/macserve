@@ -11,7 +11,6 @@ const (
 	stepConfiguration = "configuration"
 	stepApproval      = "approval"
 	stepIdentity      = "identity"
-	stepConsole       = "console"
 	stepGUIBaseline   = "gui_baseline"
 	stepPersistence   = "persistence"
 	stepCensus        = "census"

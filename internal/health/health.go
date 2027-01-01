@@ -121,6 +121,11 @@ type Health struct {
 	// admissions refused, without quarantine, for a persisting child of a
 	// tolerated launch; the gate reports it as worker_admission_inconclusive.
 	AdmissionInconclusive string `json:"admission_inconclusive,omitempty"`
+	// ConsoleRefused is set in a valid record while an account other than
+	// the owner or the login window holds /dev/console, such as the job
+	// account after a user switch. The gate reports console_not_admissible,
+	// which blocks admission and lets active work finish (#498).
+	ConsoleRefused bool `json:"console_refused,omitempty"`
 	// ProbeFailures counts the consecutive maintenance probes since the last
 	// valid health that failed without evidence (a deadline or a race the
 	// maintenance daemon classifies as inconclusive; any other error is a
@@ -316,6 +321,9 @@ func HealthBlockers(health Health, now time.Time, jobUID uint32, profiles map[st
 		fail("service_disk_budget_exceeded", true)
 	} else if accounted > budget-JobReservationBytes {
 		fail("service_disk_reservation_unavailable", false)
+	}
+	if health.ConsoleRefused {
+		fail("console_not_admissible", false)
 	}
 	if health.MemoryPressure {
 		fail("host_memory_pressure", false)

@@ -524,7 +524,9 @@ evidence, and never more than 40 s past the last publication if the daemon stops
 failed probes, is after its `checked_at` or is more than an hour old. Invalid health carries no measurement
 (`accounted_bytes:-1` and `memory_pressure:true` are fail-closed placeholders), so its blockers are
 `isolation_unavailable` and, as known, `maintenance_probe_failed`, `persistence_attestation_unavailable` and
-`worker_admission_inconclusive`; disk, memory and toolchain blockers are named only from a validated record.
+`worker_admission_inconclusive`; console, disk, memory and toolchain blockers are named only from a validated record.
+`console_not_admissible` (`console_refused:true`) means that an account other than the owner or the login window holds
+the screen: no new job is admitted until it is switched back, and running jobs finish.
 
 Every stderr line of the controller, worker and maintenance daemons
 (`/Library/macserve/var/controller/log/controller.err.log`, `/Library/macserve/var/broker/log/worker.err.log` and
@@ -534,7 +536,7 @@ blockers=… [probe_failures=N] [host_check=…] active_job=<id>[,<id>…]` at i
 changes, and `controller job cancellation requested: job=… source=… blockers=… detail=…` for each cancellation it
 requests itself (deadline, readiness, gate error, log limit, shutdown), naming the cause recorded as the job's
 `cancel_reason`; a readiness cancellation for failed probes adds `probe_failures=N` to its detail, one with
-`isolation_unavailable` adds `host_check=…`: the probe step that failed (`identity`, `console`, `gui_baseline`,
+`isolation_unavailable` adds `host_check=…`: the probe step that failed (`identity`, `gui_baseline`,
 `persistence`, `worker_admission`, `memory`, `census`, `coexistence`, `approval`, `configuration`, `other`), `starting` or `stopping` for the
 maintenance daemon itself, or `record_expired`, `record_unreadable` or `record_refused` for the health record. The
 error itself is only in the maintenance log, because it can name files of another repository's job. For every client

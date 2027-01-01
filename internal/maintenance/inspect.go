@@ -54,7 +54,16 @@ func Check(ctx context.Context, c Config) (health.Health, error) {
 	if c.path == "" {
 		return health.Health{}, errors.New("check requires protected configuration")
 	}
-	return observe(ctx, c, nil)
+	return refuseConsole(observe(ctx, c, nil))
+}
+
+// refuseConsole refuses valid health observed with a console that is not
+// admissible: a running job may finish under it, an approval may not rest on it.
+func refuseConsole(h health.Health, err error) (health.Health, error) {
+	if err == nil && h.ConsoleRefused {
+		err = errors.New("an account other than the owner holds the console")
+	}
+	return h, err
 }
 
 // midPersistenceStatus is the probe's mid-inspection persistence status read.

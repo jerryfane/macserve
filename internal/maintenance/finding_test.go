@@ -63,11 +63,10 @@ func TestInvalidHealthNamesTheFailedStep(t *testing.T) {
 	}
 }
 
-// A foreground job session and a changed coexisting service are found by
-// comparing with the approval, not by a failed read.
+// A changed coexisting service is found by comparing with the approval, not
+// by a failed read.
 func TestRefusedObservationNamesTheStep(t *testing.T) {
 	for step, change := range map[string]func(*Observation){
-		"console":     func(o *Observation) { o.ConsoleAdmissible = false },
 		"persistence": func(o *Observation) { o.Persistence.Valid = false },
 		"coexistence": func(o *Observation) { o.Coexistence = &CoexistenceState{} },
 		"approval":    func(o *Observation) { o.Boot = digest([]byte("another boot")) },

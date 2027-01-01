@@ -709,6 +709,7 @@ var blockerText = map[string]string{
 	"worker_admission_inconclusive":        "the worker refused an inconclusive admission",
 	"service_disk_budget_exceeded":         "macserve uses more than its disk budget",
 	"service_disk_reservation_unavailable": "macserve's disk budget has no room for one more job",
+	"console_not_admissible":               "an account other than the owner holds the screen; running jobs finish, new ones wait",
 	"host_memory_pressure":                 "the Mac is under memory pressure",
 }
 
@@ -754,6 +755,9 @@ func (s *state) healthChecks() {
 		s.set("disk", Warn, usage+"; no room for one more job", "Wait for retention cleanup before the next build.")
 	default:
 		s.set("disk", Pass, usage, "")
+	}
+	if h.BoundaryValidated && h.ConsoleRefused {
+		blockers = append(blockers, "console_not_admissible")
 	}
 	if h.BoundaryValidated && h.MemoryPressure {
 		blockers = append(blockers, "host_memory_pressure")

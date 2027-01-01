@@ -148,7 +148,6 @@ func TestMaintenanceInvariantsEvaluateRequiresEveryFact(t *testing.T) {
 		"persistence never verified": func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.Persistence.LastVerified = time.Time{} },
 		"identity":                   func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.IdentityValid = false },
 		"baseline":                   func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.BaselineValid = false },
-		"console":                    func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.ConsoleAdmissible = false },
 		"accounting":                 func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.AccountedBytes = -1 },
 		"boot":                       func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.Boot = "" },
 		"baseline digest":            func(_ *Qualification, _ *BoundaryEvidence, o *Observation) { o.BaselineSHA256 = "" },
