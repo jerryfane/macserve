@@ -84,7 +84,7 @@ func TestApplyJobQoSRevertsOnlySelfDemoted(t *testing.T) {
 	r.qosProcess = func(_ context.Context, p processSample, mode string) (bool, error) {
 		calls = append(calls, qosCall{pid: p.pid, mode: mode})
 		if mode == "background" && p.pid == 200 {
-			return false, nil // already background from taskpolicy
+			return false, nil // already background by its own choice
 		}
 		return true, nil
 	}

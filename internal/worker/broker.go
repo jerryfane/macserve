@@ -655,7 +655,7 @@ func PrivateJobExec(args []string) error {
 	if err := os.Chdir(args[2]); err != nil {
 		return err
 	}
-	executable, argv := backgroundCommand(args[3], args[4:])
+	executable, argv := lowPriorityCommand(args[3], args[4:])
 	return syscall.Exec(executable, append([]string{executable}, argv...), os.Environ())
 }
 

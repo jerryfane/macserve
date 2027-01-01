@@ -722,7 +722,7 @@ func TestRealHostEndToEnd(t *testing.T) {
 	options := Options{Root: filepath.Join(tmp, "broker"), ExportRoot: filepath.Join(tmp, "exports"), WorkspaceRoot: filepath.Join(tmp, "workspaces"), JobUID: uint32(h.uid), JobGID: uint32(gid), OwnerUID: uint32(h.uid), HelperPath: "/nonexistent/macserve-helper", CleanupTimeout: 2 * time.Minute}
 	runner := nativeRunnerFor(options)
 	runner.command = func(command Command) *exec.Cmd {
-		executable, argv := backgroundCommand(command.Executable, command.Args)
+		executable, argv := lowPriorityCommand(command.Executable, command.Args)
 		return exec.Command(executable, argv...)
 	}
 	runner.launchDir = ""

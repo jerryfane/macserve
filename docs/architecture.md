@@ -54,7 +54,7 @@ PF enforcement may be a separately reviewed future opt-in; it is not implemented
   cancellation it requests and each readiness change, and maintenance each invalid health record it publishes, on
   timestamped stderr lines ([configuration](configuration.md)).
 - `internal/worker`: exclusive execution, verified full-tree source extraction, pinned toolchain/runtime checks,
-  per-job environments and owned simulators, background scheduling and dedicated-job-UID process cleanup,
+  per-job environments and owned simulators, low-priority scheduling and dedicated-job-UID process cleanup,
   including descendants that leave their process group/session. The memory budget charges the summed
   `phys_footprint` of the job UID's live processes above the same sum sampled immediately before the job's
   first command (the always-logged-in GUI session's footprint, which includes compressed and swapped memory),

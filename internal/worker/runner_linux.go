@@ -4,7 +4,7 @@ package worker
 
 import "context"
 
-func backgroundCommand(executable string, args []string) (string, []string) {
+func lowPriorityCommand(executable string, args []string) (string, []string) {
 	wrapped := make([]string, 0, 3+len(args))
 	wrapped = append(wrapped, "-n", "10", executable)
 	wrapped = append(wrapped, args...)
