@@ -16,6 +16,8 @@ const (
 	stepPersistence   = "persistence"
 	stepCensus        = "census"
 	stepCoexistence   = "coexistence"
+	stepAdmission     = "worker_admission"
+	stepMemory        = "memory"
 	// stepOther is a failure no step claimed.
 	stepOther = "other"
 )

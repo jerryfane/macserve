@@ -80,6 +80,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 	for {
 		started := time.Now()
 		current, err := LoadConfig(c.path)
+		err = inStep(stepConfiguration, err)
 		interval := 10 * time.Second
 		var h health.Health
 		if err == nil {
@@ -96,7 +97,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 			cancel()
 		}
 		if err != nil {
-			// The published health carries no reason; keep it diagnosable.
+			// Published health names at most the step; the error is only here.
 			log.Printf("macserve maintenance: probe failed: %v\n", err)
 			if h.CheckedAt.IsZero() {
 				h, _ = Evaluate(time.Now(), Qualification{}, BoundaryEvidence{}, Observation{})

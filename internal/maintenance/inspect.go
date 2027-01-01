@@ -87,7 +87,7 @@ func observe(ctx context.Context, c Config, bg *background) (health.Health, erro
 	invalid, _ := Evaluate(time.Now(), Qualification{}, BoundaryEvidence{}, Observation{})
 	opts, err := persistenceOptions(c)
 	if err != nil {
-		return invalid, err
+		return invalid, inStep(stepConfiguration, err)
 	}
 	status, statusErr := worker.PersistenceAttestationStatus(ctx, opts)
 	if statusErr != nil {
@@ -115,6 +115,8 @@ func observe(ctx context.Context, c Config, bg *background) (health.Health, erro
 	}
 	o, err := inspect(ctx, c, bg)
 	if err != nil {
+		// Every later step of inspect names itself; what is left reads the
+		// deployment's configuration.
 		return invalid, inStep(stepConfiguration, err)
 	}
 	o.BoundaryEvidenceSHA256 = digest(edata)
@@ -208,7 +210,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			// reports a worker that keeps refusing admission inconclusively.
 			obs.AdmissionInconclusive, err = worker.ReadAdmissionInconclusive(wc.Root)
 			if err != nil {
-				return err
+				return inStep(stepAdmission, err)
 			}
 			if err = hostguard.RootConfig(cc.ProfilesFile); err != nil {
 				return err
@@ -221,7 +223,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			// digests are sha256 of each normalized template's JSON.
 			obs.Profiles = registry.Digests()
 			obs.MemoryPressure, err = memoryPressure()
-			return err
+			return inStep(stepMemory, err)
 		},
 		census: accountBytes,
 		postCensus: func(postCtx context.Context, inputs protectedInputs) (CoexistenceState, error) {
