@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jerryfane/macserve/internal/health"
 	"github.com/jerryfane/macserve/internal/worker"
 )
 
@@ -218,7 +219,12 @@ func TestOldQualificationSchemasRejected(t *testing.T) {
 // rest on, still refuses it.
 func TestForegroundJobConsoleStopsAdmissionOnly(t *testing.T) {
 	now, q, e, o := approvedFixture()
-	h, err := refuseConsole(Evaluate(now, q, e, o))
+	checked := func() (health.Health, error) {
+		return check(t.Context(), Config{path: "maintenance.json"}, func(context.Context, Config, *background) (health.Health, error) {
+			return Evaluate(now, q, e, o)
+		})
+	}
+	h, err := checked()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +239,7 @@ func TestForegroundJobConsoleStopsAdmissionOnly(t *testing.T) {
 	if blockers, cancel := healthBlockers(h, 3); blockers != "console_not_admissible" || cancel {
 		t.Fatalf("foreground job session: blockers %s cancel %t", blockers, cancel)
 	}
-	if _, err = refuseConsole(h, nil); err == nil {
+	if _, err = checked(); err == nil {
 		t.Fatal("Check accepts a foreground job session")
 	}
 	// A real finding during the switch still cancels.

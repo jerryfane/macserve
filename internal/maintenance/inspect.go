@@ -51,15 +51,16 @@ func publish(path string, h health.Health) error {
 // Check evaluates the installed approval against live state once, without
 // publishing health. It requires macOS root and a protected loaded config.
 func Check(ctx context.Context, c Config) (health.Health, error) {
+	return check(ctx, c, observe)
+}
+
+// check also refuses valid health observed with a console that is not
+// admissible: a running job may finish under it, an approval may not rest on it.
+func check(ctx context.Context, c Config, observe func(context.Context, Config, *background) (health.Health, error)) (health.Health, error) {
 	if c.path == "" {
 		return health.Health{}, errors.New("check requires protected configuration")
 	}
-	return refuseConsole(observe(ctx, c, nil))
-}
-
-// refuseConsole refuses valid health observed with a console that is not
-// admissible: a running job may finish under it, an approval may not rest on it.
-func refuseConsole(h health.Health, err error) (health.Health, error) {
+	h, err := observe(ctx, c, nil)
 	if err == nil && h.ConsoleRefused {
 		err = errors.New("an account other than the owner holds the console")
 	}
@@ -240,8 +241,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return worker.JobTempDir(tempCtx, wc.JobUID, wc.JobGID)
 		},
 		console: func() bool {
-			// Recorded, not refused: health stays publishable and is invalid while a
-			// foreground job session (or any non-owner account) owns the console.
+			// Recorded, not refused (Observation.ConsoleAdmissible).
 			return hostguard.CheckConsole(wc.OwnerUID) == nil
 		},
 		readProtected: func() (protectedInputs, error) {
