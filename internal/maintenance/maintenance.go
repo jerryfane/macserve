@@ -59,9 +59,10 @@ func protectedRead(path string) ([]byte, error) {
 func LoadConfig(path string) (Config, error) {
 	data, err := protectedRead(path)
 	if err != nil {
-		return Config{}, err
+		return Config{}, inStep(stepConfiguration, err)
 	}
-	return parseConfig(data, path)
+	c, err := parseConfig(data, path)
+	return c, inStep(stepConfiguration, err)
 }
 
 // parseConfig decodes and validates the maintenance config read from path.
