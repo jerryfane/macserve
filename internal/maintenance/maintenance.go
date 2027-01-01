@@ -57,11 +57,11 @@ func protectedRead(path string) ([]byte, error) {
 	return data, nil
 }
 func LoadConfig(path string) (Config, error) {
+	var c Config
 	data, err := protectedRead(path)
-	if err != nil {
-		return Config{}, inStep(stepConfiguration, err)
+	if err == nil {
+		c, err = parseConfig(data, path)
 	}
-	c, err := parseConfig(data, path)
 	return c, inStep(stepConfiguration, err)
 }
 

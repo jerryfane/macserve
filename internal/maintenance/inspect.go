@@ -80,7 +80,7 @@ func midPersistenceStatus(ctx context.Context, opts worker.Options, read func(co
 	return status, nil
 }
 
-// midReads are the reads of a probe between the GUI baseline and the census.
+// midReads are the reads of a probe that follow the GUI baseline.
 type midReads struct {
 	persistence func(context.Context) (worker.PersistenceAttestationMetadata, error)
 	admission   func() (*worker.AdmissionInconclusive, error)

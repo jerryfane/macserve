@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,27 @@ func TestFailedMidReadNamesItself(t *testing.T) {
 			}
 			requireFinding(t, err, step, secret)
 		})
+	}
+}
+
+// A read that is not recorded would publish its zero value, such as no memory
+// pressure on a host under pressure (#504).
+func TestMidReadsAreRecorded(t *testing.T) {
+	want := Observation{
+		Persistence:           worker.PersistenceAttestationMetadata{Valid: true, Reason: "invented"},
+		AdmissionInconclusive: &worker.AdmissionInconclusive{Reason: "child persists"},
+		Profiles:              map[string]string{"invented": "digest"},
+		MemoryPressure:        true,
+	}
+	var got Observation
+	err := midReads{
+		persistence: func(context.Context) (worker.PersistenceAttestationMetadata, error) { return want.Persistence, nil },
+		admission:   func() (*worker.AdmissionInconclusive, error) { return want.AdmissionInconclusive, nil },
+		profiles:    func() (map[string]string, error) { return want.Profiles, nil },
+		memory:      func() (bool, error) { return want.MemoryPressure, nil },
+	}.observe(t.Context(), &got)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("recorded %+v, %v; want %+v", got, err, want)
 	}
 }
 
