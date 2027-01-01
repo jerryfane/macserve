@@ -39,6 +39,11 @@ type GateState struct {
 	// maintenance probes that failed without evidence (Health.ProbeFailures);
 	// 0 for any other record.
 	ProbeFailures int `json:"probe_failures,omitempty"`
+	// HostCheck says why isolation_unavailable blocks: the step that failed
+	// in the maintenance probe (Health.Finding), or what is wrong with the
+	// record itself (record_unreadable, record_expired, record_refused).
+	// Empty without that blocker.
+	HostCheck string `json:"host_check,omitempty"`
 }
 
 const (
@@ -135,6 +140,10 @@ type Health struct {
 	// LastValidAt is set only with ProbeFailures: the checked_at of the
 	// last valid health whose facts the record carries.
 	LastValidAt time.Time `json:"last_valid_at,omitzero"`
+	// Finding is set only in an invalid record: the probe step that failed,
+	// one of the maintenance daemon's fixed names, or starting or stopping
+	// for the daemon itself. The error is in the daemon's log only.
+	Finding string `json:"finding,omitempty"`
 }
 
 // MaxProbeOutage bounds how long the facts of the last valid health may be
@@ -220,12 +229,17 @@ func (g *Guard) Check(ctx context.Context) (GateState, error) {
 	health, err := g.readHealth(g.options.HealthFile)
 	if err != nil {
 		fail("isolation_unavailable", true)
+		state.HostCheck = "record_unreadable"
 	} else {
 		state.UsedBytes = LaneAccountedBytes(health)
 		state.ProductsBytes = health.AccountedBytes - state.UsedBytes
 		state.ProbeFailures = health.ProbeFailures
-		for _, b := range HealthBlockers(health, g.options.Now(), g.options.JobUID, g.options.Profiles, g.options.Lanes) {
+		now := g.options.Now()
+		for _, b := range HealthBlockers(health, now, g.options.JobUID, g.options.Profiles, g.options.Lanes) {
 			fail(b.Name, b.Cancel)
+			if b.Name == "isolation_unavailable" {
+				state.HostCheck = refusedRecord(health, now)
+			}
 		}
 	}
 	if g.options.PauseFile != "" {
@@ -239,6 +253,18 @@ func (g *Guard) Check(ctx context.Context) (GateState, error) {
 	state.Ready = len(state.Blockers) == 0
 	state.CapacityOnly = state.CancelActive && !trust
 	return state, nil
+}
+
+// refusedRecord says why HealthBlockers refuses health with
+// isolation_unavailable at now (GateState.HostCheck).
+func refusedRecord(health Health, now time.Time) string {
+	switch {
+	case health.Finding != "":
+		return health.Finding
+	case !health.ExpiresAt.After(now):
+		return "record_expired"
+	}
+	return "record_refused"
 }
 
 // A Blocker is one reason the readiness gate refuses admission; Cancel

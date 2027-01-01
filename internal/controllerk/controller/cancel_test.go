@@ -73,6 +73,25 @@ func TestHostReadinessCancelRecordsBlockers(t *testing.T) {
 	}
 }
 
+// A job cancelled because the gate refused the host record says why (#498).
+func TestHostRecordCancelRecordsItsCause(t *testing.T) {
+	f := newRuntime(t)
+	lease := f.lease(t, model.Build)
+	logs := captureLog(t)
+	ctx := context.Background()
+	f.controller.options.Gate = func(context.Context) (health.GateState, error) {
+		return health.GateState{CancelActive: true, Blockers: []string{"isolation_unavailable"}, FreeBytes: 7, UsedBytes: -1, HostCheck: "census"}, nil
+	}
+	f.controller.checkActive(ctx)
+	job, err := f.db.Get(ctx, lease.Job.ID)
+	if err != nil || job.CancelReason == nil || job.CancelReason.Detail != "free_bytes=7 used_bytes=-1 host_check=census" {
+		t.Fatalf("cause: %+v %v", job.CancelReason, err)
+	}
+	if line := "controller readiness: ready=false cancel_active=true blockers=isolation_unavailable host_check=census active_job=" + job.ID; !strings.Contains(logs.String(), line) {
+		t.Fatalf("controller log:\n%s", logs)
+	}
+}
+
 // Probes that fail without evidence block admission and keep the running job
 // until the gate cancels (the last valid health expired); the job's cause and
 // the log name the count (#53).

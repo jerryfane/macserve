@@ -94,14 +94,18 @@ func Evaluate(now time.Time, q Qualification, e BoundaryEvidence, o Observation)
 	if o.AdmissionInconclusive != nil {
 		h.AdmissionInconclusive = o.AdmissionInconclusive.Reason
 	}
-	fail := func() (health.Health, error) {
-		return h, errors.New("maintenance qualification or live observation mismatch")
+	failIn := func(step string) (health.Health, error) {
+		return h, inStep(step, errors.New("maintenance qualification or live observation mismatch: "+step))
 	}
+	fail := func() (health.Health, error) { return failIn(stepApproval) }
 	if !o.Persistence.Valid || o.Persistence.NeedsReview || !o.Persistence.RevokedAt.IsZero() || o.Persistence.LastVerified.IsZero() || o.Persistence.LastVerified.After(now) {
+		return failIn(stepPersistence)
+	}
+	if q.Schema != RecordSchema || e.Schema != RecordSchema || q.JobUID < 501 || q.JobUID != o.JobUID || e.JobUID != o.JobUID || q.ApprovedAt.IsZero() || q.ApprovedAt.After(now) || e.RecordedAt.IsZero() || e.RecordedAt.After(q.ApprovedAt) || e.Boot != q.Boot || !o.IdentityValid || !o.BaselineValid || o.AccountedBytes < 0 {
 		return fail()
 	}
-	if q.Schema != RecordSchema || e.Schema != RecordSchema || q.JobUID < 501 || q.JobUID != o.JobUID || e.JobUID != o.JobUID || q.ApprovedAt.IsZero() || q.ApprovedAt.After(now) || e.RecordedAt.IsZero() || e.RecordedAt.After(q.ApprovedAt) || e.Boot != q.Boot || !o.IdentityValid || !o.BaselineValid || !o.ConsoleAdmissible || o.AccountedBytes < 0 {
-		return fail()
+	if !o.ConsoleAdmissible {
+		return failIn(stepConsole)
 	}
 	for _, pair := range [][2]string{{q.Boot, o.Boot}, {q.BaselineSHA256, o.BaselineSHA256}, {q.BoundaryEvidenceSHA256, o.BoundaryEvidenceSHA256}} {
 		if !validDigest(pair[0]) || pair[0] != pair[1] {
@@ -112,7 +116,7 @@ func Evaluate(now time.Time, q Qualification, e BoundaryEvidence, o Observation)
 		return fail()
 	}
 	if err := ValidateCoexistenceEvidence(*e.Coexistence, *o.Coexistence); err != nil {
-		return fail()
+		return failIn(stepCoexistence)
 	}
 	if !maps.Equal(q.Profiles, o.Profiles) {
 		return fail()

@@ -95,33 +95,33 @@ func observe(ctx context.Context, c Config, bg *background) (health.Health, erro
 	}
 	invalid, _ = Evaluate(time.Now(), Qualification{}, BoundaryEvidence{}, Observation{Persistence: status})
 	if statusErr != nil {
-		return invalid, statusErr
+		return invalid, inStep(stepPersistence, statusErr)
 	}
 	qdata, err := protectedRead(c.QualificationFile)
 	if err != nil {
-		return invalid, err
+		return invalid, inStep(stepApproval, err)
 	}
 	var q Qualification
 	if err = decode(qdata, &q); err != nil {
-		return invalid, err
+		return invalid, inStep(stepApproval, err)
 	}
 	edata, err := protectedRead(c.BoundaryEvidenceFile)
 	if err != nil {
-		return invalid, err
+		return invalid, inStep(stepApproval, err)
 	}
 	var e BoundaryEvidence
 	if err = decode(edata, &e); err != nil {
-		return invalid, err
+		return invalid, inStep(stepApproval, err)
 	}
 	o, err := inspect(ctx, c, bg)
 	if err != nil {
-		return invalid, err
+		return invalid, inStep(stepConfiguration, err)
 	}
 	o.BoundaryEvidenceSHA256 = digest(edata)
 	for p, old := range map[string][]byte{c.QualificationFile: qdata, c.BoundaryEvidenceFile: edata} {
 		b, err := protectedRead(p)
 		if err != nil || !bytes.Equal(b, old) {
-			return invalid, fmt.Errorf("approval input changed: %s", p)
+			return invalid, inStep(stepApproval, fmt.Errorf("approval input changed: %s", p))
 		}
 	}
 	return Evaluate(time.Now(), q, e, o)
@@ -202,7 +202,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			var err error
 			obs.Persistence, err = midPersistenceStatus(midCtx, opts, worker.PersistenceAttestationStatus)
 			if err != nil {
-				return err
+				return inStep(stepPersistence, err)
 			}
 			// Recorded, not refused: health stays valid and the controller's gate
 			// reports a worker that keeps refusing admission inconclusively.
@@ -229,7 +229,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			for p, old := range map[string][]byte{wc.BaselinePath: inputs.baseline, wc.PersistencePath: inputs.persistence} {
 				b, err := protectedRead(p)
 				if err != nil || !bytes.Equal(b, old) {
-					return CoexistenceState{}, fmt.Errorf("approval input changed: %s", p)
+					return CoexistenceState{}, inStep(stepApproval, fmt.Errorf("approval input changed: %s", p))
 				}
 			}
 			return ObserveCoexistence(postCtx, c)
@@ -295,12 +295,12 @@ func (p inspectPhase) run(
 		censusBudget = syncCensusBudget
 	}
 	if err := p.identity(); err != nil {
-		return CoexistenceState{}, err
+		return CoexistenceState{}, inStep(stepIdentity, err)
 	}
 	if p.jobTempDir != nil {
 		tmpDir, err := p.jobTempDir(ctx)
 		if err != nil {
-			return CoexistenceState{}, fmt.Errorf("mutable census job temp dir: %w", err)
+			return CoexistenceState{}, inStep(stepCensus, fmt.Errorf("mutable census job temp dir: %w", err))
 		}
 		roots = append(slices.Clone(roots), tmpDir)
 	}
@@ -310,12 +310,12 @@ func (p inspectPhase) run(
 		o.ConsoleAdmissible = p.console()
 		inputs, err := p.readProtected()
 		if err != nil {
-			return CoexistenceState{}, err
+			return CoexistenceState{}, inStep(stepApproval, err)
 		}
 		o.BaselineSHA256 = digest(inputs.baseline)
 		o.Boot, o.BaselineExited, err = bg.baseline.check(ctx, baselinePath, persistencePath, inputs.baseline, inputs.persistence, jobUID)
 		if err != nil {
-			return CoexistenceState{}, err
+			return CoexistenceState{}, inStep(stepGUIBaseline, err)
 		}
 		o.BaselineValid = true
 		if err = p.mid(ctx, o); err != nil {
@@ -323,12 +323,13 @@ func (p inspectPhase) run(
 		}
 		o.AccountedBytes, o.ProductsBytes, err = bg.census.account(ctx, roots, jobHome, jobUID)
 		if err != nil {
-			return CoexistenceState{}, err
+			return CoexistenceState{}, inStep(stepCensus, err)
 		}
 		if err = ctx.Err(); err != nil {
-			return CoexistenceState{}, fmt.Errorf("inspection after the census: %w", err)
+			return CoexistenceState{}, inStep(stepCensus, fmt.Errorf("inspection after the census: %w", err))
 		}
-		return p.postCensus(ctx, inputs)
+		coexistence, err := p.postCensus(ctx, inputs)
+		return coexistence, inStep(stepCoexistence, err)
 	}
 	censusCtx, censusCancel := context.WithTimeout(ctx, censusBudget)
 	o.AccountedBytes, o.ProductsBytes, err = p.census(censusCtx, roots, jobHome, jobUID)
