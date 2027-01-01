@@ -44,7 +44,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 	}
 	var probes probeRecord
 	var report healthReport
-	invalid := func(cause string) error {
+	invalid := func(step string) error {
 		o := Observation{}
 		if opts, err := persistenceOptions(c); err == nil {
 			// Also runs in defer after Run's ctx is canceled so shutdown health
@@ -55,16 +55,17 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 			}
 		}
 		h, _ := Evaluate(time.Now(), Qualification{}, BoundaryEvidence{}, o)
+		h.Finding = step
 		if err := publish(healthPath, h); err != nil {
 			return err
 		}
-		report.failed(h, probes.lastValid, cause)
+		report.failed(h, probes.lastValid, "maintenance "+step)
 		return nil
 	}
-	if err := invalid("maintenance starting"); err != nil {
+	if err := invalid(stepStarting); err != nil {
 		return err
 	}
-	defer func() { _ = invalid("maintenance stopping") }()
+	defer func() { _ = invalid(stepStopping) }()
 	monitorCtx, stopMonitor := context.WithCancel(ctx)
 	monitorDone := make(chan struct{})
 	go func() {
@@ -106,7 +107,7 @@ func Run(ctx context.Context, c Config, scanLog io.Writer) error {
 		if err != nil && ctx.Err() != nil {
 			// The daemon is stopping: whatever the probe returned is not a
 			// failure without evidence, so it never republishes valid health.
-			failure = fmt.Errorf("maintenance stopping: %v", err)
+			failure = inStep(stepStopping, fmt.Errorf("maintenance stopping: %v", err))
 		}
 		h = probes.publication(h, failure, time.Now())
 		if pubErr := publish(healthPath, h); pubErr != nil {
@@ -149,7 +150,8 @@ func outageBound(configured time.Duration) time.Duration {
 // (carried: the gate blocks admission only), or once the bound has passed
 // publishes invalid h with the count. Any other failure is a finding: it
 // publishes invalid h and forgets the last valid health, so the next
-// failure of any kind cannot carry it either.
+// failure of any kind cannot carry it either. Invalid health names the step
+// that failed (Health.Finding).
 func (r *probeRecord) publication(h health.Health, err error, now time.Time) health.Health {
 	switch {
 	case err == nil:
@@ -157,9 +159,11 @@ func (r *probeRecord) publication(h health.Health, err error, now time.Time) hea
 		return h
 	case !withoutEvidence(err) || !r.lastValid.BoundaryValidated:
 		r.lastValid, r.failures = health.Health{}, 0
+		h.Finding = failedStep(err)
 		return h
 	}
 	r.failures++
+	h.Finding = failedStep(err)
 	if bound := outageBound(r.outage); keepLastValid(err, r.lastValid, now) && now.Before(r.lastValid.CheckedAt.Add(bound)) {
 		h = carried(r.lastValid, now, bound)
 	}

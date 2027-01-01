@@ -68,6 +68,33 @@ func TestReadinessRequiresCurrentQualifiedBoundary(t *testing.T) {
 		})
 	}
 }
+
+// The gate says why it refuses the host record, so that a cancelled job can
+// (#498); a record it accepts names nothing.
+func TestRefusedHostRecordNamesItsCause(t *testing.T) {
+	for want, change := range map[string]func(*Guard, *Health){
+		"": func(*Guard, *Health) {},
+		"census": func(_ *Guard, h *Health) {
+			h.BoundaryValidated = false
+			if err := json.Unmarshal([]byte(`{"finding":"census"}`), h); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"record_expired": func(_ *Guard, h *Health) { h.ExpiresAt = h.CheckedAt },
+		"record_refused": func(_ *Guard, h *Health) { h.JobUID = 503 },
+		"record_unreadable": func(g *Guard, _ *Health) {
+			g.readHealth = func(string) (Health, error) { return Health{}, errors.New("gone") }
+		},
+	} {
+		g, h, _ := readyGuard(t)
+		change(g, h)
+		state, err := g.Check(context.Background())
+		if err != nil || state.HostCheck != want || state.CancelActive != (want != "") {
+			t.Fatalf("want host check %q: %+v %v", want, state, err)
+		}
+	}
+}
+
 func TestPersistenceAttestationPausesAdmission(t *testing.T) {
 	for _, scenario := range []string{"missing", "revoked", "review", "future"} {
 		t.Run(scenario, func(t *testing.T) {

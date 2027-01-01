@@ -529,10 +529,14 @@ Every stderr line of the controller, worker and maintenance daemons
 (`/Library/macserve/var/controller/log/controller.err.log`, `/Library/macserve/var/broker/log/worker.err.log` and
 `maintenance.err.log`) starts with its RFC 3339 UTC time in milliseconds, e.g. `2026-11-07T03:16:26.412Z`, so a
 cancellation can be placed against its cause. The controller logs `controller readiness: ready=… cancel_active=…
-blockers=… [probe_failures=N] active_job=<id>[,<id>…]` at its first readiness evaluation and whenever the outcome
+blockers=… [probe_failures=N] [host_check=…] active_job=<id>[,<id>…]` at its first readiness evaluation and whenever the outcome
 changes, and `controller job cancellation requested: job=… source=… blockers=… detail=…` for each cancellation it
 requests itself (deadline, readiness, gate error, log limit, shutdown), naming the cause recorded as the job's
-`cancel_reason`; a readiness cancellation for failed probes ends its detail with `probe_failures=N`. For every client
+`cancel_reason`; a readiness cancellation for failed probes adds `probe_failures=N` to its detail, one with
+`isolation_unavailable` adds `host_check=…`: the probe step that failed (`identity`, `console`, `gui_baseline`,
+`persistence`, `census`, `coexistence`, `approval`, `configuration`, `other`), `starting` or `stopping` for the
+maintenance daemon itself, or `record_expired`, `record_unreadable` or `record_refused` for the health record. The
+error itself is only in the maintenance log, because it can name files of another repository's job. For every client
 `POST /v1/jobs/{id}/cancel`, recorded or refused, it logs `controller client cancel: job=… principal="…" remote=…
 ua="…" xff="…" forwarded="…" keyring="…" reason="…" request_id=… result="state=…"` (or `result="error=…"`): the TCP
 peer, the caller's headers sanitized and bounded to 256 bytes each, `keyring` the names (never the values) of any
