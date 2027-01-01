@@ -121,24 +121,37 @@ func TestApplyJobQoSNormalRestoresInheritedBackground(t *testing.T) {
 	if err := apply("", 3); err == nil {
 		t.Fatal("failed restore reported no error")
 	}
-	forked := false
+	// A new background request covers the processes already restored.
+	if err := apply("background", 3); err != nil {
+		t.Fatal(err)
+	}
+	for pid, bg := range background {
+		if !bg {
+			t.Errorf("process %d stayed at normal QoS", pid)
+		}
+	}
+	if err := apply("", 3); err == nil {
+		t.Fatal("failed restore reported no error")
+	}
+	// Each pass restores a process that has just forked another.
 	onNormal = func(pid int) error {
-		if pid == 202 && !forked {
-			forked = true
-			fork(203, 202) // while the first pass runs
+		if pid < 205 {
+			fork(pid+1, pid)
 		}
 		return nil
 	}
-	if err := apply("", 4); err != nil {
-		t.Fatal(err)
+	for range 4 { // 202 to 205
+		if err := apply("", 1); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for pid, bg := range background {
 		if bg {
 			t.Errorf("process %d stayed in background QoS", pid)
 		}
 	}
-	if err := apply("", 0); err != nil { // nothing left to restore
-		t.Fatal(err)
+	if err := apply("", 0); err != nil || len(r.qosApplied) != 0 {
+		t.Fatalf("finished restore: err=%v, still tracked: %v", err, r.qosApplied)
 	}
 }
 

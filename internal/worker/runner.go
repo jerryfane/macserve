@@ -86,7 +86,7 @@ type nativeRunner struct {
 	controlMu   sync.Mutex
 	pausedJobs  map[string]bool
 	pausedProcs map[string]map[processInstance]bool
-	qosApplied  map[string]map[processInstance]bool // set while a job is in background QoS
+	qosApplied  map[string]*jobQoS // from the first background request until the job is back to normal
 	// cleanupConfirm is how long a protected cleanup keeps re-listing and
 	// SIGKILLing its group after the signalling window before its verdict
 	// (cleanupProtectedGroup). NewNativeRunner sets it from

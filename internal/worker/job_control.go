@@ -305,35 +305,36 @@ func (r *nativeRunner) SetJobPaused(ctx context.Context, jobID string, paused bo
 // out again. A forked child inherits the setting from its parent, so "normal"
 // restores every current process of the job, not only those set here. That
 // never lifts a process that chose background itself: the kernel keeps its own
-// setting apart. A failed restore is retried on the next heartbeat.
+// setting apart.
+//
+// Each heartbeat makes one pass over the processes not yet set. The job is back
+// to normal only after a pass that found none: a process forked before its
+// parent was restored shows up in the next pass.
 func (r *nativeRunner) ApplyJobQoS(ctx context.Context, jobID string, mode string) error {
 	if jobID == "" || r.qosProcess == nil {
 		return nil
 	}
+	background := mode == "background"
 	r.controlMu.Lock()
-	applied := r.qosApplied[jobID]
-	r.controlMu.Unlock()
-	if mode == "background" {
-		if applied == nil {
-			applied = map[processInstance]bool{}
-			r.controlMu.Lock()
-			if r.qosApplied == nil {
-				r.qosApplied = map[string]map[processInstance]bool{}
-			}
-			r.qosApplied[jobID] = applied
-			r.controlMu.Unlock()
-		}
-		return r.setJobQoS(ctx, jobID, mode, applied)
-	}
-	if applied == nil {
+	state := r.qosApplied[jobID]
+	if state == nil && !background {
+		r.controlMu.Unlock()
 		return nil
 	}
-	// The second pass catches children forked before their parent was restored.
-	restored := map[processInstance]bool{}
-	for range 2 {
-		if err := r.setJobQoS(ctx, jobID, "normal", restored); err != nil {
-			return err
+	if state == nil || state.background != background {
+		state = &jobQoS{background: background, done: map[processInstance]bool{}}
+		if r.qosApplied == nil {
+			r.qosApplied = map[string]*jobQoS{}
 		}
+		r.qosApplied[jobID] = state
+	}
+	r.controlMu.Unlock()
+	if !background {
+		mode = "normal"
+	}
+	found, err := r.setJobQoS(ctx, jobID, mode, state.done)
+	if err != nil || found || background {
+		return err
 	}
 	r.controlMu.Lock()
 	delete(r.qosApplied, jobID)
@@ -342,18 +343,18 @@ func (r *nativeRunner) ApplyJobQoS(ctx context.Context, jobID string, mode strin
 }
 
 // setJobQoS sets mode on the job's current processes that are not in done, and
-// adds them to it.
-func (r *nativeRunner) setJobQoS(ctx context.Context, jobID, mode string, done map[processInstance]bool) error {
+// adds them to it. It reports whether there were any.
+func (r *nativeRunner) setJobQoS(ctx context.Context, jobID, mode string, done map[processInstance]bool) (found bool, firstErr error) {
 	mine, err := r.jobProcesses(ctx, jobID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	var firstErr error
 	for _, p := range mine {
 		key := processInstance{p.pid, p.start}
 		if done[key] {
 			continue
 		}
+		found = true
 		if err := r.qosProcess(ctx, p, mode); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -362,7 +363,7 @@ func (r *nativeRunner) setJobQoS(ctx context.Context, jobID, mode string, done m
 		}
 		done[key] = true
 	}
-	return firstErr
+	return found, firstErr
 }
 
 func (r *nativeRunner) ClearJobControl(jobID string) {
