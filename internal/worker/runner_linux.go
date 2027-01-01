@@ -4,7 +4,7 @@ package worker
 
 import "context"
 
-func backgroundCommand(executable string, args []string) (string, []string) {
+func lowPriorityCommand(executable string, args []string) (string, []string) {
 	wrapped := make([]string, 0, 3+len(args))
 	wrapped = append(wrapped, "-n", "10", executable)
 	wrapped = append(wrapped, args...)
@@ -27,6 +27,6 @@ func inspectProcesses(ctx context.Context) ([]processSample, error) {
 }
 
 // setProcessQoS is a no-op stub on Linux; Darwin applies PRIO_DARWIN_BG.
-func setProcessQoS(_ int, _ bool) (bool, error) {
-	return true, nil
+func setProcessQoS(_ int, _ bool) error {
+	return nil
 }

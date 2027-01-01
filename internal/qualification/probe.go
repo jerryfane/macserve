@@ -37,7 +37,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 // commandTimeout bounds each probe tool command. The job probe runs under
-// taskpolicy -b (background CPU and I/O), so it allows more than an
+// taskpolicy -c utility (reduced CPU and I/O), so it allows more than an
 // interactive shell would need.
 const commandTimeout = 30 * time.Second
 
@@ -78,7 +78,7 @@ const (
 	// jobProbeMode: the job probe, reached only as root launchctl asuser JOB
 	// into the job's existing GUI bootstrap and audit session, then the
 	// production _job-exec credential drop (no supplementary groups,
-	// taskpolicy -b). The report counts only when the root launcher captured it.
+	// taskpolicy). The report counts only when the root launcher captured it.
 	jobProbeMode = "asuser-background"
 	// ownerProbeMode: the owner's own account, typically over SSH.
 	ownerProbeMode = "owner"

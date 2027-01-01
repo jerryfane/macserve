@@ -156,8 +156,8 @@ Optional `signer` connects the controller to the [code signer](#code-signer).
   running (delivered) job's labelled process set, including simulator descendants that left the process group.
   `background` is re-applied on each worker heartbeat (5 s) so newly spawned simulator processes are demoted too,
   and auto-reverts to `normal` 30 minutes after the last `background` request. `normal` stops re-applying and
-  clears `PRIO_DARWIN_BG` only on processes the qos verb itself demoted, leaving the job command tree's original
-  `taskpolicy -b -c background` untouched. Allowed for any job kind; does not extend deadlines. Every request is
+  clears that setting on all current processes of the job. The job command tree's `taskpolicy -c utility` clamp stays,
+  and so does a background setting that a process chose itself. Allowed for any job kind; does not extend deadlines. Every request is
   audit-logged with caller provenance.
 - Per-job admin pause/resume (v0.1.87, feature `admin_job_pause`): `POST /v1/admin/jobs/{id}/pause` and
   `POST /v1/admin/jobs/{id}/resume` (scope `service:admin`, empty body or `{}`) pause and resume a running plain
@@ -626,10 +626,14 @@ observation that finds something is reported by every probe until a newer one co
 other baseline or persistence records is never reused, and every other health fact is still observed by each
 probe. The free-disk floors above are checked by the controller itself every second and do not depend on it.
 
-The maintenance daemon runs at launchd `ProcessType=Standard` (with `Nice=10`), not `Background`. Job commands
-run clamped to the background band (`taskpolicy -b`), while the simulators they boot run at default priority or
-above (one iOS simulator boot sampled on the Studio used about 13 cores at once). At `ProcessType=Background`
-the observer shared the jobs' band and ran only when the scheduler kept that band from starving: with four to six
+Job commands run clamped to the utility class (`taskpolicy -c utility`, scheduling priority 20), below
+default-priority work (31) such as the simulators they boot (one iOS simulator boot sampled on the Studio used about
+13 cores at once). Until #317 they ran in the background band (`taskpolicy -b`, priority 4), where three builds at
+once took 5.7 times as long on an otherwise idle Studio. An administrator can still push one running job down to
+that band with the per-job QoS call.
+
+The maintenance daemon runs at launchd `ProcessType=Standard` (with `Nice=10`), not `Background`. At
+`ProcessType=Background` the observer shared the band the jobs then ran in and ran only when the scheduler kept that band from starving: with four to six
 jobs, several of them simulator jobs, a probe's persistence-status read (about 29 `ls -lde` forks) ran past its
 5 s bound, `launchctl print` of a coexisting service past its 2 s bound and the GUI-baseline check past its 30 s
 budget; every probe for over 40 s failed without evidence, health expired and the controller cancelled every
@@ -643,8 +647,8 @@ on 2026-11-16 heartbeats timed out at 10:30Z (#167), and at 19:50Z worker `/logs
 hit the worker's 10 s request bound (#174). Each time the worker cancelled the jobs, could not prove their cleanup
 and quarantined itself until an owner restart; source exports took up to 1m22s the same day. The keyholder seals
 every completion receipt inside the worker's bounded completion request and mints the tokens source exports use,
-so it moves with them. `Nice=10` keeps each daemon below default-priority work such as the simulators, and every
-job command still runs in the background band below it; the job clamp itself is unchanged. The signer stays at
+so it moves with them. `Nice=10` keeps each daemon below default-priority work such as the simulators. Since #317 job
+commands run at the same scheduling priority as these daemons (20), no longer below them. The signer stays at
 `Background`: it runs only on an owner's signing request, outside any job's completion. launchd applies a new
 `ProcessType` only when it bootstraps the label, so an installed host takes it through the release-install that
 publishes the new plists.

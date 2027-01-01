@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -577,27 +576,22 @@ func nativeRunnerFor(options Options) *nativeRunner {
 		})
 	}
 	runner.signalProcess = runner.scope.signal
-	runner.qosProcess = func(ctx context.Context, p processSample, mode string) (bool, error) {
-		var changed bool
-		err := signalWithRetry(ctx, func(ctx context.Context) error {
+	runner.qosProcess = func(ctx context.Context, p processSample, mode string) error {
+		return signalWithRetry(ctx, func(ctx context.Context) error {
 			cmd := exec.CommandContext(ctx, options.HelperPath, "_job-qos", strconv.Itoa(p.pid), p.start, mode)
 			cmd.Dir = "/"
 			cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: options.JobUID, Gid: options.JobGID, Groups: []uint32{}}}
 			cmd.WaitDelay = inspectWaitDelay
-			stdout := &boundedBuffer{max: 128}
 			diagnostic := &boundedBuffer{max: 4096}
-			cmd.Stdout = stdout
 			cmd.Stderr = diagnostic
 			err := cmd.Run()
 			if err != nil || diagnostic.err != nil {
 				return fmt.Errorf("qos job process pid=%d start=%q mode=%s: %w; helper stderr=%q",
 					p.pid, p.start, mode, errors.Join(err, diagnostic.err), diagnostic.String())
 			}
-			changed = strings.TrimSpace(stdout.String()) == "demoted"
 			return nil
 		})
-		return changed, err
 	}
 	runner.cleanupConfirm = cmp.Or(options.ProcessCleanupTimeout, DefaultProcessCleanupTimeout)
 	runner.workspaceRoot = options.WorkspaceRoot
@@ -655,7 +649,7 @@ func PrivateJobExec(args []string) error {
 	if err := os.Chdir(args[2]); err != nil {
 		return err
 	}
-	executable, argv := backgroundCommand(args[3], args[4:])
+	executable, argv := lowPriorityCommand(args[3], args[4:])
 	return syscall.Exec(executable, append([]string{executable}, argv...), os.Environ())
 }
 
@@ -701,39 +695,29 @@ func PrivateJobQoS(args []string) error {
 	if err != nil {
 		return err
 	}
-	changed, err := qosIdentity(samples, pid, args[1], os.Geteuid(), mode, setProcessQoS)
-	if err != nil {
-		return err
-	}
-	if mode == "background" && changed {
-		_, _ = fmt.Fprintln(os.Stdout, "demoted")
-	} else {
-		_, _ = fmt.Fprintln(os.Stdout, "unchanged")
-	}
-	return nil
+	return qosIdentity(samples, pid, args[1], os.Geteuid(), mode, setProcessQoS)
 }
 
-func qosIdentity(samples []processSample, pid int, start string, uid int, mode string, apply func(int, bool) (bool, error)) (bool, error) {
+func qosIdentity(samples []processSample, pid int, start string, uid int, mode string, apply func(int, bool) error) error {
 	if uid == 0 || pid <= 1 || start == "" || (mode != "background" && mode != "normal") {
-		return false, errors.New("unsafe qos identity")
+		return errors.New("unsafe qos identity")
 	}
 	for _, p := range samples {
 		if p.pid != pid {
 			continue
 		}
 		if p.uid != uid || p.start != start {
-			return false, errors.New("qos target identity changed")
+			return errors.New("qos target identity changed")
 		}
 		if p.zombie {
-			return false, nil
+			return nil
 		}
-		changed, err := apply(pid, mode == "background")
-		if err != nil && !errors.Is(err, syscall.ESRCH) {
-			return false, fmt.Errorf("qos job process: %w", err)
+		if err := apply(pid, mode == "background"); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("qos job process: %w", err)
 		}
-		return changed, nil
+		return nil
 	}
-	return false, nil
+	return nil
 }
 
 func signalIdentity(samples []processSample, pid int, start string, uid int, sig syscall.Signal, kill func(int, syscall.Signal) error) error {

@@ -81,13 +81,12 @@ type nativeRunner struct {
 	launchDir      string
 	scope          *processScope
 	signalProcess  func(context.Context, processSample, syscall.Signal) error
-	qosProcess     func(context.Context, processSample, string) (bool, error)
+	qosProcess     func(context.Context, processSample, string) error
 	// Per-job administrative pause and QoS tracking (job_control.go).
 	controlMu   sync.Mutex
 	pausedJobs  map[string]bool
 	pausedProcs map[string]map[processInstance]bool
-	qosDemoted  map[string]map[processInstance]bool
-	qosSkipped  map[string]map[processInstance]bool
+	qosApplied  map[string]map[processInstance]bool // set while a job is in background QoS
 	// cleanupConfirm is how long a protected cleanup keeps re-listing and
 	// SIGKILLing its group after the signalling window before its verdict
 	// (cleanupProtectedGroup). NewNativeRunner sets it from

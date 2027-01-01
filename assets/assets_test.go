@@ -79,8 +79,8 @@ func TestLaunchDaemonsRemainDisabledAndSeparated(t *testing.T) {
 			if role == "controller" {
 				user, group, work = "servicecontrol", "servicecontrol", "/Library/macserve/var/controller"
 			}
-			// Every daemon here must outrank the jobs, which run clamped to
-			// the background band (taskpolicy -b). At ProcessType=Background
+			// No daemon here may run in the background band, where the jobs
+			// also ran until #317. At ProcessType=Background
 			// the health observer's probes missed their deadlines until health
 			// expired and every running job was cancelled (#145); the
 			// controller answered worker requests in over 10 s and the
@@ -787,7 +787,7 @@ func TestKeyholderLaunchDaemon(t *testing.T) {
 		"Label": "org.macserve.keyholder", "UserName": "_macserve_key", "GroupName": "_macserve_key",
 		// Standard: the controller seals every completion through it inside
 		// the worker's bounded completion request, and exports sources with
-		// its tokens, so it must outrank the background-band jobs.
+		// its tokens, so it must not run in the background band.
 		"WorkingDirectory": state, "ProcessType": "Standard",
 		"StandardOutPath": state + "/log/keyholder.out.log", "StandardErrorPath": state + "/log/keyholder.err.log",
 	} {

@@ -31,7 +31,7 @@ import (
 //
 //	macserve _job-exec JOB_UID JOB_GID / macserve _qualify-job-probe-child SESSION_ID
 //
-// (setgroups([]), setgid, setuid, then taskpolicy -b) and captures the child's
+// (setgroups([]), setgid, setuid, then taskpolicy) and captures the child's
 // report from a pipe into root-owned session files. Collect reads only those
 // files, so the report's provenance is the launcher itself: no job-account
 // process and no owner-account process can supply or replace it.

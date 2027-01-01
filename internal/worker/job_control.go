@@ -301,69 +301,66 @@ func (r *nativeRunner) SetJobPaused(ctx context.Context, jobID string, paused bo
 	return firstErr
 }
 
+// ApplyJobQoS puts a job's processes into Darwin background QoS, or takes them
+// out again. A forked child inherits the setting from its parent, so "normal"
+// restores every current process of the job, not only those set here. That
+// never lifts a process that chose background itself: the kernel keeps its own
+// setting apart. A failed restore is retried on the next heartbeat.
 func (r *nativeRunner) ApplyJobQoS(ctx context.Context, jobID string, mode string) error {
 	if jobID == "" || r.qosProcess == nil {
 		return nil
 	}
-	if mode == "background" {
-		mine, err := r.jobProcesses(ctx, jobID)
-		if err != nil {
-			return err
-		}
-		var firstErr error
-		for _, p := range mine {
-			key := processInstance{p.pid, p.start}
-			r.controlMu.Lock()
-			seen := r.qosDemoted[jobID][key] || r.qosSkipped[jobID][key]
-			r.controlMu.Unlock()
-			if seen {
-				continue
-			}
-			changed, qErr := r.qosProcess(ctx, p, "background")
-			if qErr != nil {
-				if firstErr == nil {
-					firstErr = qErr
-				}
-				continue
-			}
-			r.controlMu.Lock()
-			if changed {
-				if r.qosDemoted == nil {
-					r.qosDemoted = map[string]map[processInstance]bool{}
-				}
-				if r.qosDemoted[jobID] == nil {
-					r.qosDemoted[jobID] = map[processInstance]bool{}
-				}
-				r.qosDemoted[jobID][key] = true
-			} else {
-				if r.qosSkipped == nil {
-					r.qosSkipped = map[string]map[processInstance]bool{}
-				}
-				if r.qosSkipped[jobID] == nil {
-					r.qosSkipped[jobID] = map[processInstance]bool{}
-				}
-				r.qosSkipped[jobID][key] = true
-			}
-			r.controlMu.Unlock()
-		}
-		return firstErr
-	}
-
-	// Normal (or empty): stop re-applying and revert ONLY processes this qos
-	// verb itself demoted.
 	r.controlMu.Lock()
-	demoted := r.qosDemoted[jobID]
-	delete(r.qosDemoted, jobID)
-	delete(r.qosSkipped, jobID)
+	applied := r.qosApplied[jobID]
 	r.controlMu.Unlock()
-	if len(demoted) == 0 {
+	if mode == "background" {
+		if applied == nil {
+			applied = map[processInstance]bool{}
+			r.controlMu.Lock()
+			if r.qosApplied == nil {
+				r.qosApplied = map[string]map[processInstance]bool{}
+			}
+			r.qosApplied[jobID] = applied
+			r.controlMu.Unlock()
+		}
+		return r.setJobQoS(ctx, jobID, mode, applied)
+	}
+	if applied == nil {
 		return nil
 	}
-	var firstErr error
-	for key := range demoted {
-		if _, err := r.qosProcess(ctx, processSample{pid: key.pid, start: key.start}, "normal"); err != nil && firstErr == nil {
-			firstErr = err
+	// The second pass catches children forked before their parent was restored.
+	restored := map[processInstance]bool{}
+	for range 2 {
+		if err := r.setJobQoS(ctx, jobID, "normal", restored); err != nil {
+			return err
 		}
+	}
+	r.controlMu.Lock()
+	delete(r.qosApplied, jobID)
+	r.controlMu.Unlock()
+	return nil
+}
+
+// setJobQoS sets mode on the job's current processes that are not in done, and
+// adds them to it.
+func (r *nativeRunner) setJobQoS(ctx context.Context, jobID, mode string, done map[processInstance]bool) error {
+	mine, err := r.jobProcesses(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, p := range mine {
+		key := processInstance{p.pid, p.start}
+		if done[key] {
+			continue
+		}
+		if err := r.qosProcess(ctx, p, mode); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		done[key] = true
 	}
 	return firstErr
 }
@@ -375,8 +372,7 @@ func (r *nativeRunner) ClearJobControl(jobID string) {
 	r.controlMu.Lock()
 	delete(r.pausedJobs, jobID)
 	delete(r.pausedProcs, jobID)
-	delete(r.qosDemoted, jobID)
-	delete(r.qosSkipped, jobID)
+	delete(r.qosApplied, jobID)
 	r.controlMu.Unlock()
 }
 
