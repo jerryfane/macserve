@@ -72,6 +72,14 @@ type processInstance struct {
 	start string
 }
 
+// jobQoS is the QoS a job is being moved to and the processes already moved.
+// controlMu guards the map that holds it, not done: only the job's own
+// heartbeat goroutine uses that.
+type jobQoS struct {
+	background bool
+	done       map[processInstance]bool
+}
+
 type processDescription struct {
 	executable string
 	args       string
