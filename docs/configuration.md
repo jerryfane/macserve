@@ -534,7 +534,7 @@ changes, and `controller job cancellation requested: job=… source=… blockers
 requests itself (deadline, readiness, gate error, log limit, shutdown), naming the cause recorded as the job's
 `cancel_reason`; a readiness cancellation for failed probes adds `probe_failures=N` to its detail, one with
 `isolation_unavailable` adds `host_check=…`: the probe step that failed (`identity`, `console`, `gui_baseline`,
-`persistence`, `census`, `coexistence`, `approval`, `configuration`, `other`), `starting` or `stopping` for the
+`persistence`, `worker_admission`, `memory`, `census`, `coexistence`, `approval`, `configuration`, `other`), `starting` or `stopping` for the
 maintenance daemon itself, or `record_expired`, `record_unreadable` or `record_refused` for the health record. The
 error itself is only in the maintenance log, because it can name files of another repository's job. For every client
 `POST /v1/jobs/{id}/cancel`, recorded or refused, it logs `controller client cancel: job=… principal="…" remote=…

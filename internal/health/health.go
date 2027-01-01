@@ -234,11 +234,10 @@ func (g *Guard) Check(ctx context.Context) (GateState, error) {
 		state.UsedBytes = LaneAccountedBytes(health)
 		state.ProductsBytes = health.AccountedBytes - state.UsedBytes
 		state.ProbeFailures = health.ProbeFailures
-		now := g.options.Now()
-		for _, b := range HealthBlockers(health, now, g.options.JobUID, g.options.Profiles, g.options.Lanes) {
+		for _, b := range HealthBlockers(health, g.options.Now(), g.options.JobUID, g.options.Profiles, g.options.Lanes) {
 			fail(b.Name, b.Cancel)
-			if b.Name == "isolation_unavailable" {
-				state.HostCheck = refusedRecord(health, now)
+			if b.Cause != "" {
+				state.HostCheck = b.Cause
 			}
 		}
 	}
@@ -255,23 +254,27 @@ func (g *Guard) Check(ctx context.Context) (GateState, error) {
 	return state, nil
 }
 
-// refusedRecord says why HealthBlockers refuses health with
-// isolation_unavailable at now (GateState.HostCheck).
-func refusedRecord(health Health, now time.Time) string {
+// refusedRecord is why a controller expecting jobUID refuses health as a
+// whole at now (GateState.HostCheck), "" when it accepts it.
+func refusedRecord(health Health, now time.Time, jobUID uint32) string {
 	switch {
-	case health.Finding != "":
+	case !health.BoundaryValidated && health.Finding != "":
 		return health.Finding
 	case !health.ExpiresAt.After(now):
 		return "record_expired"
+	case health.Schema != 3 || health.JobUID != jobUID || !health.BoundaryValidated || !digestString(health.BoundaryReceiptSHA256) || health.CheckedAt.After(now.Add(5*time.Second)) || now.Sub(health.CheckedAt) > 45*time.Second || health.ExpiresAt.Sub(health.CheckedAt) > 45*time.Second || !health.ExpiresAt.After(health.CheckedAt) || health.ProbeFailures < 0 || !carriedFactsValid(health, now):
+		return "record_refused"
 	}
-	return "record_refused"
+	return ""
 }
 
 // A Blocker is one reason the readiness gate refuses admission; Cancel
-// blockers also cancel active work.
+// blockers also cancel active work. Cause is set with isolation_unavailable
+// only (refusedRecord).
 type Blocker struct {
 	Name   string
 	Cancel bool
+	Cause  string
 }
 
 // HealthBlockers is the part of the readiness gate decided by a published
@@ -292,9 +295,9 @@ type Blocker struct {
 // (Studio 2026-11-18 09:50Z: 377 GB free, no memory pressure).
 func HealthBlockers(health Health, now time.Time, jobUID uint32, profiles map[string]string, lanes int) []Blocker {
 	var blockers []Blocker
-	fail := func(name string, cancel bool) { blockers = append(blockers, Blocker{name, cancel}) }
-	if health.Schema != 3 || health.JobUID != jobUID || !health.BoundaryValidated || !digestString(health.BoundaryReceiptSHA256) || health.CheckedAt.After(now.Add(5*time.Second)) || now.Sub(health.CheckedAt) > 45*time.Second || !health.ExpiresAt.After(now) || health.ExpiresAt.Sub(health.CheckedAt) > 45*time.Second || !health.ExpiresAt.After(health.CheckedAt) || health.ProbeFailures < 0 || !carriedFactsValid(health, now) {
-		fail("isolation_unavailable", true)
+	fail := func(name string, cancel bool) { blockers = append(blockers, Blocker{Name: name, Cancel: cancel}) }
+	if cause := refusedRecord(health, now, jobUID); cause != "" {
+		blockers = append(blockers, Blocker{Name: "isolation_unavailable", Cancel: true, Cause: cause})
 	}
 	if health.ProbeFailures > 0 {
 		fail("maintenance_probe_failed", false)

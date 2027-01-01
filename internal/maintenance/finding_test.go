@@ -68,6 +68,7 @@ func TestRefusedObservationNamesTheStep(t *testing.T) {
 	for step, change := range map[string]func(*Observation){
 		"console":     func(o *Observation) { o.ConsoleAdmissible = false },
 		"persistence": func(o *Observation) { o.Persistence.Valid = false },
+		"coexistence": func(o *Observation) { o.Coexistence = &CoexistenceState{} },
 		"approval":    func(o *Observation) { o.Boot = digest([]byte("another boot")) },
 	} {
 		now, q, e, o := approvedFixture()
@@ -78,6 +79,16 @@ func TestRefusedObservationNamesTheStep(t *testing.T) {
 		}
 		requireFinding(t, err, step, "another boot")
 	}
+}
+
+// A probe that cannot read the deployment's configuration says so (#500).
+func TestUnreadableConfigurationNamesItself(t *testing.T) {
+	missing := t.TempDir() + "/worker.json"
+	_, err := observe(t.Context(), Config{WorkerConfig: missing}, nil)
+	if err == nil {
+		t.Fatal("accepted a missing worker configuration")
+	}
+	requireFinding(t, err, "configuration", missing)
 }
 
 // Valid health, and the last valid health carried over a probe that only ran
