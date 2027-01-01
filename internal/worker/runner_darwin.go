@@ -23,28 +23,16 @@ func lowPriorityCommand(executable string, args []string) (string, []string) {
 	return "/usr/sbin/taskpolicy", wrapped
 }
 
-// setProcessQoS applies or clears PRIO_DARWIN_BG on pid. When background is
-// true and the process is already in Darwin background QoS (for example, by
-// its own choice), it leaves the process untouched and reports changed=false
-// so a subsequent normal request will not clear its original background QoS.
-func setProcessQoS(pid int, background bool) (bool, error) {
-	if background {
-		r1, _, errno := syscall.Syscall(syscall.SYS_GETPRIORITY, uintptr(prioDarwinProcess), uintptr(pid), 0)
-		if errno != 0 {
-			return false, errno
-		}
-		if r1 != 0 {
-			return false, nil
-		}
-	}
+// setProcessQoS applies or clears PRIO_DARWIN_BG on another process.
+func setProcessQoS(pid int, background bool) error {
 	prio := uintptr(0)
 	if background {
-		prio = uintptr(prioDarwinBG)
+		prio = prioDarwinBG
 	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_SETPRIORITY, uintptr(prioDarwinProcess), uintptr(pid), prio); errno != 0 {
-		return false, errno
+	if _, _, errno := syscall.Syscall(syscall.SYS_SETPRIORITY, prioDarwinProcess, uintptr(pid), prio); errno != 0 {
+		return errno
 	}
-	return true, nil
+	return nil
 }
 
 // inspectProcesses lists processes from the kernel in-process, so cleanup

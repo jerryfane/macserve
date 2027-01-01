@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,37 +37,35 @@ func TestAllowedJobSignalAndQoSIdentity(t *testing.T) {
 		{pid: 102, uid: 503, start: "t3"},
 	}
 	var calls []int
-	apply := func(pid int, bg bool) (bool, error) {
+	apply := func(pid int, _ bool) error {
 		calls = append(calls, pid)
-		return bg, nil
+		return nil
 	}
-	changed, err := qosIdentity(samples, 100, "t1", 502, "background", apply)
-	if err != nil || !changed || !slices.Equal(calls, []int{100}) {
-		t.Fatalf("matching qosIdentity: changed=%t err=%v calls=%v", changed, err, calls)
+	if err := qosIdentity(samples, 100, "t1", 502, "background", apply); err != nil || !slices.Equal(calls, []int{100}) {
+		t.Fatalf("matching qosIdentity: err=%v calls=%v", err, calls)
 	}
 	// Zombie is ignored without calling apply.
-	changed, err = qosIdentity(samples, 101, "t2", 502, "background", apply)
-	if err != nil || changed || len(calls) != 1 {
-		t.Fatalf("zombie qosIdentity: changed=%t err=%v calls=%v", changed, err, calls)
+	if err := qosIdentity(samples, 101, "t2", 502, "background", apply); err != nil || len(calls) != 1 {
+		t.Fatalf("zombie qosIdentity: err=%v calls=%v", err, calls)
 	}
 	// Wrong start or wrong UID is refused.
-	if _, err := qosIdentity(samples, 100, "wrong", 502, "background", apply); err == nil {
+	if err := qosIdentity(samples, 100, "wrong", 502, "background", apply); err == nil {
 		t.Fatal("expected error for mismatched start")
 	}
-	if _, err := qosIdentity(samples, 102, "t3", 502, "background", apply); err == nil {
+	if err := qosIdentity(samples, 102, "t3", 502, "background", apply); err == nil {
 		t.Fatal("expected error for mismatched uid")
 	}
 	// Missing PID is a clean no-op.
-	if changed, err := qosIdentity(samples, 999, "t9", 502, "normal", apply); err != nil || changed {
-		t.Fatalf("missing pid: changed=%t err=%v", changed, err)
+	if err := qosIdentity(samples, 999, "t9", 502, "normal", apply); err != nil || len(calls) != 1 {
+		t.Fatalf("missing pid: err=%v calls=%v", err, calls)
 	}
 }
 
-func TestApplyJobQoSRevertsOnlySelfDemoted(t *testing.T) {
+// A child forked while its parent is in background QoS inherits it, so the
+// return to normal must reach children no background pass ever saw.
+func TestApplyJobQoSNormalRestoresInheritedBackground(t *testing.T) {
 	r := newProcessRunner()
 	r.uid = 502
-	// Process 200 is the command tree (already background: changed=false).
-	// Processes 201 and 202 are simulator descendants (normal -> demoted: changed=true).
 	samples := []processSample{
 		{pid: 200, parent: syscall.Getpid(), uid: 502, start: "s200"},
 		{pid: 201, parent: 200, uid: 502, start: "s201"},
@@ -76,42 +75,70 @@ func TestApplyJobQoSRevertsOnlySelfDemoted(t *testing.T) {
 	r.lanes.begin("job-qos", time.Now())
 	r.lanes.addRoot("job-qos", 200)
 
-	type qosCall struct {
-		pid  int
+	background := map[int]bool{}
+	calls := 0
+	fork := func(pid, parent int) {
+		samples = append(samples, processSample{pid: pid, parent: parent, uid: 502, start: "s" + strconv.Itoa(pid)})
+		background[pid] = background[parent]
+	}
+	var onNormal func(pid int) error
+	r.qosProcess = func(_ context.Context, p processSample, mode string) error {
+		calls++
+		if mode == "normal" && onNormal != nil {
+			if err := onNormal(p.pid); err != nil {
+				return err
+			}
+		}
+		background[p.pid] = mode == "background"
+		return nil
+	}
+	apply := func(mode string, want int) error {
+		t.Helper()
+		calls = 0
+		err := r.ApplyJobQoS(context.Background(), "job-qos", mode)
+		if calls != want {
+			t.Fatalf("%s set %d processes, want %d", mode, calls, want)
+		}
+		return err
+	}
+	for _, step := range []struct {
 		mode string
-	}
-	var calls []qosCall
-	r.qosProcess = func(_ context.Context, p processSample, mode string) (bool, error) {
-		calls = append(calls, qosCall{pid: p.pid, mode: mode})
-		if mode == "background" && p.pid == 200 {
-			return false, nil // already background by its own choice
-		}
-		return true, nil
-	}
-
-	ctx := context.Background()
-	if err := r.ApplyJobQoS(ctx, "job-qos", "background"); err != nil {
-		t.Fatal(err)
-	}
-	// Second tick adds a new simulator descendant 202; 200 and 201 are not re-called.
-	samples = append(samples, processSample{pid: 202, parent: 201, uid: 502, start: "s202"})
-	if err := r.ApplyJobQoS(ctx, "job-qos", "background"); err != nil {
-		t.Fatal(err)
-	}
-	// Revert to normal: ONLY 201 and 202 (self-demoted) receive "normal", never 200.
-	if err := r.ApplyJobQoS(ctx, "job-qos", "normal"); err != nil {
-		t.Fatal(err)
-	}
-
-	var normalPIDs []int
-	for _, c := range calls {
-		if c.mode == "normal" {
-			normalPIDs = append(normalPIDs, c.pid)
+		want int
+	}{{"", 0}, {"background", 2}, {"background", 0}} {
+		if err := apply(step.mode, step.want); err != nil {
+			t.Fatal(err)
 		}
 	}
-	slices.Sort(normalPIDs)
-	if !slices.Equal(normalPIDs, []int{201, 202}) {
-		t.Fatalf("normal QoS reverted PIDs %v, want [201 202] (all calls: %+v)", normalPIDs, calls)
+	fork(202, 201) // after the last background pass
+
+	// A failed restore is retried on the next heartbeat.
+	onNormal = func(pid int) error {
+		if pid == 202 {
+			return errors.New("busy")
+		}
+		return nil
+	}
+	if err := apply("", 3); err == nil {
+		t.Fatal("failed restore reported no error")
+	}
+	forked := false
+	onNormal = func(pid int) error {
+		if pid == 202 && !forked {
+			forked = true
+			fork(203, 202) // while the first pass runs
+		}
+		return nil
+	}
+	if err := apply("", 4); err != nil {
+		t.Fatal(err)
+	}
+	for pid, bg := range background {
+		if bg {
+			t.Errorf("process %d stayed in background QoS", pid)
+		}
+	}
+	if err := apply("", 0); err != nil { // nothing left to restore
+		t.Fatal(err)
 	}
 }
 

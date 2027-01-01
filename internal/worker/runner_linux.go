@@ -27,6 +27,6 @@ func inspectProcesses(ctx context.Context) ([]processSample, error) {
 }
 
 // setProcessQoS is a no-op stub on Linux; Darwin applies PRIO_DARWIN_BG.
-func setProcessQoS(_ int, _ bool) (bool, error) {
-	return true, nil
+func setProcessQoS(_ int, _ bool) error {
+	return nil
 }
