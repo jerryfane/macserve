@@ -89,6 +89,56 @@ func TestUnreadableConfigurationNamesItself(t *testing.T) {
 		t.Fatal("accepted a missing worker configuration")
 	}
 	requireFinding(t, err, "configuration", missing)
+	if _, err = LoadConfig(missing); err == nil {
+		t.Fatal("accepted a missing maintenance configuration")
+	}
+	requireFinding(t, err, "configuration", missing)
+}
+
+func TestFailedMidReadNamesItself(t *testing.T) {
+	const secret = "invented-other-repo-file"
+	broken := errors.New(secret)
+	for step, fail := range map[string]func(*midReads){
+		"persistence": func(r *midReads) {
+			r.persistence = func(context.Context) (worker.PersistenceAttestationMetadata, error) {
+				return worker.PersistenceAttestationMetadata{}, broken
+			}
+		},
+		"worker_admission": func(r *midReads) {
+			r.admission = func() (*worker.AdmissionInconclusive, error) { return nil, broken }
+		},
+		"configuration": func(r *midReads) { r.profiles = func() (map[string]string, error) { return nil, broken } },
+		"memory":        func(r *midReads) { r.memory = func() (bool, error) { return false, broken } },
+	} {
+		t.Run(step, func(t *testing.T) {
+			r := midReads{
+				persistence: func(context.Context) (worker.PersistenceAttestationMetadata, error) {
+					return worker.PersistenceAttestationMetadata{}, nil
+				},
+				admission: func() (*worker.AdmissionInconclusive, error) { return nil, nil },
+				profiles:  func() (map[string]string, error) { return nil, nil },
+				memory:    func() (bool, error) { return false, nil },
+			}
+			fail(&r)
+			err := r.observe(t.Context(), &Observation{})
+			if !errors.Is(err, broken) {
+				t.Fatalf("err = %v", err)
+			}
+			requireFinding(t, err, step, secret)
+		})
+	}
+}
+
+// A job account that is missing, or whose home is elsewhere (root's), is the
+// identity step, as in hostguard.BrokerIdentity.
+func TestUnusableJobAccountNamesIdentity(t *testing.T) {
+	for _, uid := range []uint32{4294967290, 0} {
+		_, err := jobHome(uid)
+		if err == nil {
+			t.Fatalf("accepted the account %d", uid)
+		}
+		requireFinding(t, err, "identity", err.Error())
+	}
 }
 
 // Valid health, and the last valid health carried over a probe that only ran

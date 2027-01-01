@@ -80,6 +80,58 @@ func midPersistenceStatus(ctx context.Context, opts worker.Options, read func(co
 	return status, nil
 }
 
+// midReads are the reads of a probe between the GUI baseline and the census.
+type midReads struct {
+	persistence func(context.Context) (worker.PersistenceAttestationMetadata, error)
+	admission   func() (*worker.AdmissionInconclusive, error)
+	profiles    func() (map[string]string, error)
+	memory      func() (bool, error)
+}
+
+// observe records the reads in o and names the step of the one that failed.
+func (r midReads) observe(ctx context.Context, o *Observation) error {
+	var err error
+	if o.Persistence, err = r.persistence(ctx); err != nil {
+		return inStep(stepPersistence, err)
+	}
+	// Recorded, not refused: health stays valid and the controller's gate
+	// reports a worker that keeps refusing admission inconclusively.
+	if o.AdmissionInconclusive, err = r.admission(); err != nil {
+		return inStep(stepAdmission, err)
+	}
+	if o.Profiles, err = r.profiles(); err != nil {
+		return inStep(stepConfiguration, err)
+	}
+	o.MemoryPressure, err = r.memory()
+	return inStep(stepMemory, err)
+}
+
+// profileDigests reads the protected profiles file. Profile digests are sha256
+// of each normalized profile's JSON; template digests are sha256 of each
+// normalized template's JSON.
+func profileDigests(path string) (map[string]string, error) {
+	if err := hostguard.RootConfig(path); err != nil {
+		return nil, err
+	}
+	registry, err := profiles.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	return registry.Digests(), nil
+}
+
+// jobHome is the home directory of the job account.
+func jobHome(uid uint32) (string, error) {
+	account, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		return "", inStep(stepIdentity, err)
+	}
+	if account.HomeDir != "/Users/"+account.Username || account.Username == "" {
+		return "", inStep(stepIdentity, errors.New("unsupported job home"))
+	}
+	return account.HomeDir, nil
+}
+
 // observe runs one probe. A nil bg runs the GUI-baseline check and the byte
 // census synchronously within ctx; the daemon passes its trackers (see
 // tracker).
@@ -165,15 +217,12 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		return invalid, errors.New("unsupported maintenance deployment topology")
 	}
 	opts := workerPersistenceOptions(wc)
-	account, err := user.LookupId(strconv.FormatUint(uint64(wc.JobUID), 10))
+	home, err := jobHome(wc.JobUID)
 	if err != nil {
 		return invalid, err
 	}
-	if account.HomeDir != "/Users/"+account.Username || account.Username == "" {
-		return invalid, errors.New("unsupported job home")
-	}
 	o := Observation{JobUID: wc.JobUID, Profiles: map[string]string{}}
-	roots := []string{"/Library/macserve/var", account.HomeDir}
+	roots := []string{"/Library/macserve/var", home}
 	phase := inspectPhase{
 		identity: func() error {
 			return hostguard.BrokerIdentity(wc.JobUID, wc.JobGID, wc.ControllerUID, wc.OwnerUID)
@@ -200,31 +249,14 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 		baseline: func(baseCtx context.Context) (string, []worker.ProcessIdentity, error) {
 			return worker.ObserveGUIBaseline(baseCtx, wc.BaselinePath, wc.PersistencePath, wc.JobUID)
 		},
-		mid: func(midCtx context.Context, obs *Observation) error {
-			var err error
-			obs.Persistence, err = midPersistenceStatus(midCtx, opts, worker.PersistenceAttestationStatus)
-			if err != nil {
-				return inStep(stepPersistence, err)
-			}
-			// Recorded, not refused: health stays valid and the controller's gate
-			// reports a worker that keeps refusing admission inconclusively.
-			obs.AdmissionInconclusive, err = worker.ReadAdmissionInconclusive(wc.Root)
-			if err != nil {
-				return inStep(stepAdmission, err)
-			}
-			if err = hostguard.RootConfig(cc.ProfilesFile); err != nil {
-				return err
-			}
-			registry, err := profiles.Load(cc.ProfilesFile)
-			if err != nil {
-				return err
-			}
-			// Profile digests are sha256 of each normalized profile's JSON; template
-			// digests are sha256 of each normalized template's JSON.
-			obs.Profiles = registry.Digests()
-			obs.MemoryPressure, err = memoryPressure()
-			return inStep(stepMemory, err)
-		},
+		mid: midReads{
+			persistence: func(midCtx context.Context) (worker.PersistenceAttestationMetadata, error) {
+				return midPersistenceStatus(midCtx, opts, worker.PersistenceAttestationStatus)
+			},
+			admission: func() (*worker.AdmissionInconclusive, error) { return worker.ReadAdmissionInconclusive(wc.Root) },
+			profiles:  func() (map[string]string, error) { return profileDigests(cc.ProfilesFile) },
+			memory:    memoryPressure,
+		}.observe,
 		census: accountBytes,
 		postCensus: func(postCtx context.Context, inputs protectedInputs) (CoexistenceState, error) {
 			// Protected records cannot be silently replaced between their digest and use.
@@ -237,7 +269,7 @@ func inspect(ctx context.Context, c Config, bg *background) (Observation, error)
 			return ObserveCoexistence(postCtx, c)
 		},
 	}
-	coexistence, err := phase.run(ctx, bg, &o, roots, account.HomeDir, wc.JobUID, wc.BaselinePath, wc.PersistencePath)
+	coexistence, err := phase.run(ctx, bg, &o, roots, home, wc.JobUID, wc.BaselinePath, wc.PersistencePath)
 	if err != nil {
 		return invalid, err
 	}
