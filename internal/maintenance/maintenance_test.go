@@ -213,15 +213,36 @@ func TestOldQualificationSchemasRejected(t *testing.T) {
 	}
 }
 
-func TestForegroundJobConsoleInvalidatesHealth(t *testing.T) {
+// Switching the Mac's screen to the job account for 17 s cancelled three
+// running jobs (#498): it must only keep new ones out. Check, which approvals
+// rest on, still refuses it.
+func TestForegroundJobConsoleStopsAdmissionOnly(t *testing.T) {
 	now, q, e, o := approvedFixture()
-	if _, err := Evaluate(now, q, e, o); err != nil {
+	h, err := refuseConsole(Evaluate(now, q, e, o))
+	if err != nil {
 		t.Fatal(err)
 	}
-	o.ConsoleAdmissible = false
-	if h, err := Evaluate(now, q, e, o); err == nil || h.BoundaryValidated {
-		t.Fatal("health valid while a non-owner account owns the console")
+	if blockers, cancel := healthBlockers(h, 3); blockers != "none" || cancel {
+		t.Fatalf("owner console: blockers %s cancel %t", blockers, cancel)
 	}
+	o.ConsoleAdmissible = false
+	h, err = Evaluate(now, q, e, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockers, cancel := healthBlockers(h, 3); blockers != "console_not_admissible" || cancel {
+		t.Fatalf("foreground job session: blockers %s cancel %t", blockers, cancel)
+	}
+	if _, err = refuseConsole(h, nil); err == nil {
+		t.Fatal("Check accepts a foreground job session")
+	}
+	// A real finding during the switch still cancels.
+	o.BaselineValid = false
+	h, err = Evaluate(now, q, e, o)
+	if _, cancel := healthBlockers(h, 3); err == nil || !cancel {
+		t.Fatalf("finding during a switch: cancel %t, %v", cancel, err)
+	}
+	o.BaselineValid = true
 	q.Schema, e.Schema = 3, 3
 	o.ConsoleAdmissible = true
 	if _, err := Evaluate(now, q, e, o); err == nil {

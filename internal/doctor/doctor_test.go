@@ -312,6 +312,7 @@ func TestEachCheck(t *testing.T) {
 			})
 		}},
 		{"health", Fail, func(h *fakeHost) { h.setHealth(t, func(x *health.Health) { x.MemoryPressure = true }) }},
+		{"health", Fail, func(h *fakeHost) { h.setHealth(t, func(x *health.Health) { x.ConsoleRefused = true }) }},
 		{"health", Unknown, func(h *fakeHost) { h.euid = 501; h.fileErr[HealthFile] = fs.ErrPermission }},
 		{"github.app", Fail, func(h *fakeHost) { h.github = errors.New("installation 7 no longer grants jdoe/app") }},
 		{"github.app", Unknown, func(h *fakeHost) { h.fda = nil }},

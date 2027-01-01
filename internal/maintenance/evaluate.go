@@ -62,7 +62,9 @@ type Observation struct {
 	IdentityValid          bool              `json:"identity_valid"`
 	BaselineValid          bool              `json:"baseline_valid"`
 	// ConsoleAdmissible is true only while the owner or the login window owns
-	// /dev/console. A foreground job session is not the qualified state.
+	// /dev/console. A foreground job session is not the qualified state:
+	// approvals and Check refuse it, published health only stops admission
+	// (health.Health.ConsoleRefused).
 	ConsoleAdmissible bool `json:"console_admissible"`
 	// BaselineExited records audited PIDs that were absent (not reused) when
 	// observed. Absence is evidence, not a refusal, in qualification and health.
@@ -103,9 +105,6 @@ func Evaluate(now time.Time, q Qualification, e BoundaryEvidence, o Observation)
 	}
 	if q.Schema != RecordSchema || e.Schema != RecordSchema || q.JobUID < 501 || q.JobUID != o.JobUID || e.JobUID != o.JobUID || q.ApprovedAt.IsZero() || q.ApprovedAt.After(now) || e.RecordedAt.IsZero() || e.RecordedAt.After(q.ApprovedAt) || e.Boot != q.Boot || !o.IdentityValid || !o.BaselineValid || o.AccountedBytes < 0 {
 		return fail()
-	}
-	if !o.ConsoleAdmissible {
-		return failIn(stepConsole)
 	}
 	for _, pair := range [][2]string{{q.Boot, o.Boot}, {q.BaselineSHA256, o.BaselineSHA256}, {q.BoundaryEvidenceSHA256, o.BoundaryEvidenceSHA256}} {
 		if !validDigest(pair[0]) || pair[0] != pair[1] {
@@ -157,6 +156,7 @@ func Evaluate(now time.Time, q Qualification, e BoundaryEvidence, o Observation)
 	h.AccountedBytes = o.AccountedBytes
 	h.ProductsBytes = o.ProductsBytes
 	h.MemoryPressure = o.MemoryPressure
+	h.ConsoleRefused = !o.ConsoleAdmissible
 	h.QualifiedProfiles = maps.Clone(o.Profiles)
 	return h, nil
 }
